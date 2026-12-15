@@ -15,7 +15,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, Request, State},
+    extract::{Path, Query, RawQuery, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -58,8 +58,8 @@ enum Target {
     Add { name: String, upstream: Value, replace: bool },
     /// A server whose grant was refused: store the new one and reconnect.
     Again { name: String },
-    /// A person signing in to this page.
-    Page,
+    /// A person signing in to this page; `next` is the query they came with (a link from `connect`).
+    Page { next: String },
 }
 
 type Adm = State<Arc<Admin>>;
@@ -149,9 +149,15 @@ pub fn public(admin: Arc<Admin>) -> Router {
 }
 
 /// With a login configured, nobody sees the page before signing in.
-async fn page(State(a): Adm, headers: HeaderMap) -> Response {
+async fn page(State(a): Adm, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
     if a.auth.admin_login().is_some() && a.session(&headers).is_none() {
-        return Redirect::to("/admin/login").into_response();
+        // Keep the link's query (add=…, signin=…) through the sign-in.
+        let mut to = reqwest::Url::parse("http://composer/admin/login").expect("static URL");
+        if let Some(q) = query {
+            to.query_pairs_mut().append_pair("next", &q);
+        }
+        let to = to.query().map_or_else(|| to.path().to_string(), |q| format!("{}?{q}", to.path()));
+        return Redirect::to(&to).into_response();
     }
     Html(PAGE).into_response()
 }
@@ -160,7 +166,14 @@ fn callback_url(origin: &str) -> String {
     format!("{}/admin/oauth/callback", origin.trim_end_matches('/'))
 }
 
-async fn login(State(a): Adm) -> Response {
+#[derive(Deserialize)]
+struct LoginArgs {
+    next: Option<String>,
+}
+
+async fn login(State(a): Adm, Query(q): Query<LoginArgs>) -> Response {
+    // Only ever a query on /admin, so it cannot send anyone elsewhere.
+    let next = q.next.filter(|n| n.len() <= 4096 && !n.contains(['#', '\r', '\n'])).unwrap_or_default();
     let start = async {
         let (l, issuer) = a.auth.admin_login().ok_or_else(|| anyhow::anyhow!("no admin_login in auth.yaml"))?;
         let meta = oauth::discover(issuer).await?;
@@ -183,7 +196,7 @@ async fn login(State(a): Adm) -> Response {
             redirect: callback_url(a.auth.resource().expect("checked at load")),
             verifier: oauth::random_hex()? + &oauth::random_hex()?,
         };
-        a.remember(login, Target::Page)
+        a.remember(login, Target::Page { next })
     };
     match start.await {
         Ok(url) => Redirect::to(&url).into_response(),
@@ -458,7 +471,7 @@ async fn callback(State(a): Adm, Query(q): Query<Callback>) -> Response {
         return message("Sign-in failed", "The callback carried no code.").into_response();
     };
     let result = match p.target {
-        Target::Page => return page_session(&a, p.login, &code).await,
+        Target::Page { next } => return page_session(&a, p.login, &code, &next).await,
         Target::Add { name, mut upstream, replace } => {
             let spec = &p.login.spec;
             let oauth = json!({
@@ -489,7 +502,7 @@ async fn callback(State(a): Adm, Query(q): Query<Callback>) -> Response {
 }
 
 /// Finishes a person's sign-in to the page: their access token must carry `approve`.
-async fn page_session(a: &Admin, login: oauth::Login, code: &str) -> Response {
+async fn page_session(a: &Admin, login: oauth::Login, code: &str, next: &str) -> Response {
     let secure = login.redirect.starts_with("https://");
     let principal = async {
         let tokens = login.exchange(code).await?;
@@ -511,7 +524,8 @@ async fn page_session(a: &Admin, login: oauth::Login, code: &str) -> Response {
         SESSION_TTL.as_secs(),
         if secure { "; Secure" } else { "" }
     );
-    ([(header::SET_COOKIE, cookie)], Redirect::to("/admin")).into_response()
+    let to = if next.is_empty() { "/admin".to_string() } else { format!("/admin?{next}") };
+    ([(header::SET_COOKIE, cookie)], Redirect::to(&to)).into_response()
 }
 
 fn escape(s: &str) -> String {
@@ -946,6 +960,14 @@ mod tests {
         browser.post(&logout).header("cookie", &cookie).header("x-composer", "1").send().await.unwrap();
         let r = browser.get(&servers).header("cookie", &cookie).header("x-composer", "1").send().await.unwrap();
         assert_eq!(r.status().as_u16(), 401);
+
+        // A link from `connect` survives the sign-in.
+        let r = browser.get(format!("{base}/admin?add=npx%20-y%20%40acme%2Fmcp")).send().await.unwrap();
+        assert_eq!(location(&r), "/admin/login?next=add%3Dnpx%2520-y%2520%2540acme%252Fmcp");
+        let r = browser.get(format!("{base}{}", location(&r))).send().await.unwrap();
+        let back = browser.get(location(&r)).send().await.unwrap().text().await.unwrap();
+        let r = browser.get(back).send().await.unwrap();
+        assert_eq!(location(&r), "/admin?add=npx%20-y%20%40acme%2Fmcp");
 
         // Someone the IdP knows but who may not approve gets no session.
         *group.lock().unwrap() = "staff";

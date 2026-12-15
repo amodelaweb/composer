@@ -129,6 +129,8 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let host_approvals = std::env::var("COMPOSER_HOST_APPROVALS").is_ok_and(|v| v == "1");
     let mcp_registry = registry.clone();
     let launcher = Arc::new(sandbox::Launcher::current()?);
+    // Where `connect` links point: the public URL behind a proxy, else the bind address.
+    let admin_url = format!("{}/admin", auth.resource().map_or_else(|| format!("http://{addr}"), str::to_string));
     let mcp = StreamableHttpService::new(
         move || {
             Ok(server::Composer {
@@ -140,6 +142,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
                 scripts_dir: scripts_dir.clone(),
                 launcher: launcher.clone(),
                 store: store.clone(),
+                admin_url: admin_url.clone(),
             })
         },
         LocalSessionManager::default().into(),

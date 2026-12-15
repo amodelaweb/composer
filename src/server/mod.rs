@@ -105,9 +105,55 @@ pub struct Composer {
     pub launcher: Arc<sandbox::Launcher>,
     /// Backs `memory.*` in snippets.
     pub store: Arc<dyn MemoryStore>,
+    /// The admin page as the human reaches it, e.g. `https://composer.example.com/admin`.
+    pub admin_url: String,
 }
 
 impl Composer {
+    fn admin_link(&self, pairs: &[(&str, &str)]) -> String {
+        match reqwest::Url::parse(&self.admin_url) {
+            Ok(mut url) if !pairs.is_empty() => {
+                url.query_pairs_mut().extend_pairs(pairs);
+                url.to_string()
+            }
+            _ => self.admin_url.clone(),
+        }
+    }
+
+    /// Links into the admin page: the page does the work, behind its own sign-in.
+    fn connect_links(&self, add: Option<String>, server: Option<String>) -> Value {
+        if let Some(input) = add.map(|a| a.trim().to_string()).filter(|a| !a.is_empty()) {
+            return json!({
+                "link": self.admin_link(&[("add", &input)]),
+                "next": "Open the link and sign in. The page detects the server, asks for a key or an OAuth sign-in, and then lists its tools to review and pin.",
+            });
+        }
+        let entries = self.registry.entries();
+        if let Some(name) = server {
+            let Some(e) = entries.iter().find(|e| e.name == name || e.namespace == name) else {
+                let known: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                return json!({"error": format!("no server {name}; known: {}", known.join(", "))});
+            };
+            return json!({"server": e.name, "status": attention(e), "link": self.server_link(e)});
+        }
+        let needs: Vec<Value> = entries
+            .iter()
+            .filter_map(|e| {
+                attention(e).map(|why| json!({"server": e.name, "status": why, "link": self.server_link(e)}))
+            })
+            .collect();
+        json!({"admin": self.admin_url, "needsAttention": needs})
+    }
+
+    fn server_link(&self, e: &crate::registry::Entry) -> String {
+        let oauth = e.oauth_spec().is_some_and(|o| o.secret.is_some());
+        if oauth && e.sign_in.load(std::sync::atomic::Ordering::Relaxed) {
+            self.admin_link(&[("signin", &e.name)])
+        } else {
+            self.admin_link(&[("server", &e.name)])
+        }
+    }
+
     /// Runs a snippet, or resumes the paused run named by `state` with the human's answer.
     async fn run_code(
         &self,
@@ -455,6 +501,15 @@ pub struct DecideArgs {
     pub decision: String,
 }
 
+/// Give `add` or `server`, or neither to see what needs attention.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ConnectArgs {
+    /// A server to add: an MCP or OpenAPI URL, or a command such as `npx -y @scope/server`.
+    pub add: Option<String>,
+    /// An existing server (plugin name) to sign in to again, give a new key, or review.
+    pub server: Option<String>,
+}
+
 /// Give either `code` or `script`.
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ExecuteArgs {
@@ -464,6 +519,26 @@ pub struct ExecuteArgs {
     pub script: Option<String>,
     /// Arguments for the saved script.
     pub args: Option<Value>,
+}
+
+/// Why a server needs a human, if it does.
+fn attention(e: &crate::registry::Entry) -> Option<String> {
+    if e.sign_in.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some("sign-in expired".into());
+    }
+    let missing = e.missing_secrets();
+    if !missing.is_empty() {
+        return Some(format!("needs {}", missing.join(", ")));
+    }
+    match e.snapshot() {
+        Err(err) => Some(format!("down: {err}")),
+        Ok(tools) => {
+            let review =
+                tools.iter().filter(|t| e.pin_of(t) != crate::policy::Pin::Ok || e.risk_of(&t.name) == "unclassified");
+            let n = review.count();
+            (n > 0).then(|| format!("{n} tools to review"))
+        }
+    }
 }
 
 fn failed(error: String) -> CallToolResponse {
@@ -497,6 +572,7 @@ impl ServerHandler for Composer {
             "search" => can("search"),
             "execute" => can("execute"),
             "decide_proposal" => views && can("approve"),
+            "connect" => can("search") || can("execute") || can("approve"),
             _ => true,
         });
         let scripts = if can("execute") { scripts::load(&self.scripts_dir).0 } else { vec![] };
@@ -568,6 +644,19 @@ impl Composer {
         }
         // GraphQL response: {data, errors?}. Errors are returned to the agent, not raised.
         serde_json::to_string(&self.catalog.execute(query).await).unwrap_or_else(|e| e.to_string())
+    }
+
+    #[tool(
+        description = "Get a link for the human to add a server to this Composer (`{add: url or command}`), sign in to one again or give it a new key (`{server: name}`), or, with no arguments, links for every server that needs attention. The human opens the link, signs in, and finishes on the admin page: keys and OAuth never pass through the chat. Never ask the human to paste a key here."
+    )]
+    async fn connect(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(ConnectArgs { add, server }): Parameters<ConnectArgs>,
+    ) -> CallToolResponse {
+        let body =
+            if principal(&ctx).is_none() { json!({"error": "not signed in"}) } else { self.connect_links(add, server) };
+        CallToolResponse::Complete(CallToolResult::structured(body))
     }
 
     /// Called by the approvals view only (visibility: app). It is the same approval path as
@@ -842,6 +931,7 @@ mod wire {
                     scripts_dir: scripts_dir.clone(),
                     launcher,
                     store: store.clone(),
+                    admin_url: "https://composer.test/admin".into(),
                 })
             },
             LocalSessionManager::default().into(),
@@ -903,7 +993,7 @@ mod wire {
                 plain.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
             names.sort();
             // `shout` opted in with `tool: true`; `count` did not.
-            assert_eq!(names, ["execute", "search", "shout"], "{protocol:?}");
+            assert_eq!(names, ["connect", "execute", "search", "shout"], "{protocol:?}");
 
             let (apps, _) = connect(url, protocol.clone(), true).await;
             let tools = apps.list_all_tools().await.unwrap();
@@ -943,6 +1033,26 @@ mod wire {
             .await
             .unwrap();
         assert_eq!(res.structured_content.unwrap(), json!({"status": "done", "result": {"added": "hi"}}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_hands_out_admin_links_not_secrets() {
+        let url = server().await;
+        let (client, _) = connect(url, ProtocolVersion::LATEST, false).await;
+        let client = &client;
+        let call = |args: Value| async move {
+            let req = CallToolRequestParams::new("connect").with_arguments(args.as_object().unwrap().clone());
+            client.call_tool(req).await.unwrap().structured_content.unwrap()
+        };
+        let out = call(json!({"add": "npx -y @acme/mcp"})).await;
+        assert_eq!(out["link"], "https://composer.test/admin?add=npx+-y+%40acme%2Fmcp");
+
+        // The fixture's server is connected and pinned: nothing needs a human.
+        assert_eq!(call(json!({})).await, json!({"admin": "https://composer.test/admin", "needsAttention": []}));
+        let out = call(json!({"server": "notes"})).await;
+        assert_eq!(out, json!({"server": "notes", "status": null, "link": "https://composer.test/admin?server=notes"}));
+        let err = call(json!({"server": "nope"})).await["error"].as_str().unwrap().to_string();
+        assert!(err.starts_with("no server nope; known: ") && err.contains("notes"), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1044,7 +1154,7 @@ mod wire {
         let (url, _) = server_as(&["search"]).await;
         let (client, _) = connect(url, ProtocolVersion::LATEST, true).await;
         let names: Vec<String> = client.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
-        assert_eq!(names, ["search"]);
+        assert_eq!(names, ["connect", "search"]);
         assert_eq!(execute(&client, "() => 1").await["error"], "token:test lacks the execute scope");
 
         // Without approve, a write is never offered for approval in chat, though this client would answer.

@@ -81,6 +81,12 @@ Register `<resource>/admin/oauth/callback` as a redirect URI on that client. Wit
 `admin_login`, the page asks for a bearer token with `approve`
 (`composer token create admin --scopes approve`); bearer tokens work for the API either way.
 
+From the chat, the `connect` tool does the same without leaving the conversation: ask the
+agent to "add <url> to the Composer" or "reconnect Gmail" and it returns a link
+(`/admin?add=…`, `/admin?signin=<server>`, `/admin?server=<server>`); with no arguments it
+lists every server that needs a human. The link survives the sign-in, and keys and OAuth
+happen on the page, never in the chat.
+
 Then paste a URL or a command; the Composer works out what it is, the way an MCP client's
 "add connector" does:
 

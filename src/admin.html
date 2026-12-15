@@ -40,6 +40,10 @@
 </section>
 
 <div id="app" hidden>
+  <section id="banner" hidden>
+    <p id="banner-text"></p>
+    <div class="row"><button class="primary" id="banner-go"></button></div>
+  </section>
   <section>
     <h2 style="margin-top:0">Add a server</h2>
     <p class="muted">A URL (MCP over HTTP or SSE, or an API with an OpenAPI document) or a command such as <code>npx -y @scope/server</code>.</p>
@@ -131,6 +135,23 @@ async function show() {
   $("logout").hidden = !!token;
   $("redirect").textContent = location.origin + "/admin/oauth/callback";
   await Promise.all([loadServers(), loadSecrets()]);
+  followLink();
+}
+
+// Links from the `connect` tool: ?add=<url or command>, ?signin=<server>, ?server=<server>.
+function followLink() {
+  const q = new URLSearchParams(location.search);
+  history.replaceState(null, "", location.pathname);
+  if (q.get("add")) { $("input").value = q.get("add"); $("detect").click(); }
+  const again = q.get("signin");
+  if (again) {
+    // A button, not an automatic popup: browsers block tabs a click did not open.
+    $("banner").hidden = false;
+    $("banner-text").textContent = `${again} needs you to sign in again.`;
+    $("banner-go").textContent = "Sign in to " + again;
+    $("banner-go").onclick = () => { $("banner").hidden = true; signInAgain(again); };
+  }
+  if (q.get("server")) openReview(q.get("server")).catch((e) => alert(e.message));
 }
 
 async function loadServers() {
