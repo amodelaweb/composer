@@ -21,7 +21,8 @@ CMD ["cargo", "test", "--release", "--locked"]
 FROM docker.io/library/debian:bookworm-slim
 # bubblewrap: the executor sandbox. git: `composer add <git url>`. Add nodejs for npx-based upstreams.
 RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap ca-certificates git && rm -rf /var/lib/apt/lists/*
-RUN useradd --system --home /var/lib/composer --create-home composer
+# Fixed uid, so a host data directory can be owned by it: chown 10001 <dir>.
+RUN useradd --system --uid 10001 --home /var/lib/composer --create-home composer
 COPY --from=build /src/target/release/composer /usr/local/bin/composer
 USER composer
 WORKDIR /var/lib/composer
