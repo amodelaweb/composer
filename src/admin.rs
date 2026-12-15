@@ -1,7 +1,7 @@
 //! The admin page: paste a URL or command, let the Composer work out what it is, give it a key
 //! or sign in, review its tools and pin them, all while the server runs.
 //!
-//! Who gets in: with `admin_login` in auth.yaml, people sign in through the OIDC provider and
+//! Who gets in: with `login` in auth.yaml, people sign in through the OIDC provider and
 //! get a session cookie if they hold `approve`; the page itself redirects to that sign-in.
 //! Bearer tokens with `approve` also work for the API (scripts, or setups without a provider).
 //! The OAuth callback is public: it only completes a sign-in an approver started.
@@ -150,7 +150,7 @@ pub fn public(admin: Arc<Admin>) -> Router {
 
 /// With a login configured, nobody sees the page before signing in.
 async fn page(State(a): Adm, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
-    if a.auth.admin_login().is_some() && a.session(&headers).is_none() {
+    if a.auth.login().is_some() && a.session(&headers).is_none() {
         // Keep the link's query (add=…, signin=…) through the sign-in.
         let mut to = reqwest::Url::parse("http://composer/admin/login").expect("static URL");
         if let Some(q) = query {
@@ -175,7 +175,7 @@ async fn login(State(a): Adm, Query(q): Query<LoginArgs>) -> Response {
     // Only ever a query on /admin, so it cannot send anyone elsewhere.
     let next = q.next.filter(|n| n.len() <= 4096 && !n.contains(['#', '\r', '\n'])).unwrap_or_default();
     let start = async {
-        let (l, issuer) = a.auth.admin_login().ok_or_else(|| anyhow::anyhow!("no admin_login in auth.yaml"))?;
+        let (l, issuer) = a.auth.login().ok_or_else(|| anyhow::anyhow!("no login in auth.yaml"))?;
         let meta = oauth::discover(issuer).await?;
         let client_secret = match &l.client_secret_env {
             Some(var) => secrets::lookup(var).ok_or_else(|| anyhow::anyhow!("{var} is not set"))?,
@@ -924,7 +924,7 @@ mod tests {
         // SAFETY: test-only variable read by this test's login; no other test reads it.
         unsafe { std::env::set_var("COMPOSER_TEST_IDP_SECRET", "idp-secret") };
         let config: AuthConfig = serde_norway::from_str(&format!(
-            "resource: {base}\noidc:\n  - name: authentik\n    issuer: {idp}/application/o/composer/\n    audience: [composer]\n    scopes_claim: groups\n    grants: {{ infra-admin: [search, execute, approve], staff: [search] }}\nadmin_login:\n  provider: authentik\n  client_id: composer\n  client_secret_env: COMPOSER_TEST_IDP_SECRET\n"
+            "resource: {base}\noidc:\n  - name: authentik\n    issuer: {idp}/application/o/composer/\n    audience: [composer]\n    scopes_claim: groups\n    grants: {{ infra-admin: [search, execute, approve], staff: [search] }}\nlogin:\n  provider: authentik\n  client_id: composer\n  client_secret_env: COMPOSER_TEST_IDP_SECRET\n"
         ))
         .unwrap();
         let auth = Arc::new(Auth::from_config(config, None, None).unwrap());

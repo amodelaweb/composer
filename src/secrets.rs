@@ -80,28 +80,36 @@ impl Secrets {
         if value.is_empty() || value.len() > 16 * 1024 {
             return Err(format!("{name}: value must be 1 to 16384 bytes"));
         }
-        let mut nonce = [0u8; 12];
-        std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut nonce)).map_err(|e| e.to_string())?;
-        let ct = self
-            .cipher()?
-            .encrypt(&Nonce::from(nonce), Payload { msg: value.as_bytes(), aad: name.as_bytes() })
-            .map_err(|_| "encryption failed".to_string())?;
-        let value = json!({"nonce": hex::encode(nonce), "ct": hex::encode(ct)});
+        let value = self.seal(name, value)?;
         self.store.put(&Item { ns: NS.into(), key: name.into(), value, by: by.into(), updated_at: now_ms() })
     }
 
     pub fn get(&self, name: &str) -> Result<Option<String>, String> {
         let Some(item) = self.store.get(NS, name)? else { return Ok(None) };
-        let field = |k: &str| {
-            item.value[k].as_str().and_then(|h| hex::decode(h).ok()).ok_or_else(|| format!("{name}: corrupt"))
-        };
+        self.open(name, &item.value).map(Some)
+    }
+
+    /// Encrypts `value` bound to `label`: it only decrypts under the same label.
+    pub fn seal(&self, label: &str, value: &str) -> Result<serde_json::Value, String> {
+        let mut nonce = [0u8; 12];
+        std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut nonce)).map_err(|e| e.to_string())?;
+        let ct = self
+            .cipher()?
+            .encrypt(&Nonce::from(nonce), Payload { msg: value.as_bytes(), aad: label.as_bytes() })
+            .map_err(|_| "encryption failed".to_string())?;
+        Ok(json!({"nonce": hex::encode(nonce), "ct": hex::encode(ct)}))
+    }
+
+    pub fn open(&self, label: &str, sealed: &serde_json::Value) -> Result<String, String> {
+        let field =
+            |k: &str| sealed[k].as_str().and_then(|h| hex::decode(h).ok()).ok_or_else(|| format!("{label}: corrupt"));
         let (nonce, ct) = (field("nonce")?, field("ct")?);
-        let nonce: [u8; 12] = nonce.try_into().map_err(|_| format!("{name}: corrupt"))?;
+        let nonce: [u8; 12] = nonce.try_into().map_err(|_| format!("{label}: corrupt"))?;
         let plain = self
             .cipher()?
-            .decrypt(&Nonce::from(nonce), Payload { msg: &ct, aad: name.as_bytes() })
-            .map_err(|_| format!("{name}: cannot decrypt (wrong COMPOSER_SECRET_KEY?)"))?;
-        String::from_utf8(plain).map(Some).map_err(|_| format!("{name}: not UTF-8"))
+            .decrypt(&Nonce::from(nonce), Payload { msg: &ct, aad: label.as_bytes() })
+            .map_err(|_| format!("{label}: cannot decrypt (wrong COMPOSER_SECRET_KEY?)"))?;
+        String::from_utf8(plain).map_err(|_| format!("{label}: not UTF-8"))
     }
 
     pub fn delete(&self, name: &str) -> Result<bool, String> {

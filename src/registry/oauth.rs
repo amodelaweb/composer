@@ -118,6 +118,24 @@ pub async fn access_token(spec: &OAuthSpec) -> anyhow::Result<(String, Duration)
     Ok((res.access_token, Duration::from_secs(res.expires_in.unwrap_or(3600))))
 }
 
+/// A refresh-token grant against `token_url` for a client of our own. A refusal is
+/// [`SignInRequired`]: the person has to sign in again.
+pub async fn refresh(
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> anyhow::Result<TokenResponse> {
+    let mut form = vec![("grant_type", "refresh_token"), ("refresh_token", refresh_token), ("client_id", client_id)];
+    if !client_secret.is_empty() {
+        form.push(("client_secret", client_secret));
+    }
+    match token_request(token_url, &form).await {
+        Err(TokenError::Refused(why)) => Err(SignInRequired(why).into()),
+        other => Ok(other?),
+    }
+}
+
 /// The parts of RFC 8414 / OpenID metadata a login needs.
 #[derive(Debug, Deserialize)]
 pub struct ServerMeta {

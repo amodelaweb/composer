@@ -2,6 +2,7 @@ mod admin;
 mod auth;
 mod capabilities;
 mod dts;
+mod issuer;
 mod lint;
 mod memory;
 mod policy;
@@ -108,6 +109,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         tracing::warn!("COMPOSER_SECRET_KEY is not set: secrets come from the environment only");
     }
     secrets::install(secrets.clone());
+    let store_for_issuer = store.clone();
     let mut registry = registry::Registry::load(plugins).await?;
     // Pending proposals live in the store, so a restart does not lose them.
     registry.approvals = policy::approvals::Approvals::with_store(store.clone()).map_err(anyhow::Error::msg)?;
@@ -175,16 +177,31 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     // Liveness only: upstream detail stays behind auth (`{ upstreams }` in search).
     let health = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
     // Add, review and remove servers and their keys from a browser while the server runs.
-    // Sign-in: a session from `admin_login`, or a bearer token with `approve`.
+    // Sign-in: a session from `login`, or a bearer token with `approve`.
     let admin = Arc::new(admin::Admin::new(registry.clone(), secrets.clone(), plugins.to_path_buf(), auth.clone()));
     let admin_api = admin::api(admin.clone());
+    // With a login, MCP clients need only this URL: the Composer registers them and issues
+    // their tokens after a sign-in at the provider.
+    let issuer = match (auth.login(), auth.resource()) {
+        (Some(_), Some(resource)) => {
+            if !secrets.can_store() {
+                bail!("`login` in auth.yaml needs COMPOSER_SECRET_KEY: it keeps sign-ins encrypted");
+            }
+            let issuer =
+                Arc::new(issuer::Issuer::new(store_for_issuer.clone(), secrets.clone(), auth.clone(), resource));
+            auth.set_issuer(issuer.clone());
+            issuer::router(issuer)
+        }
+        _ => axum::Router::new(),
+    };
     let app = mcp
         .merge(graphql)
         .merge(approvals)
         .merge(well_known)
         .merge(health)
         .merge(admin_api)
-        .merge(admin::public(admin));
+        .merge(admin::public(admin))
+        .merge(issuer);
 
     // Upstreams that were down at start, or dropped since, come back without a restart.
     let watched = registry.clone();

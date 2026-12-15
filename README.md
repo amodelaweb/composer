@@ -155,8 +155,8 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_ADDR` | `127.0.0.1:8787` | bind address |
 | `COMPOSER_PLUGINS` | `plugins` | your plugins, scripts and `auth.yaml`; writable for the admin page |
 | `COMPOSER_STORE` | `sqlite:composer.db` | memory, approvals and secrets (`files:<dir>` and `memory` also work) |
-| `COMPOSER_SECRET_KEY` | none | 64 hex characters (`openssl rand -hex 32`); encrypts keys saved from the admin page |
-| `COMPOSER_AUTH` | `$COMPOSER_PLUGINS/auth.yaml` | callers, OIDC providers and the admin login |
+| `COMPOSER_SECRET_KEY` | none | 64 hex characters (`openssl rand -hex 32`); encrypts saved keys and sign-ins (required with `login`) |
+| `COMPOSER_AUTH` | `$COMPOSER_PLUGINS/auth.yaml` | callers, OIDC providers and the login |
 | `COMPOSER_DEV_TOKEN`, `COMPOSER_APPROVER_TOKEN` | none | static tokens: search + execute, and approve |
 | `COMPOSER_HOST_APPROVALS` | off | `1` lets approvers approve writes in the chat client |
 | `COMPOSER_RUN_LOG`, `COMPOSER_SCRIPTS` | `runs.jsonl`, `$COMPOSER_PLUGINS/scripts` | metrics log, saved scripts |
@@ -190,15 +190,21 @@ oidc:                                     # Authentik, Keycloak, any OpenID issu
     audience: [composer]
     scopes_claim: groups
     grants: { admins: [search, execute, approve] }
-admin_login:                              # sign in to /admin through that provider
+login:                                    # people sign in through that provider
   provider: authentik
   client_id: composer
-  client_secret_env: COMPOSER_ADMIN_CLIENT_SECRET
+  client_secret_env: COMPOSER_LOGIN_CLIENT_SECRET
 ```
 
-`/.well-known/oauth-protected-resource` and the 401 challenge point MCP clients such as
-claude.ai at your identity provider. Register `<resource>/admin/oauth/callback` as a
-redirect URI for the admin login.
+With `login`, an MCP client needs only the URL (`https://composer.example.com/mcp`). The
+Composer is the authorization server it finds: it registers the client itself (only
+Claude's callbacks and loopback addresses are accepted), sends you to the provider to sign
+in, and issues its own tokens (one hour, refreshed for 30 days). Your scopes come from the
+provider, and every refresh asks the provider again, so access removed there ends within
+the hour. The same login signs you in to `/admin`. Register `<resource>/oauth/callback` and
+`<resource>/admin/oauth/callback` as redirect URIs on the provider's client, and allow it
+refresh tokens (`offline_access`). Without `login`, MCP clients go to the providers
+directly and need a preconfigured client.
 
 ## Safety
 
@@ -234,6 +240,7 @@ src/
   scripts.rs     saved scripts; lint.rs and dts.rs check and type them
   policy/        pins, risk, autonomy, approvals
   auth.rs        tokens and OIDC; secrets.rs, the encrypted secret store
+  issuer.rs      the OAuth server MCP clients sign in through (registration, tokens)
   memory/        SQLite (FTS5), files and in-memory stores
   telemetry/     run log and stats
 official/        official plugins (Todoist, Gmail), built into the binary

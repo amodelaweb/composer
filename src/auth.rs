@@ -47,14 +47,15 @@ pub struct AuthConfig {
     pub tokens: Vec<TokenEntry>,
     #[serde(default)]
     pub oidc: Vec<OidcConfig>,
-    /// Browser sign-in for the admin page through one of the `oidc` providers.
-    pub admin_login: Option<AdminLogin>,
+    /// Sign-in through one of the `oidc` providers: for the admin page, and for MCP clients,
+    /// which then need only this server's URL (it registers them and issues their tokens).
+    pub login: Option<Login>,
 }
 
-/// The admin page signs people in with the authorization-code flow; the access token it gets is
-/// checked like any bearer token, and only `approve` holders get a session.
+/// People sign in with the authorization-code flow at the provider; the access token that comes
+/// back is checked like any bearer token, and its scopes are what the person gets.
 #[derive(Debug, Clone, Deserialize)]
-pub struct AdminLogin {
+pub struct Login {
     /// Name of an `oidc` provider.
     pub provider: String,
     pub client_id: String,
@@ -62,10 +63,18 @@ pub struct AdminLogin {
     pub client_secret_env: Option<String>,
     #[serde(default = "default_login_scopes")]
     pub scopes: Vec<String>,
+    /// Where MCP clients that register themselves may be sent back to. Loopback addresses
+    /// (`http://localhost:<port>/…`, `http://127.0.0.1:<port>/…`) are always allowed.
+    #[serde(default = "default_client_redirects")]
+    pub client_redirects: Vec<String>,
 }
 
 fn default_login_scopes() -> Vec<String> {
     ["openid", "profile", "email"].map(String::from).to_vec()
+}
+
+fn default_client_redirects() -> Vec<String> {
+    ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"].map(String::from).to_vec()
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,10 +118,12 @@ struct Provider {
 pub struct Auth {
     resource: Option<String>,
     /// The admin login and its provider's issuer.
-    admin_login: Option<(AdminLogin, String)>,
+    login: Option<(Login, String)>,
     tokens: Vec<(String, [u8; 32], BTreeSet<String>)>,
     providers: Vec<Provider>,
     http: reqwest::Client,
+    /// Tokens this server issued to MCP clients (set once the store is open).
+    issuer: std::sync::OnceLock<std::sync::Arc<crate::issuer::Issuer>>,
 }
 
 fn scopes(list: &[String], context: &str) -> anyhow::Result<BTreeSet<String>> {
@@ -181,14 +192,14 @@ impl Auth {
             };
             providers.push(Provider { audience, cfg: p, keys: tokio::sync::RwLock::new(None) });
         }
-        let admin_login = match config.admin_login {
+        let login = match config.login {
             Some(l) => {
                 let p = providers
                     .iter()
                     .find(|p| p.cfg.name == l.provider)
-                    .with_context(|| format!("admin_login: no oidc provider named {}", l.provider))?;
+                    .with_context(|| format!("login: no oidc provider named {}", l.provider))?;
                 if resource.is_none() {
-                    bail!("admin_login needs `resource`, the public URL its redirect goes to");
+                    bail!("login needs `resource`, the public URL its redirect goes to");
                 }
                 let issuer = p.cfg.issuer.clone();
                 Some((l, issuer))
@@ -198,10 +209,17 @@ impl Auth {
         if tokens.is_empty() && providers.is_empty() {
             bail!("no authentication configured: add tokens or oidc providers to auth.yaml, or set COMPOSER_DEV_TOKEN");
         }
-        Ok(Self { resource, admin_login, tokens, providers, http: reqwest::Client::new() })
+        Ok(Self { resource, login, tokens, providers, http: reqwest::Client::new(), issuer: Default::default() })
+    }
+
+    pub fn set_issuer(&self, issuer: std::sync::Arc<crate::issuer::Issuer>) {
+        let _ = self.issuer.set(issuer);
     }
 
     pub async fn authenticate(&self, bearer: &str) -> Result<Principal, String> {
+        if bearer.starts_with(crate::issuer::ACCESS_PREFIX) {
+            return self.issuer.get().ok_or("no token issuer")?.verify(bearer);
+        }
         // A JWT whose issuer is a configured provider is verified by that provider only.
         if let Some(iss) = unverified_issuer(bearer)
             && let Some(p) = self.providers.iter().find(|p| p.cfg.issuer == iss)
@@ -220,8 +238,8 @@ impl Auth {
         found.ok_or_else(|| "invalid token".into())
     }
 
-    pub fn admin_login(&self) -> Option<(&AdminLogin, &str)> {
-        self.admin_login.as_ref().map(|(l, i)| (l, i.as_str()))
+    pub fn login(&self) -> Option<(&Login, &str)> {
+        self.login.as_ref().map(|(l, i)| (l, i.as_str()))
     }
 
     pub fn resource(&self) -> Option<&str> {
@@ -232,7 +250,12 @@ impl Auth {
     pub fn metadata(&self) -> Value {
         json!({
             "resource": self.resource.as_ref().map(|r| format!("{r}/mcp")),
-            "authorization_servers": self.providers.iter().map(|p| &p.cfg.issuer).collect::<Vec<_>>(),
+            // With a login, this server is the authorization server MCP clients use (it can
+            // register them); otherwise they go to the providers directly.
+            "authorization_servers": match (&self.login, &self.resource) {
+                (Some(_), Some(r)) => vec![r.clone()],
+                _ => self.providers.iter().map(|p| p.cfg.issuer.clone()).collect::<Vec<_>>(),
+            },
             "scopes_supported": SCOPES.iter().map(|s| format!("composer:{s}")).collect::<Vec<_>>(),
             "bearer_methods_supported": ["header"],
             "resource_name": "Composer",
