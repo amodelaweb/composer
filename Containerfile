@@ -19,14 +19,19 @@ USER tester
 CMD ["cargo", "test", "--release", "--locked"]
 
 FROM docker.io/library/debian:bookworm-slim
-# bubblewrap: the executor sandbox. git: `composer add <git url>`. Add nodejs for npx-based upstreams.
+# bubblewrap: the executor sandbox. git: `composer add <git url>`.
 RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap ca-certificates git && rm -rf /var/lib/apt/lists/*
+# Stdio upstreams are mostly `npx …` or `uvx …`: Node and uv from their official images.
+COPY --from=docker.io/library/node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=docker.io/library/node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 # Fixed uid, so a host data directory can be owned by it: chown 10001 <dir>.
 RUN useradd --system --uid 10001 --home /var/lib/composer --create-home composer
 COPY --from=build /src/target/release/composer /usr/local/bin/composer
 USER composer
 WORKDIR /var/lib/composer
-ENV COMPOSER_ADDR=0.0.0.0:8787 COMPOSER_PLUGINS=/etc/composer/plugins COMPOSER_STORE=sqlite:/var/lib/composer/composer.db \
+ENV COMPOSER_ADDR=0.0.0.0:8787 COMPOSER_PLUGINS=/var/lib/composer/plugins COMPOSER_STORE=sqlite:/var/lib/composer/composer.db \
     COMPOSER_RUN_LOG=/var/lib/composer/runs.jsonl
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/composer"]
