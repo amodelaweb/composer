@@ -2,6 +2,7 @@ mod admin;
 mod auth;
 mod capabilities;
 mod dts;
+mod events;
 mod issuer;
 mod judge;
 mod lint;
@@ -14,6 +15,7 @@ mod scripts;
 mod secrets;
 mod server;
 mod telemetry;
+mod triggers;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -135,26 +137,32 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     // Small models for `judge` in snippets, from models.yaml beside the plugins.
     let models = std::env::var("COMPOSER_MODELS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("models.yaml"));
     let judge = Arc::new(judge::Judge::load(&models)?);
+    // Events triggers emit and agents subscribe to.
+    let bus = Arc::new(events::Bus::new(store.clone()));
     if !judge.config.models.is_empty() {
         tracing::info!("judge models: {}", judge.names().join(", "));
     }
     // Where `connect` links point: the public URL behind a proxy, else the bind address.
     let admin_url = format!("{}/admin", auth.resource().map_or_else(|| format!("http://{addr}"), str::to_string));
+    // One Composer, shared by every MCP session and by the triggers.
+    let composer = server::Composer {
+        run_log,
+        catalog: mcp_catalog,
+        registry: mcp_registry,
+        paused,
+        host_approvals,
+        scripts_dir,
+        launcher,
+        store: store.clone(),
+        admin_url,
+        judge,
+        bus: bus.clone(),
+    };
+    // Triggers: schedules, webhooks and upstream events that run scripts and wake agents.
+    let triggers = triggers::Triggers::new(triggers::dir(plugins), composer.clone(), bus, store.clone());
+    triggers.start();
     let mcp = StreamableHttpService::new(
-        move || {
-            Ok(server::Composer {
-                run_log: run_log.clone(),
-                catalog: mcp_catalog.clone(),
-                registry: mcp_registry.clone(),
-                paused: paused.clone(),
-                host_approvals,
-                scripts_dir: scripts_dir.clone(),
-                launcher: launcher.clone(),
-                store: store.clone(),
-                admin_url: admin_url.clone(),
-                judge: judge.clone(),
-            })
-        },
+        move || Ok(composer.clone()),
         LocalSessionManager::default().into(),
         // Behind a reverse proxy, requests carry the public host named by `resource`.
         StreamableHttpServerConfig::default().with_allowed_hosts(auth.allowed_hosts()),
@@ -209,6 +217,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         .merge(health)
         .merge(admin_api)
         .merge(admin::public(admin))
+        .merge(triggers::router(triggers))
         .merge(issuer);
 
     // Upstreams that were down at start, or dropped since, come back without a restart.

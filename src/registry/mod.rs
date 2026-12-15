@@ -117,7 +117,7 @@ fn load_provides(
 }
 
 /// Namespaces the sandbox defines itself; no plugin may take them.
-pub const RESERVED: [&str; 8] = ["memory", "scripts", "ui", "console", "mail", "calendar", "tasks", "judge"];
+pub const RESERVED: [&str; 9] = ["memory", "scripts", "ui", "console", "mail", "calendar", "tasks", "judge", "events"];
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -339,6 +339,42 @@ impl Entry {
                 Err(format!("{}.{tool}: {e}", self.namespace))
             }
             Err(Failure::Upstream(e)) => Err(format!("{}.{tool}: {e}", self.namespace)),
+        }
+    }
+
+    /// A request outside the core protocol (an extension method such as `events/poll`) to an
+    /// MCP upstream, on the same connection tool calls use. Errors carry the JSON-RPC code.
+    pub async fn custom(&self, method: &str, params: Value) -> Result<Value, (i32, String)> {
+        use rmcp::model::{ClientRequest, CustomRequest, ServerResult};
+        let mut conn = self.conn.lock().await;
+        let stale = conn.as_ref().is_none_or(|c| c.expires.is_some_and(|e| Instant::now() + TOKEN_MARGIN > e));
+        if stale {
+            if let Some(Conn { backend: Backend::Mcp(client), .. }) = conn.take() {
+                let _ = client.cancel().await;
+            }
+            *conn = Some(self.connect().await.map_err(|e| (0, format!("{}: {e:#}", self.name)))?);
+        }
+        let Some(Conn { backend: Backend::Mcp(client), .. }) = conn.as_ref() else {
+            return Err((-32601, format!("{} is not an MCP server", self.name)));
+        };
+        let mut request = CustomRequest::new(method, Some(params));
+        // Declares the extensions this client speaks, per request (protocol 2026-07-28).
+        let mut meta = rmcp::model::RequestMetaObject::new();
+        meta.0.0.insert(
+            "io.modelcontextprotocol/clientCapabilities".into(),
+            serde_json::json!({"extensions": {crate::events::EXTENSION: {}}}),
+        );
+        request.extensions.insert(meta);
+        let sent = tokio::time::timeout(CALL_TIMEOUT, client.send_request(ClientRequest::CustomRequest(request))).await;
+        match sent {
+            Err(_) => Err((0, format!("{}: {method} timed out", self.name))),
+            Ok(Ok(ServerResult::CustomResult(r))) => Ok(r.0),
+            Ok(Ok(other)) => Err((0, format!("{}: unexpected answer to {method}: {other:?}", self.name))),
+            Ok(Err(rmcp::service::ServiceError::McpError(e))) => Err((e.code.0, e.message.to_string())),
+            Ok(Err(e)) => {
+                *conn = None; // reconnect next time
+                Err((0, format!("{}: {e}", self.name)))
+            }
         }
     }
 

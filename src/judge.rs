@@ -139,7 +139,7 @@ impl Judge {
                     Field { kind: Kind::Enum(labels), optional: false, description: None },
                 )])
             }
-            "extract" => parse_fields(&args["fields"])?,
+            "extract" => parse_fields(&args["fields"], "judge.extract")?,
             other => return Err(format!("judge has no {other}; use classify or extract")),
         };
         let name = match args["model"].as_str().or(self.config.default.as_deref()) {
@@ -163,7 +163,7 @@ impl Judge {
             "anthropic" => self.anthropic(model, &instructions, text, &schema).await?,
             _ => self.openai(model, &instructions, text, &schema).await?,
         };
-        let answer = check(&fields, raw, self.config.max_field_chars)?;
+        let answer = check(&fields, raw, self.config.max_field_chars, "judge")?;
         Ok((answer, Usage { model: name, input_tokens, output_tokens }))
     }
 
@@ -255,7 +255,7 @@ fn parse_json(content: &str) -> Result<Value, String> {
 }
 
 #[derive(Debug)]
-enum Kind {
+pub(crate) enum Kind {
     String,
     Number,
     Integer,
@@ -265,7 +265,7 @@ enum Kind {
 }
 
 #[derive(Debug)]
-struct Field {
+pub(crate) struct Field {
     kind: Kind,
     optional: bool,
     description: Option<String>,
@@ -273,24 +273,24 @@ struct Field {
 
 /// The same field language as `ui.form`: `"string"`, `"number"`, `"integer"`, `"boolean"`,
 /// `"date"`, or `{ type?, enum?, optional?, description? }`. Flat on purpose.
-fn parse_fields(v: &Value) -> Result<BTreeMap<String, Field>, String> {
+pub(crate) fn parse_fields(v: &Value, what: &str) -> Result<BTreeMap<String, Field>, String> {
     let map = v
         .as_object()
         .filter(|m| !m.is_empty() && m.len() <= MAX_FIELDS)
-        .ok_or_else(|| format!("judge.extract: `fields` must be an object with 1 to {MAX_FIELDS} fields"))?;
+        .ok_or_else(|| format!("{what}: `fields` must be an object with 1 to {MAX_FIELDS} fields"))?;
     let kind_of = |t: &str| match t {
         "string" => Ok(Kind::String),
         "number" => Ok(Kind::Number),
         "integer" => Ok(Kind::Integer),
         "boolean" => Ok(Kind::Boolean),
         "date" => Ok(Kind::Date),
-        other => Err(format!("judge.extract: unknown field type {other:?}")),
+        other => Err(format!("{what}: unknown field type {other:?}")),
     };
     let mut out = BTreeMap::new();
     for (name, spec) in map {
         let ok_name = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && name.len() <= 40;
         if !ok_name {
-            return Err(format!("judge.extract: field name {name:?} must be letters, digits and _"));
+            return Err(format!("{what}: field name {name:?} must be letters, digits and _"));
         }
         let field = match spec {
             Value::String(t) => Field { kind: kind_of(t)?, optional: false, description: None },
@@ -299,7 +299,7 @@ fn parse_fields(v: &Value) -> Result<BTreeMap<String, Field>, String> {
                     Some(values) => {
                         let values: Vec<String> = values.iter().filter_map(Value::as_str).map(str::to_string).collect();
                         if values.is_empty() || values.len() > MAX_LABELS {
-                            return Err(format!("judge.extract: {name}.enum must be 1 to {MAX_LABELS} strings"));
+                            return Err(format!("{what}: {name}.enum must be 1 to {MAX_LABELS} strings"));
                         }
                         Kind::Enum(values)
                     }
@@ -311,7 +311,7 @@ fn parse_fields(v: &Value) -> Result<BTreeMap<String, Field>, String> {
                     description: o.get("description").and_then(Value::as_str).map(str::to_string),
                 }
             }
-            _ => return Err(format!("judge.extract: field {name} must be a type name or an object")),
+            _ => return Err(format!("{what}: field {name} must be a type name or an object")),
         };
         out.insert(name.clone(), field);
     }
@@ -319,7 +319,7 @@ fn parse_fields(v: &Value) -> Result<BTreeMap<String, Field>, String> {
 }
 
 /// A strict JSON schema: every field required, optional ones nullable, nothing else allowed.
-fn json_schema(fields: &BTreeMap<String, Field>) -> Value {
+pub(crate) fn json_schema(fields: &BTreeMap<String, Field>) -> Value {
     let mut props = Map::new();
     for (name, f) in fields {
         let mut p = match &f.kind {
@@ -342,12 +342,17 @@ fn json_schema(fields: &BTreeMap<String, Field>) -> Value {
 }
 
 /// The answer, checked field by field; anything else is refused rather than passed on.
-fn check(fields: &BTreeMap<String, Field>, raw: Value, max_chars: usize) -> Result<Value, String> {
-    let obj = raw.as_object().ok_or("judge: the answer is not an object")?;
+pub(crate) fn check(
+    fields: &BTreeMap<String, Field>,
+    raw: Value,
+    max_chars: usize,
+    what: &str,
+) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or_else(|| format!("{what}: not an object"))?;
     let mut out = Map::new();
     for (name, f) in fields {
         let v = obj.get(name).cloned().unwrap_or(Value::Null);
-        let bad = |why: &str| Err(format!("judge: field {name} {why}"));
+        let bad = |why: &str| Err(format!("{what}: field {name} {why}"));
         if v.is_null() {
             if !f.optional {
                 return bad("is missing");

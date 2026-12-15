@@ -104,6 +104,16 @@ impl Script {
         let mut queue = vec![self];
         while let Some(script) = queue.pop() {
             for (plugin, uses) in &script.uses {
+                if plugin == "events" {
+                    for verb in &uses.tools {
+                        if verb == "emit" {
+                            allowed.insert(("events".into(), verb.clone()));
+                        } else {
+                            errors.push(format!("{}: events has no {verb}; use emit", script.name));
+                        }
+                    }
+                    continue;
+                }
                 if plugin == "judge" {
                     for verb in &uses.tools {
                         if crate::judge::VERBS.contains(&verb.as_str()) {

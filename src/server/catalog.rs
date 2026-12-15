@@ -20,7 +20,7 @@ const MAX_LIMIT: usize = 100;
 
 /// The `search` tool description: compact SDL so the agent never needs introspection.
 pub const SEARCH_DESCRIPTION: &str = "Query the catalog of upstream MCP servers, their tools and saved scripts with GraphQL. Start with { find(query: \"what you want to do\") { kind name summary typescript } }: it ranks saved scripts, capability verbs (mail, calendar, tasks) and upstream tools by your words and returns each one's TypeScript interface, ready to call in execute. A saved script costs less than new code. Select only the fields you need; { declarations(upstream: \"todoist\") } gives a whole upstream. Tools with risk unclassified are denied.
-type Query { find(query: String!, limit: Int = 5): [Hit!]!  capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, limit: Int = 20): [Tool!]! }
+type Query { find(query: String!, limit: Int = 5): [Hit!]!  triggers: JSON!  capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, limit: Int = 20): [Tool!]! }
 type Upstream { name: String!  namespace: String!  connected: Boolean!  error: String  toolCount: Int!  tools(match: String, limit: Int = 20): [Tool!]! }
 type Script { name: String!  description: String!  signature: String!  enabled: Boolean!  tool: Boolean!  uses: JSON!  inputSchema: JSON! }
 type Proposal { id: String!  tool: String!  args: JSON!  reason: String!  status: String!  result: JSON  error: String  createdAt: Int! }
@@ -131,6 +131,15 @@ impl Query {
         }
         hits.sort_by_key(|h| std::cmp::Reverse(h.0));
         hits.into_iter().take(limit).map(|(_, h)| h).collect()
+    }
+
+    /// Triggers (schedules, webhooks, upstream events) with their last runs, the event types
+    /// they emit, and trigger files that failed to load.
+    async fn triggers(&self) -> Json<Value> {
+        Json(
+            crate::triggers::active()
+                .map_or_else(|| serde_json::json!({"triggers": [], "errors": []}), |t| t.summary()),
+        )
     }
 
     /// Capability accounts (`mail`, `calendar`, `tasks`) and the plugins behind them.

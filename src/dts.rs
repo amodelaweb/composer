@@ -31,6 +31,10 @@ declare const judge: {
   classify<L extends string>(args: { text: string; labels: L[]; instructions?: string; model?: string }): Promise<{ label: L }>;
   extract(args: { text: string; fields: Record<string, JudgeField>; instructions?: string; model?: string }): Promise<Record<string, any>>;
 };
+/** Wakes agents subscribed to an event type a trigger declares under `emits`; `data` must fit its payload. */
+declare const events: {
+  emit(args: { name: string; data: Record<string, unknown>; id?: string }): Promise<{ emitted: boolean }>;
+};
 declare const ui: {
   ask(message: string): Promise<string | null>;
   confirm(message: string): Promise<boolean>;
