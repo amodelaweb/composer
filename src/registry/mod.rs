@@ -33,9 +33,52 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    capabilities,
     policy::{self, Decision, Pin, Rule, approvals::Approvals},
     runtime::{Answer, AskFn, Question},
 };
+
+/// Reads each `provides` adapter from inside the plugin folder and checks its contract.
+#[allow(clippy::type_complexity)]
+fn load_provides(
+    m: &Manifest,
+    dir: &Path,
+) -> anyhow::Result<(Vec<capabilities::Provider>, BTreeMap<String, BTreeMap<String, Vec<String>>>)> {
+    let (mut providers, mut calls) = (Vec::new(), BTreeMap::new());
+    for p in &m.provides {
+        let Some(contract) = capabilities::contract(&p.capability) else {
+            bail!("{}: unknown capability {:?}; known: mail, calendar, tasks", m.name, p.capability);
+        };
+        let account = p.account.clone().unwrap_or_else(|| namespace(&m.name));
+        let ident = account.starts_with(|c: char| c.is_ascii_alphabetic())
+            && account.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !ident || ["all", "accounts", "caps"].contains(&account.as_str()) {
+            bail!("{}: account {account:?} must be an identifier other than all, accounts, caps", m.name);
+        }
+        let rel = Path::new(&p.adapter);
+        if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            bail!("{}: adapter {} must be a file inside the plugin folder", m.name, p.adapter);
+        }
+        let adapter =
+            std::fs::read_to_string(dir.join(rel)).with_context(|| format!("{}: reading {}", m.name, p.adapter))?;
+        for verb in p.calls.keys() {
+            if !contract.verbs.iter().any(|(v, _)| v == verb) {
+                bail!("{}: {} has no verb {verb}", m.name, p.capability);
+            }
+        }
+        calls.insert(p.capability.clone(), p.calls.clone());
+        providers.push(capabilities::Provider {
+            capability: p.capability.clone(),
+            account,
+            namespace: namespace(&m.name),
+            adapter,
+        });
+    }
+    Ok((providers, calls))
+}
+
+/// Namespaces the sandbox defines itself; no plugin may take them.
+pub const RESERVED: [&str; 7] = ["memory", "scripts", "ui", "console", "mail", "calendar", "tasks"];
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -54,6 +97,22 @@ pub struct Manifest {
     /// Per-tool autonomy; tools not listed: reads auto, writes approve.
     #[serde(default)]
     pub autonomy: BTreeMap<String, Rule>,
+    /// Capabilities this plugin implements for an account, through an adapter file.
+    #[serde(default)]
+    pub provides: Vec<ProvidesSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProvidesSpec {
+    /// `mail`, `calendar` or `tasks`.
+    pub capability: String,
+    /// Defaults to the plugin name; must be a JS identifier.
+    pub account: Option<String>,
+    /// Adapter file in the plugin folder.
+    pub adapter: String,
+    /// Provider tools each verb calls, so scripts can declare `uses: { mail: { tools: [list] } }`.
+    #[serde(default)]
+    pub calls: BTreeMap<String, Vec<String>>,
 }
 
 /// Exactly one of `url`, `command`, `openapi` or `cli`.
@@ -143,6 +202,10 @@ pub struct Entry {
     pub risk: BTreeMap<String, String>,
     pub pins: BTreeMap<String, String>,
     pub autonomy: BTreeMap<String, Rule>,
+    /// Capability accounts this plugin backs.
+    pub provides: Vec<capabilities::Provider>,
+    /// Per provided capability: verb -> provider tools it calls.
+    pub provides_calls: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     spec: UpstreamSpec,
     /// Last discovered definitions, or why discovery failed.
     pub tools: RwLock<Result<Vec<Tool>, String>>,
@@ -262,6 +325,8 @@ impl Entry {
             risk,
             pins,
             autonomy: BTreeMap::new(),
+            provides: vec![],
+            provides_calls: BTreeMap::new(),
             spec,
             tools: RwLock::new(tools),
             version: RwLock::new(None),
@@ -367,7 +432,17 @@ impl Registry {
                     Ok(s) => serde_json::from_str(&s).with_context(|| format!("parsing {}", pins_path.display()))?,
                     Err(_) => BTreeMap::new(),
                 };
+                if RESERVED.contains(&namespace(&m.name).as_str()) {
+                    anyhow::bail!(
+                        "plugin {} would shadow the built-in `{}` namespace; rename it",
+                        m.name,
+                        namespace(&m.name)
+                    );
+                }
+                let (provides, provides_calls) = load_provides(&m, &plugin_dir)?;
                 entries.push(Entry {
+                    provides,
+                    provides_calls,
                     namespace: namespace(&m.name),
                     forwarder: Forwarder { plugin: m.name.clone(), ..Default::default() },
                     name: m.name,
@@ -384,6 +459,21 @@ impl Registry {
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Self { entries, approvals: Approvals::default() })
+    }
+
+    /// Retries every upstream that is not connected; logs what came back.
+    pub async fn reconnect_failed(&self) {
+        let down = self.entries.iter().filter(|e| e.snapshot().is_err());
+        let attempts = down.map(|e| async move {
+            match e.discover().await {
+                Ok(t) => tracing::info!("upstream {} reconnected: {} tools", e.name, t.len()),
+                Err(err) => {
+                    tracing::warn!("upstream {} still down: {err:#}", e.name);
+                    *e.tools.write().expect("tools lock") = Err(format!("{err:#}"));
+                }
+            }
+        });
+        futures::future::join_all(attempts).await;
     }
 
     /// Reads manifests and connects to every upstream at once. A failing upstream is recorded, never fatal.

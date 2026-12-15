@@ -1,0 +1,246 @@
+//! Memory: a small store for rules, notes, slim data and the Composer's own state (pending
+//! proposals). One interface over interchangeable backends, chosen with `COMPOSER_STORE`:
+//! `sqlite:<path>` (default, with FTS5 keyword search), `files:<dir>` (plain JSON you can read
+//! and diff), or `memory` (gone on restart; tests).
+
+mod files;
+mod sqlite;
+
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const MAX_VALUE_BYTES: usize = 64 * 1024;
+pub const MAX_LIST: usize = 100;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    pub ns: String,
+    pub key: String,
+    pub value: Value,
+    /// Who wrote it: a caller name, or `composer` for its own state.
+    pub by: String,
+    /// Unix milliseconds.
+    pub updated_at: u64,
+}
+
+pub trait MemoryStore: Send + Sync {
+    fn put(&self, item: &Item) -> Result<(), String>;
+    fn get(&self, ns: &str, key: &str) -> Result<Option<Item>, String>;
+    fn delete(&self, ns: &str, key: &str) -> Result<bool, String>;
+    /// Keys in `ns` starting with `prefix`, sorted by key.
+    fn list(&self, ns: &str, prefix: &str, limit: usize) -> Result<Vec<Item>, String>;
+    /// Every word of `query` must appear in the key or value. Best matches first.
+    fn search(&self, ns: Option<&str>, query: &str, limit: usize) -> Result<Vec<Item>, String>;
+}
+
+pub fn open(spec: &str) -> anyhow::Result<Arc<dyn MemoryStore>> {
+    Ok(match spec.split_once(':') {
+        Some(("sqlite", path)) => Arc::new(sqlite::SqliteStore::open(path)?),
+        Some(("files", dir)) => Arc::new(files::FileStore::open(dir)?),
+        None if spec == "memory" => Arc::new(InMemory::default()),
+        _ => anyhow::bail!("COMPOSER_STORE must be sqlite:<path>, files:<dir> or memory, not {spec:?}"),
+    })
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Namespaces the agent may use: lowercase, digits, `_ . : -`, not starting with `_`
+/// (those are the Composer's own).
+pub fn check_ns(ns: &str, internal: bool) -> Result<(), String> {
+    let ok_chars = ns.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_.:-".contains(c));
+    if ns.is_empty() || ns.len() > 64 || !ok_chars {
+        return Err(format!("namespace {ns:?} must be 1-64 of a-z 0-9 _ . : -"));
+    }
+    if ns.starts_with('_') && !internal {
+        return Err(format!("namespace {ns:?} is reserved"));
+    }
+    Ok(())
+}
+
+pub fn check_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 200 || key.contains('/') || key.chars().any(char::is_control) {
+        return Err(format!("key {key:?} must be 1-200 characters, without / or control characters"));
+    }
+    Ok(())
+}
+
+/// `memory.*` from snippets: `get`, `put`, `delete`, `list`, `search`, all in agent namespaces.
+pub fn call(store: &dyn MemoryStore, verb: &str, args: &Value, by: &str) -> Result<Value, String> {
+    let s = |k: &str| args.get(k).and_then(Value::as_str);
+    let need = |k: &str| s(k).ok_or_else(|| format!("memory.{verb}: missing {k}"));
+    let limit = args.get("limit").and_then(Value::as_u64).map_or(20, |l| (l as usize).min(MAX_LIST));
+    let shown = |items: Vec<Item>| {
+        json!(
+            items
+                .into_iter()
+                .map(|i| json!({"ns": i.ns, "key": i.key, "value": i.value, "updatedAt": i.updated_at}))
+                .collect::<Vec<_>>()
+        )
+    };
+    match verb {
+        "get" => {
+            let (ns, key) = (need("ns")?, need("key")?);
+            check_ns(ns, false)?;
+            Ok(store.get(ns, key)?.map_or(Value::Null, |i| i.value))
+        }
+        "put" => {
+            let (ns, key) = (need("ns")?, need("key")?);
+            check_ns(ns, false)?;
+            check_key(key)?;
+            let value = args.get("value").cloned().ok_or("memory.put: missing value")?;
+            let size = value.to_string().len();
+            if size > MAX_VALUE_BYTES {
+                return Err(format!("memory.put: value is {size} bytes, over {MAX_VALUE_BYTES}"));
+            }
+            store.put(&Item { ns: ns.into(), key: key.into(), value, by: by.into(), updated_at: now_ms() })?;
+            Ok(json!({"saved": true}))
+        }
+        "delete" => {
+            let (ns, key) = (need("ns")?, need("key")?);
+            check_ns(ns, false)?;
+            Ok(json!({"deleted": store.delete(ns, key)?}))
+        }
+        "list" => {
+            let ns = need("ns")?;
+            check_ns(ns, false)?;
+            Ok(shown(store.list(ns, s("prefix").unwrap_or(""), limit)?))
+        }
+        "search" => {
+            let query = need("query")?;
+            if let Some(ns) = s("ns") {
+                check_ns(ns, false)?;
+            }
+            let found = store.search(s("ns"), query, limit)?;
+            // Agent searches never see the Composer's own namespaces.
+            Ok(shown(found.into_iter().filter(|i| !i.ns.starts_with('_')).collect()))
+        }
+        _ => Err(format!("memory has no {verb}")),
+    }
+}
+
+/// Words of a search query, lowercased.
+fn words(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+#[derive(Default)]
+pub struct InMemory(Mutex<std::collections::BTreeMap<(String, String), Item>>);
+
+impl MemoryStore for InMemory {
+    fn put(&self, item: &Item) -> Result<(), String> {
+        self.0.lock().expect("store lock").insert((item.ns.clone(), item.key.clone()), item.clone());
+        Ok(())
+    }
+    fn get(&self, ns: &str, key: &str) -> Result<Option<Item>, String> {
+        Ok(self.0.lock().expect("store lock").get(&(ns.into(), key.into())).cloned())
+    }
+    fn delete(&self, ns: &str, key: &str) -> Result<bool, String> {
+        Ok(self.0.lock().expect("store lock").remove(&(ns.into(), key.into())).is_some())
+    }
+    fn list(&self, ns: &str, prefix: &str, limit: usize) -> Result<Vec<Item>, String> {
+        let all = self.0.lock().expect("store lock");
+        Ok(all.values().filter(|i| i.ns == ns && i.key.starts_with(prefix)).take(limit).cloned().collect())
+    }
+    fn search(&self, ns: Option<&str>, query: &str, limit: usize) -> Result<Vec<Item>, String> {
+        let w = words(query);
+        let all = self.0.lock().expect("store lock");
+        Ok(all
+            .values()
+            .filter(|i| ns.is_none_or(|n| i.ns == n))
+            .filter(|i| {
+                let text = format!("{} {}", i.key, i.value).to_lowercase();
+                w.iter().all(|w| text.contains(w))
+            })
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use serde_json::json;
+
+    use super::{MemoryStore, call, open};
+
+    /// The same behaviour from every backend.
+    pub fn contract(store: &dyn MemoryStore) {
+        let put = |ns: &str, key: &str, v: serde_json::Value| {
+            call(store, "put", &json!({"ns": ns, "key": key, "value": v}), "token:test")
+        };
+        put("notes", "prof:smith", json!({"text": "Grades due Friday for the algebra course"})).unwrap();
+        put("notes", "prof:jones", json!({"text": "Lab report deadline moved"})).unwrap();
+        put("rules", "deadline", json!("subject contains deadline")).unwrap();
+        put("notes", "prof:smith", json!({"text": "Grades due Monday for the algebra course"})).unwrap();
+
+        assert_eq!(
+            call(store, "get", &json!({"ns": "notes", "key": "prof:smith"}), "x").unwrap()["text"],
+            "Grades due Monday for the algebra course"
+        );
+        assert_eq!(call(store, "get", &json!({"ns": "notes", "key": "nope"}), "x").unwrap(), json!(null));
+        let listed = call(store, "list", &json!({"ns": "notes", "prefix": "prof:"}), "x").unwrap();
+        assert_eq!(
+            listed.as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["prof:jones", "prof:smith"]
+        );
+
+        // Updated text is what search sees; words match in any order and case.
+        let hits = call(store, "search", &json!({"query": "ALGEBRA monday"}), "x").unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert!(call(store, "search", &json!({"query": "friday"}), "x").unwrap().as_array().unwrap().is_empty());
+        let scoped = call(store, "search", &json!({"query": "deadline", "ns": "rules"}), "x").unwrap();
+        assert_eq!(scoped.as_array().unwrap().len(), 1);
+        // Query syntax is data, not FTS operators.
+        assert!(call(store, "search", &json!({"query": "\"unbalanced OR ( NEAR*"}), "x").is_ok());
+
+        assert_eq!(call(store, "delete", &json!({"ns": "notes", "key": "prof:jones"}), "x").unwrap()["deleted"], true);
+        assert_eq!(call(store, "get", &json!({"ns": "notes", "key": "prof:jones"}), "x").unwrap(), json!(null));
+
+        assert!(
+            call(store, "put", &json!({"ns": "_proposals", "key": "k", "value": 1}), "x")
+                .unwrap_err()
+                .contains("reserved")
+        );
+        assert!(call(store, "put", &json!({"ns": "Bad NS", "key": "k", "value": 1}), "x").is_err());
+        assert!(call(store, "put", &json!({"ns": "n", "key": "a/b", "value": 1}), "x").is_err());
+        assert!(
+            call(store, "put", &json!({"ns": "n", "key": "big", "value": "x".repeat(70_000)}), "x")
+                .unwrap_err()
+                .contains("over")
+        );
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("composer-store-{name}-{}-{}", std::process::id(), super::now_ms()))
+    }
+
+    #[test]
+    fn in_memory_store_meets_the_contract() {
+        contract(open("memory").unwrap().as_ref());
+    }
+
+    #[test]
+    fn sqlite_store_meets_the_contract_and_survives_reopening() {
+        let path = temp("sqlite").with_extension("db");
+        let spec = format!("sqlite:{}", path.display());
+        contract(open(&spec).unwrap().as_ref());
+        let again = open(&spec).unwrap();
+        assert_eq!(
+            call(again.as_ref(), "get", &json!({"ns": "rules", "key": "deadline"}), "x").unwrap(),
+            json!("subject contains deadline")
+        );
+    }
+
+    #[test]
+    fn file_store_meets_the_contract_and_is_plain_json() {
+        let dir = temp("files");
+        contract(open(&format!("files:{}", dir.display())).unwrap().as_ref());
+        let text = std::fs::read_to_string(dir.join("rules").join("deadline.json")).unwrap();
+        assert!(text.contains("subject contains deadline"));
+    }
+}

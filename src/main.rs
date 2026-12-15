@@ -1,6 +1,8 @@
 mod auth;
+mod capabilities;
 mod dts;
 mod lint;
+mod memory;
 mod policy;
 mod registry;
 mod runtime;
@@ -97,7 +99,11 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let addr = std::env::var("COMPOSER_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
     let log_path = std::env::var("COMPOSER_RUN_LOG").unwrap_or_else(|_| "runs.jsonl".into());
 
-    let registry = Arc::new(registry::Registry::load(plugins).await?);
+    let store = memory::open(&std::env::var("COMPOSER_STORE").unwrap_or_else(|_| "sqlite:composer.db".into()))?;
+    let mut registry = registry::Registry::load(plugins).await?;
+    // Pending proposals live in the store, so a restart does not lose them.
+    registry.approvals = policy::approvals::Approvals::with_store(store.clone()).map_err(anyhow::Error::msg)?;
+    let registry = Arc::new(registry);
     let scripts_dir = scripts_dir(plugins);
     let catalog = server::catalog::schema(registry.clone(), scripts_dir.clone(), PathBuf::from(&log_path));
     let approvals = axum::Router::new()
@@ -117,15 +123,16 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let launcher = Arc::new(sandbox::Launcher::current()?);
     let mcp = StreamableHttpService::new(
         move || {
-            Ok(server::Composer::new(
-                run_log.clone(),
-                mcp_catalog.clone(),
-                mcp_registry.clone(),
-                paused.clone(),
+            Ok(server::Composer {
+                run_log: run_log.clone(),
+                catalog: mcp_catalog.clone(),
+                registry: mcp_registry.clone(),
+                paused: paused.clone(),
                 host_approvals,
-                scripts_dir.clone(),
-                launcher.clone(),
-            ))
+                scripts_dir: scripts_dir.clone(),
+                launcher: launcher.clone(),
+                store: store.clone(),
+            })
         },
         LocalSessionManager::default().into(),
         // Behind a reverse proxy, requests carry the public host named by `resource`.
@@ -154,12 +161,45 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
             "/.well-known/oauth-protected-resource/mcp",
             axum::routing::get(move || async move { axum::Json(metadata) }),
         );
-    let app = mcp.merge(graphql).merge(approvals).merge(well_known);
+    // Liveness only: upstream detail stays behind auth (`{ upstreams }` in search).
+    let health = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
+    let app = mcp.merge(graphql).merge(approvals).merge(well_known).merge(health);
+
+    // Upstreams that were down at start, or dropped since, come back without a restart.
+    let watched = registry.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(RECONNECT_EVERY);
+        every.tick().await;
+        loop {
+            every.tick().await;
+            watched.reconnect_failed().await;
+        }
+    });
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("composer listening on http://{addr}/mcp");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
+    tracing::info!("composer stopped");
     Ok(())
+}
+
+const RECONNECT_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Resolves on Ctrl-C or SIGTERM, so systemd and containers stop the server cleanly.
+async fn shutdown() {
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term => {}
+    }
+    tracing::info!("shutting down");
 }
 
 /// Saved scripts live beside the plugins, in the same private repo.
@@ -171,7 +211,11 @@ async fn lint_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Res
     let typecheck = !args.iter().any(|a| a == "--no-typecheck");
     let only: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
     let registry = registry::Registry::load(plugins).await?;
-    let report = lint::lint(&registry, &scripts_dir(plugins), &only, typecheck);
+    let mut report = lint::lint(&registry, &scripts_dir(plugins), &only, typecheck);
+    if only.is_empty() {
+        let all = scripts::load(&scripts_dir(plugins)).0;
+        report.extend(lint::lint_adapters(&registry, &all, typecheck));
+    }
     if report.is_empty() {
         println!("no scripts in {}", scripts_dir(plugins).display());
     }

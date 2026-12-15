@@ -154,13 +154,80 @@ primitive types and enum values fail with a precise message.
 
 The log stores sizes, hashes and timings only, never code, arguments or results.
 
+## Capabilities: one interface, many providers
+
+`mail`, `calendar` and `tasks` are contracts the Composer defines. A plugin provides one
+for an account through a small JavaScript adapter that maps the provider's own tools onto
+the contract's verbs and returns items in one shape:
+
+```yaml
+# official/todoist/manifest.yaml (excerpt)
+provides:
+  - capability: tasks
+    account: todoist
+    adapter: tasks.js
+    calls: { find: [findTasks], create: [addTasks], update: [updateTasks, completeTasks, uncompleteTasks, fetchObject] }
+```
+
+```js
+// official/todoist/tasks.js (excerpt): native id and fields; the capability adds the account
+async find({ query, limit = 20 }, up) {
+  const r = await up.findTasks(query ? { searchText: query, limit } : { limit });
+  return r.tasks.map(item);   // item: { id, title, due, priority, done }
+},
+```
+
+In snippets: `tasks.todoist.find({})` or `mail.work.list({})` for one account, or `mail.all.list({})` for all of them,
+which returns `{ items, errors: [{ account, code, message }], partial }`: items merged
+newest first, a failed account reported with a code (`auth_expired`, `rate_limited`,
+`not_found`, `unavailable`) instead of failing the call. Ids are `account:nativeId`, and an
+id from one account is refused by another. `mail.accounts` and `mail.caps("work")` list
+what is there. A write the gate holds comes back as the pending proposal.
+
+- Adapters run in the sandbox and call the provider through its namespace, so pins, risk,
+  autonomy, approvals and metrics apply to every call they make.
+- Scripts declare capability verbs: `uses: { mail: { tools: [list] } }` expands to the
+  `calls` of every provider.
+- `composer lint` also checks adapters: they compile, their `calls` exist, and they
+  typecheck against the contract with `up` typed as the provider's real API.
+- The official Todoist plugin provides `tasks` (`find`, `create`, `update`).
+
+## Memory
+
+`memory.get/put/delete/list/search({ ns, key, value, query })` in snippets reads and writes
+the Composer's store, chosen with `COMPOSER_STORE`:
+
+| `COMPOSER_STORE` | Backend |
+|---|---|
+| `sqlite:<path>` (default `sqlite:composer.db`) | SQLite with FTS5 keyword search, WAL mode |
+| `files:<dir>` | one JSON file per item, to read, diff and keep in git |
+| `memory` | gone on restart (tests) |
+
+Namespaces starting with `_` belong to the Composer: pending proposals live in
+`_proposals`, so they survive restarts (a write that was running when the server stopped
+is marked failed, not re-run). Values are capped at 64 KB.
+
+## Running 24/7 on Linux
+
+- `deploy/composer.service`: a hardened systemd unit (dynamic user, read-only system,
+  state in `/var/lib/composer`, secrets from `/etc/composer/env`, plugins from your private
+  repo in `/etc/composer/plugins`).
+- `Containerfile`: `podman build -t composer .` for the runtime image;
+  `podman build --target test -t composer-test .` runs the whole suite on Linux. Run
+  containers with `--security-opt seccomp=unconfined` (or a seccomp profile allowing user
+  namespaces): bubblewrap needs them for the executor sandbox.
+- Install `bubblewrap`: the executor runs under `bwrap` (read-only filesystem, no network,
+  cleared environment, dies with the server), falling back to `unshare` without it.
+- `/healthz` answers `ok` without auth; SIGTERM shuts down cleanly; upstreams that are down
+  are retried every five minutes, so a provider outage needs no restart.
+
 ## Sandbox
 
 Every snippet runs in its own child process (`composer sandbox`), never in the server:
 
 - empty environment, so no tokens or credentials are in reach;
-- under the OS sandbox: macOS `sandbox-exec` denies network and file writes; on Linux it
-  runs in fresh user and network namespaces (`unshare`);
+- under the OS sandbox: macOS `sandbox-exec` denies network and file writes; on Linux
+  bubblewrap gives a read-only filesystem and new namespaces with no network;
 - QuickJS limits inside (64 MB memory, 1 MB stack, 30 s of JavaScript time, 50 upstream
   calls, 10 questions), and the parent kills a child that computes without talking;
 - results over 4 MB are cut off at the pipe; results to the model are shaped: arrays over

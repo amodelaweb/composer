@@ -3,17 +3,21 @@
 use std::{
     collections::{HashMap, VecDeque},
     io::Read,
-    sync::Mutex,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const EXPIRY: Duration = Duration::from_secs(24 * 3600);
+use crate::memory::{Item, MemoryStore, now_ms};
+
+const EXPIRY_MS: u64 = 24 * 3600 * 1000;
+/// Store namespace for proposals; `_` keeps it out of the agent's reach.
+const NS: &str = "_proposals";
 const HOUR: Duration = Duration::from_secs(3600);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Pending,
@@ -38,7 +42,7 @@ impl Status {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proposal {
     pub id: String,
     pub namespace: String,
@@ -50,18 +54,40 @@ pub struct Proposal {
     pub error: Option<String>,
     /// Unix milliseconds.
     pub created_at: u64,
-    #[serde(skip)]
-    created: Option<Instant>,
 }
 
-// shortcut: proposals live in memory and vanish on restart; the SQLite store of step 5 keeps them.
+/// Proposals in memory, written through to the store when there is one, so they survive a
+/// restart. Rate counters stay in memory: losing them only resets an hourly window.
 #[derive(Default)]
 pub struct Approvals {
     proposals: Mutex<HashMap<String, Proposal>>,
     auto_writes: Mutex<HashMap<String, VecDeque<Instant>>>,
+    store: Option<Arc<dyn MemoryStore>>,
 }
 
 impl Approvals {
+    /// Loads stored proposals. One that was running when the server stopped is marked failed,
+    /// not re-run: whether a half-finished write is safe to repeat is unknown.
+    pub fn with_store(store: Arc<dyn MemoryStore>) -> Result<Self, String> {
+        let mut proposals = HashMap::new();
+        for item in store.list(NS, "", usize::MAX)? {
+            let Ok(mut p) = serde_json::from_value::<Proposal>(item.value) else { continue };
+            if p.status == Status::Running {
+                p.status = Status::Failed;
+                p.error = Some("interrupted by a restart; check the upstream before proposing again".into());
+                save(&store, &p);
+            }
+            proposals.insert(p.id.clone(), p);
+        }
+        Ok(Self { proposals: Mutex::new(proposals), auto_writes: Mutex::default(), store: Some(store) })
+    }
+
+    fn persist(&self, p: &Proposal) {
+        if let Some(store) = &self.store {
+            save(store, p);
+        }
+    }
+
     pub fn propose(&self, namespace: &str, tool: &str, args: Value, reason: String) -> Proposal {
         let p = Proposal {
             id: random_id(),
@@ -72,10 +98,10 @@ impl Approvals {
             status: Status::Pending,
             result: None,
             error: None,
-            created_at: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
-            created: Some(Instant::now()),
+            created_at: now_ms(),
         };
         self.proposals.lock().expect("approvals lock").insert(p.id.clone(), p.clone());
+        self.persist(&p);
         p
     }
 
@@ -88,6 +114,7 @@ impl Approvals {
             return Err(format!("proposal {id} is {}", p.status.as_str()));
         }
         p.status = Status::Running;
+        self.persist(p);
         Ok(p.clone())
     }
 
@@ -97,6 +124,7 @@ impl Approvals {
                 Ok(v) => (p.status, p.result) = (Status::Done, Some(v.clone())),
                 Err(e) => (p.status, p.error) = (Status::Failed, Some(e.clone())),
             }
+            self.persist(p);
         }
     }
 
@@ -108,6 +136,7 @@ impl Approvals {
             return Err(format!("proposal {id} is {}", p.status.as_str()));
         }
         p.status = Status::Rejected;
+        self.persist(p);
         Ok(())
     }
 
@@ -144,8 +173,21 @@ impl Approvals {
 }
 
 fn expire(p: &mut Proposal) {
-    if p.status == Status::Pending && p.created.is_some_and(|c| c.elapsed() > EXPIRY) {
+    if p.status == Status::Pending && now_ms().saturating_sub(p.created_at) > EXPIRY_MS {
         p.status = Status::Expired;
+    }
+}
+
+fn save(store: &Arc<dyn MemoryStore>, p: &Proposal) {
+    let item = Item {
+        ns: NS.into(),
+        key: p.id.clone(),
+        value: serde_json::to_value(p).unwrap_or_default(),
+        by: "composer".into(),
+        updated_at: now_ms(),
+    };
+    if let Err(e) = store.put(&item) {
+        tracing::error!("saving proposal {}: {e}", p.id);
     }
 }
 
@@ -157,11 +199,10 @@ fn random_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use serde_json::json;
 
     use super::{Approvals, Status};
+    use crate::memory;
 
     #[test]
     fn approval_is_single_use_and_rejection_is_final() {
@@ -184,9 +225,24 @@ mod tests {
     fn stale_proposals_expire() {
         let a = Approvals::default();
         let p = a.propose("gmail", "reply", json!({}), "r".into());
-        a.proposals.lock().unwrap().get_mut(&p.id).unwrap().created =
-            Instant::now().checked_sub(Duration::from_secs(25 * 3600));
+        a.proposals.lock().unwrap().get_mut(&p.id).unwrap().created_at -= 25 * 3600 * 1000;
         assert!(a.start(&p.id).unwrap_err().contains("expired"));
+    }
+
+    #[test]
+    fn proposals_survive_a_restart_and_interrupted_ones_fail() {
+        let store = memory::open("memory").unwrap();
+        let a = Approvals::with_store(store.clone()).unwrap();
+        let waiting = a.propose("gmail", "reply", json!({"to": "dean"}), "needs approval".into());
+        let running = a.propose("todoist", "add-tasks", json!({}), "r".into());
+        a.start(&running.id).unwrap();
+
+        let b = Approvals::with_store(store).unwrap();
+        assert_eq!(b.get(&waiting.id).unwrap().status, Status::Pending);
+        assert_eq!(b.start(&waiting.id).unwrap().args, json!({"to": "dean"}));
+        let interrupted = b.get(&running.id).unwrap();
+        assert_eq!(interrupted.status, Status::Failed);
+        assert!(interrupted.error.unwrap().contains("restart"));
     }
 
     #[test]

@@ -5,6 +5,11 @@ requires:
     - { command: node, min_version: "24" }
   env:
     - { name: TODOIST_API_KEY, help: "Todoist → Settings → Integrations → Developer → API token" }
+provides:
+  - capability: tasks
+    account: todoist
+    adapter: tasks.js
+    calls: { find: [findTasks], create: [addTasks], update: [updateTasks, completeTasks, uncompleteTasks, fetchObject] }
 upstream:
   # Official Doist server, version pinned so tool definitions only change when this line does.
   command: npx

@@ -67,12 +67,20 @@ pub struct Bridge {
     pub ask: Option<Arc<AskFn>>,
     /// Saved scripts as (name, code), callable as `scripts.<name>(args)`.
     pub scripts: Vec<(String, String)>,
+    /// JavaScript run after the namespaces exist (capability objects such as `mail`).
+    pub prelude: String,
 }
 
 impl Bridge {
     #[cfg(test)]
     pub fn none() -> Self {
-        Self { namespaces: vec![], call: Arc::new(|_, _, _| Err("no upstreams".into())), ask: None, scripts: vec![] }
+        Self {
+            namespaces: vec![],
+            call: Arc::new(|_, _, _| Err("no upstreams".into())),
+            ask: None,
+            scripts: vec![],
+            prelude: String::new(),
+        }
     }
 }
 
@@ -244,7 +252,11 @@ fn install_host<'js>(
         scripts.join(", ")
     ));
     prelude.push_str("})");
-    ctx.eval::<Function, _>(prelude)?.call::<_, ()>((host_call, host_ask))
+    ctx.eval::<Function, _>(prelude)?.call::<_, ()>((host_call, host_ask))?;
+    if !bridge.prelude.is_empty() {
+        ctx.eval::<(), _>(bridge.prelude.clone())?;
+    }
+    Ok(())
 }
 
 /// `ui.*` builds elicitation forms; each resolves to null when the human declines, cancels or cannot be asked.
@@ -334,6 +346,7 @@ mod tests {
                 ("twice".into(), "async ({ n }) => (await todoist.findTasks({ n })).got.n * 2".into()),
                 ("broken".into(), "async () => {".into()),
             ],
+            prelude: String::new(),
         }
     }
 

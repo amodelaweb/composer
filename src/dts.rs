@@ -14,6 +14,15 @@ const MAX_DEPTH: usize = 6;
 /// Globals every snippet has, besides the upstream namespaces and scripts.
 pub const PRELUDE: &str = r#"declare const console: { log(...a: unknown[]): void; info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void };
 type View = { $view: Record<string, unknown> };
+type MemoryItem = { ns: string; key: string; value: any; updatedAt: number };
+/** The Composer's own store. Namespaces: a-z 0-9 _ . : - ; values up to 64 KB of JSON. */
+declare const memory: {
+  get(args: { ns: string; key: string }): Promise<any>;
+  put(args: { ns: string; key: string; value: unknown }): Promise<{ saved: true }>;
+  delete(args: { ns: string; key: string }): Promise<{ deleted: boolean }>;
+  list(args: { ns: string; prefix?: string; limit?: number }): Promise<MemoryItem[]>;
+  search(args: { query: string; ns?: string; limit?: number }): Promise<MemoryItem[]>;
+};
 declare const ui: {
   ask(message: string): Promise<string | null>;
   confirm(message: string): Promise<boolean>;
@@ -52,6 +61,7 @@ pub fn declarations(registry: &Registry, scripts: &[Script], only: Option<&str>)
         out.push_str("};\n");
     }
     if only.is_none() {
+        out.push_str(&crate::capabilities::declarations(registry));
         out.push_str("declare const scripts: {\n");
         for s in scripts.iter().filter(|s| s.enabled) {
             if !s.description.trim().is_empty() {

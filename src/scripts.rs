@@ -7,7 +7,10 @@ use std::{collections::BTreeMap, path::Path};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::registry::{Registry, cli::CliParam, js_name};
+use crate::{
+    capabilities,
+    registry::{Registry, cli::CliParam, js_name},
+};
 
 /// Names a script may not take, because they are the Composer's own tools.
 const RESERVED: [&str; 3] = ["search", "execute", "decide_proposal"];
@@ -101,6 +104,38 @@ impl Script {
         let mut queue = vec![self];
         while let Some(script) = queue.pop() {
             for (plugin, uses) in &script.uses {
+                // A capability (`mail`) stands for every provider of it, through the tools each
+                // adapter declares per verb.
+                if capabilities::contract(plugin).is_some() {
+                    let providers: Vec<_> = registry
+                        .entries
+                        .iter()
+                        .filter(|e| e.provides.iter().any(|p| &p.capability == plugin))
+                        .collect();
+                    if providers.is_empty() {
+                        errors.push(format!("{}: uses {plugin}, but no plugin provides it", script.name));
+                    }
+                    for e in providers {
+                        let calls = e.provides_calls.get(plugin.as_str());
+                        for verb in &uses.tools {
+                            match calls.and_then(|c| c.get(verb)) {
+                                Some(tools) => {
+                                    // Names may be written as snippets call them (`findTasks`).
+                                    let live = e.snapshot().unwrap_or_default();
+                                    allowed.extend(tools.iter().map(|t| {
+                                        let raw = live.iter().find(|l| l.name == *t || js_name(&l.name) == *t);
+                                        (e.namespace.clone(), raw.map_or(t.clone(), |l| l.name.to_string()))
+                                    }))
+                                }
+                                None => errors.push(format!(
+                                    "{}: {} does not declare which tools {plugin}.{verb} calls (`calls:` in its manifest)",
+                                    script.name, e.name
+                                )),
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let Some(entry) = registry.entries.iter().find(|e| &e.name == plugin || &e.namespace == plugin) else {
                     errors.push(format!("{}: uses {plugin}, which is not installed", script.name));
                     continue;

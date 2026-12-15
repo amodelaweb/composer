@@ -14,11 +14,22 @@ use serde::Deserialize;
 use super::{Manifest, Registry, oauth};
 use crate::policy::Mode;
 
-/// Official plugins ship inside the binary, so they match the version that reviewed them.
-pub const OFFICIAL: &[(&str, &str)] = &[
-    ("gmail", include_str!("../../official/gmail/manifest.yaml")),
-    ("todoist", include_str!("../../official/todoist/manifest.yaml")),
+/// Name, manifest text, adapter files (path in the plugin, content).
+pub type Official = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
+
+/// Official plugins ship inside the binary, so they match the version that reviewed them:
+/// name, manifest, and the adapter files it names.
+pub const OFFICIAL: &[Official] = &[
+    ("gmail", include_str!("../../official/gmail/manifest.yaml"), &[]),
+    (
+        "todoist",
+        include_str!("../../official/todoist/manifest.yaml"),
+        &[("tasks.js", include_str!("../../official/todoist/tasks.js"))],
+    ),
 ];
+
+/// A fetched plugin: manifest text, README, and adapter files (path in the plugin, content).
+type Fetched = (String, Option<String>, Vec<(String, String)>);
 
 #[derive(Debug, Default, Deserialize)]
 struct Header {
@@ -81,7 +92,7 @@ pub fn parse_source(s: &str) -> Source {
 /// Prints the official plugins.
 pub fn list_official() {
     println!("Official plugins (composer add <name>):");
-    for (name, text) in OFFICIAL {
+    for (name, text, _) in OFFICIAL {
         let h: Header = serde_norway::from_str(text).unwrap_or_default();
         println!("  {name:10} {}", h.description.unwrap_or_default());
     }
@@ -90,12 +101,15 @@ pub fn list_official() {
 
 pub async fn add(plugins: &Path, source: &str) -> anyhow::Result<()> {
     let source = parse_source(source);
-    let (text, readme) = fetch(&source)?;
+    let (text, readme, files) = fetch(&source)?;
     let manifest: Manifest = serde_norway::from_str(&text).context("parsing manifest.yaml")?;
     let header: Header = serde_norway::from_str(&text).context("parsing manifest.yaml")?;
     let name = manifest.name.clone();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
         bail!("plugin name {name:?} must be lowercase letters, digits and dashes");
+    }
+    if super::RESERVED.contains(&super::namespace(&name).as_str()) {
+        bail!("plugin name {name:?} is reserved for a built-in namespace");
     }
     let dest = plugins.join(&name);
     if dest.exists() {
@@ -108,6 +122,10 @@ pub async fn add(plugins: &Path, source: &str) -> anyhow::Result<()> {
     }
     println!("  {}", describe_upstream(&manifest));
     let classes = ["read", "write-soft", "write-hard"].map(|c| manifest.risk.values().filter(|r| *r == c).count());
+    for prov in &manifest.provides {
+        let account = prov.account.clone().unwrap_or_else(|| super::namespace(&name));
+        println!("  provides {} as account {account} (adapter {})", prov.capability, prov.adapter);
+    }
     println!("  risk map: {} read, {} write-soft, {} write-hard", classes[0], classes[1], classes[2]);
     let grants = grants(&manifest);
     if grants.is_empty() {
@@ -159,6 +177,9 @@ pub async fn add(plugins: &Path, source: &str) -> anyhow::Result<()> {
     if let Some(r) = readme {
         std::fs::write(dest.join("README.md"), r)?;
     }
+    for (file, content) in &files {
+        std::fs::write(dest.join(file), content)?;
+    }
     println!("installed {}", dest.display());
 
     if !ready {
@@ -180,14 +201,14 @@ pub async fn add(plugins: &Path, source: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn fetch(source: &Source) -> anyhow::Result<(String, Option<String>)> {
+fn fetch(source: &Source) -> anyhow::Result<Fetched> {
     match source {
         Source::Official(name) => {
-            let (_, text) = OFFICIAL.iter().find(|(n, _)| n == name).with_context(|| {
-                let names: Vec<&str> = OFFICIAL.iter().map(|(n, _)| *n).collect();
+            let (_, text, files) = OFFICIAL.iter().find(|(n, _, _)| n == name).with_context(|| {
+                let names: Vec<&str> = OFFICIAL.iter().map(|(n, _, _)| *n).collect();
                 format!("no official plugin {name:?}; official: {}", names.join(", "))
             })?;
-            Ok((text.to_string(), None))
+            Ok((text.to_string(), None, files.iter().map(|(f, c)| (f.to_string(), c.to_string())).collect()))
         }
         Source::Path(p) => read_plugin_dir(p),
         Source::Git { url, subdir } => {
@@ -211,11 +232,24 @@ fn fetch(source: &Source) -> anyhow::Result<(String, Option<String>)> {
     }
 }
 
-fn read_plugin_dir(p: &Path) -> anyhow::Result<(String, Option<String>)> {
+fn read_plugin_dir(p: &Path) -> anyhow::Result<Fetched> {
     let manifest = if p.is_file() { p.to_path_buf() } else { p.join("manifest.yaml") };
     let text = std::fs::read_to_string(&manifest).with_context(|| format!("reading {}", manifest.display()))?;
-    let readme = manifest.parent().and_then(|d| std::fs::read_to_string(d.join("README.md")).ok());
-    Ok((text, readme))
+    let dir = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
+    let readme = std::fs::read_to_string(dir.join("README.md")).ok();
+    // Copy only the adapter files the manifest names, and only from inside the plugin folder.
+    let parsed: Manifest = serde_norway::from_str(&text).context("parsing manifest.yaml")?;
+    let mut files = Vec::new();
+    for p in &parsed.provides {
+        let rel = Path::new(&p.adapter);
+        if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            bail!("adapter {} must be a file inside the plugin folder", p.adapter);
+        }
+        let content =
+            std::fs::read_to_string(dir.join(rel)).with_context(|| format!("reading adapter {}", p.adapter))?;
+        files.push((p.adapter.clone(), content));
+    }
+    Ok((text, readme, files))
 }
 
 fn describe_upstream(m: &Manifest) -> String {
@@ -321,7 +355,7 @@ mod tests {
 
     #[test]
     fn official_plugins_parse_and_declare_their_grants() {
-        for (name, text) in OFFICIAL {
+        for (name, text, _) in OFFICIAL {
             let m: Manifest = serde_norway::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
             let _: Header = serde_norway::from_str(text).unwrap();
             assert_eq!(&m.name, name);

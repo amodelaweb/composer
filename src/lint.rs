@@ -92,6 +92,25 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
         })
         .flatten()
         .collect();
+    // Capabilities: `mail.all.list` or `mail.<account>.list`, declared as `uses: { mail: { tools: [list] } }`.
+    for c in crate::capabilities::CONTRACTS {
+        let mut spaces = vec![format!("{}.all", c.name)];
+        spaces.extend(
+            registry
+                .entries
+                .iter()
+                .flat_map(|e| e.provides.iter())
+                .filter(|p| p.capability == c.name)
+                .map(|p| format!("{}.{}", c.name, p.account)),
+        );
+        let refs: Vec<&str> = spaces.iter().map(String::as_str).collect();
+        let declared_verbs: Vec<&String> = s.uses.get(c.name).map(|u| u.tools.iter().collect()).unwrap_or_default();
+        for (_, verb) in calls(&s.code, &refs) {
+            if !declared_verbs.contains(&&verb) {
+                out.push(error(format!("calls {}.{verb} but does not declare it in `uses.{}`", c.name, c.name)));
+            }
+        }
+    }
     for (ns, method) in &called {
         if ns == "scripts" {
             if !s.scripts.contains(method) {
@@ -206,27 +225,70 @@ fn mentions(code: &str, word: &str) -> bool {
 /// Typechecks the script against the generated declarations with the TypeScript compiler,
 /// the way Code Mode gives models a typed API. Needs `npx`; skipped with a warning otherwise.
 fn typecheck(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
-    let dir = std::env::temp_dir().join(format!("composer-lint-{}-{}", std::process::id(), s.name));
+    let params = dts::ts(&s.input_schema(), 1);
+    let source = format!(
+        "const __script: (args: {params}) => unknown = (\n{}\n);\nexport {{}};\n",
+        s.code.trim().trim_end_matches(';')
+    );
+    tsc(&format!("script-{}", s.name), registry, all, &source)
+}
+
+/// Lints every capability adapter: it compiles, the tools its `calls:` name exist, and it
+/// typechecks against its contract with `up` typed as the provider's real API.
+pub fn lint_adapters(registry: &Registry, all: &[Script], typecheck: bool) -> Vec<(String, Vec<Problem>)> {
+    let mut report = Vec::new();
+    for e in &registry.entries {
+        for p in &e.provides {
+            let mut problems = Vec::new();
+            if let Err(err) = runtime::compiles(&p.adapter) {
+                problems.push(error(format!("adapter does not compile: {err}")));
+            }
+            match e.snapshot() {
+                Ok(tools) => {
+                    for (verb, names) in e.provides_calls.get(&p.capability).into_iter().flatten() {
+                        for n in names {
+                            if !tools.iter().any(|t| t.name == *n || js_name(&t.name) == *n) {
+                                problems
+                                    .push(error(format!("calls: {verb} names {n}, which {} does not have", e.name)));
+                            }
+                        }
+                    }
+                }
+                Err(err) => problems.push(warning(format!("{} is not connected ({err}); tools not checked", e.name))),
+            }
+            if typecheck && problems.iter().all(|p| p.level != Level::Error) && e.snapshot().is_ok() {
+                let contract = crate::capabilities::contract(&p.capability).expect("validated at load");
+                let ty = crate::capabilities::adapter_type(contract, &e.namespace);
+                let source = format!(
+                    "const __adapter: {ty} = (\n{}\n);\nexport {{}};\n",
+                    p.adapter.trim().trim_end_matches(';')
+                );
+                problems.extend(tsc(&format!("adapter-{}-{}", e.name, p.capability), registry, all, &source));
+            }
+            report.push((format!("{}/{} adapter", e.name, p.capability), problems));
+        }
+    }
+    report
+}
+
+/// Runs the TypeScript compiler on `source` (whose code starts on line 2) against the
+/// declarations of everything connected.
+fn tsc(label: &str, registry: &Registry, all: &[Script], source: &str) -> Vec<Problem> {
+    let dir = std::env::temp_dir().join(format!("composer-lint-{}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return vec![warning(format!("typecheck skipped: {e}"))];
     }
     let decls = format!("{}{}", dts::PRELUDE, dts::declarations(registry, all, None));
-    let params = dts::ts(&s.input_schema(), 1);
-    // The code starts on line 2, so a compiler line N is script line N - 1.
-    let script = format!(
-        "const __script: (args: {params}) => unknown = (\n{}\n);\nexport {{}};\n",
-        s.code.trim().trim_end_matches(';')
-    );
     if std::fs::write(dir.join("composer.d.ts"), decls)
-        .and_then(|_| std::fs::write(dir.join("script.ts"), script))
+        .and_then(|_| std::fs::write(dir.join("check.ts"), source))
         .is_err()
     {
         return vec![warning("typecheck skipped: cannot write temp files")];
     }
     let out = Command::new("npx")
         .args(["-y", "-p", TYPESCRIPT, "tsc", "--noEmit", "--strict", "--noImplicitAny", "false", "--target", "es2022"])
-        .args(["--lib", "es2022", "--skipLibCheck", "--pretty", "false", "script.ts", "composer.d.ts"])
+        .args(["--lib", "es2022", "--skipLibCheck", "--pretty", "false", "check.ts", "composer.d.ts"])
         .current_dir(&dir)
         .output();
     let _ = std::fs::remove_dir_all(&dir);
@@ -238,7 +300,7 @@ fn typecheck(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
     let mut problems: Vec<Problem> = text
         .lines()
         .filter_map(|l| {
-            let rest = l.strip_prefix("script.ts(")?;
+            let rest = l.strip_prefix("check.ts(")?;
             let (pos, msg) = rest.split_once("): ")?;
             let line: usize = pos.split(',').next()?.parse().ok()?;
             let msg = msg.split_once(": ").map_or(msg, |(_, m)| m);

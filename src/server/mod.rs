@@ -30,6 +30,8 @@ use tokio::sync::mpsc;
 
 use crate::{
     auth::Principal,
+    capabilities,
+    memory::{self, MemoryStore},
     registry::{self, Registry},
     runtime::{self, Answer, AskFn, Question},
     sandbox, scripts,
@@ -89,32 +91,23 @@ enum Channel {
     None,
 }
 
+/// One MCP session's handler; everything in it is shared across sessions.
 #[derive(Clone)]
 pub struct Composer {
-    run_log: Arc<RunLog>,
-    catalog: catalog::CatalogSchema,
-    registry: Arc<Registry>,
-    paused: Arc<PausedRuns>,
+    pub run_log: Arc<RunLog>,
+    pub catalog: catalog::CatalogSchema,
+    pub registry: Arc<Registry>,
+    pub paused: Arc<PausedRuns>,
     /// Ask the human in the chat client to approve writes, trusting the host to show it to them.
-    host_approvals: bool,
-    scripts_dir: PathBuf,
+    pub host_approvals: bool,
+    pub scripts_dir: PathBuf,
     /// Starts the isolated child process each snippet runs in.
-    launcher: Arc<sandbox::Launcher>,
+    pub launcher: Arc<sandbox::Launcher>,
+    /// Backs `memory.*` in snippets.
+    pub store: Arc<dyn MemoryStore>,
 }
 
 impl Composer {
-    pub fn new(
-        run_log: Arc<RunLog>,
-        catalog: catalog::CatalogSchema,
-        registry: Arc<Registry>,
-        paused: Arc<PausedRuns>,
-        host_approvals: bool,
-        scripts_dir: PathBuf,
-        launcher: Arc<sandbox::Launcher>,
-    ) -> Self {
-        Self { run_log, catalog, registry, paused, host_approvals, scripts_dir, launcher }
-    }
-
     /// Runs a snippet, or resumes the paused run named by `state` with the human's answer.
     async fn run_code(
         &self,
@@ -191,7 +184,7 @@ impl Composer {
         may_approve: bool,
         client: Option<String>,
     ) -> runtime::Bridge {
-        let namespaces = self
+        let mut namespaces: Vec<(String, Vec<(String, String)>)> = self
             .registry
             .entries
             .iter()
@@ -206,12 +199,18 @@ impl Composer {
         let (registry, handle) = (self.registry.clone(), tokio::runtime::Handle::current());
         let (call_ask, host_approvals, run_log) =
             (ask.clone(), self.host_approvals && may_approve, self.run_log.clone());
+        namespaces.push(("memory".into(), MEMORY_VERBS.iter().map(|v| (v.to_string(), v.to_string())).collect()));
+        let (store, writer) = (self.store.clone(), client.clone().unwrap_or_else(|| "agent".into()));
         runtime::Bridge {
             namespaces,
             // The executor runs on a blocking thread, so it may block on the async call.
             call: Arc::new(move |ns, tool, args| {
                 let started = Instant::now();
                 let out = (|| {
+                    // Memory is the Composer's own store, not an upstream: no gate, no `uses`.
+                    if ns == "memory" {
+                        return memory::call(store.as_ref(), tool, &args, &writer);
+                    }
                     if allowed.as_ref().is_some_and(|a| !a.contains(&(ns.to_string(), tool.to_string()))) {
                         return Err(format!("denied: {ns}.{} is not in this script's uses", registry::js_name(tool)));
                     }
@@ -239,6 +238,7 @@ impl Composer {
                 out
             }),
             ask,
+            prelude: capabilities::prelude(&self.registry),
             scripts: scripts::load(&self.scripts_dir)
                 .0
                 .into_iter()
@@ -328,6 +328,8 @@ fn approve_in_chat(
         _ => Ok(pending),
     }
 }
+
+const MEMORY_VERBS: [&str; 5] = ["get", "put", "delete", "list", "search"];
 
 /// Most array items returned to the model; the rest are counted, not sent.
 const MAX_ITEMS: usize = 50;
@@ -750,9 +752,39 @@ mod wire {
             "name: notes\nupstream:\n  cli:\n    - name: add_note\n      argv: [/bin/echo, '{\"added\": \"{text}\"}']\n      params: { text: {} }\nrisk: { add_note: write-soft }\n",
         )
         .unwrap();
+        // Three mail providers with different shapes, one of them with dead credentials.
+        let plugins = [
+            (
+                "fake-gmail",
+                "name: fake-gmail\nupstream:\n  cli:\n    - name: search\n      argv: [/bin/echo, '[{\"id\": \"g1\", \"sender\": \"dean@uni.edu\", \"title\": \"Grades due\", \"preview\": \"Please send\", \"ts\": \"2026-12-14T10:00:00Z\"}]']\n    - name: get_one\n      argv: [/bin/echo, '{\"id\": \"{id}\", \"sender\": \"dean@uni.edu\", \"title\": \"Grades due\", \"preview\": \"Please send\", \"ts\": \"2026-12-14T10:00:00Z\"}']\n      params: { id: {} }\nrisk: { search: read, get_one: read }\nprovides:\n  - { capability: mail, account: work, adapter: mail.js, calls: { list: [search], get: [get_one] } }\n",
+                "({\n  async list(args, up) {\n    return (await up.search({})).map((r) => ({ id: r.id, from: r.sender, subject: r.title, snippet: r.preview, date: r.ts }));\n  },\n  async get({ id }, up) {\n    const r = await up.get_one({ id });\n    return { id: r.id, from: r.sender, subject: r.title, snippet: r.preview, date: r.ts };\n  },\n})\n",
+            ),
+            (
+                "fake-outlook",
+                "name: fake-outlook\nupstream:\n  cli:\n    - name: messages\n      argv: [/bin/echo, '{\"value\": [{\"messageId\": \"o7\", \"from\": {\"address\": \"lab@uni.edu\"}, \"subject\": \"Lab moved\", \"bodyPreview\": \"New room\", \"receivedDateTime\": \"2026-12-15T09:00:00Z\"}]}']\nrisk: { messages: read }\nprovides:\n  - { capability: mail, account: school, adapter: mail.js, calls: { list: [messages] } }\n",
+                "({ async list(args, up) { return (await up.messages({})).value.map((m) => ({ id: m.messageId, from: m.from.address, subject: m.subject, snippet: m.bodyPreview, date: m.receivedDateTime })); } })\n",
+            ),
+            (
+                "fake-todo",
+                "name: fake-todo\nupstream:\n  cli:\n    - name: add\n      argv: [/bin/echo, '{\"task\": {\"key\": \"t9\", \"text\": \"{text}\"}}']\n      params: { text: {} }\nrisk: { add: write-soft }\nprovides:\n  - { capability: tasks, account: home, adapter: mail.js, calls: { create: [add] } }\n",
+                "({ async create({ title }, up) { const r = await up.add({ text: title }); return { id: r.task.key, title: r.task.text }; } })\n",
+            ),
+            (
+                "old-mail",
+                "name: old-mail\nupstream:\n  cli:\n    - name: inbox\n      argv: [/bin/sh, -c, 'echo \"HTTP 401 unauthorized\" >&2; exit 1']\nrisk: { inbox: read }\nprovides:\n  - { capability: mail, account: old, adapter: mail.js, calls: { list: [inbox] } }\n",
+                "({ async list(args, up) { return await up.inbox({}); } })\n",
+            ),
+        ];
+        for (name, manifest, adapter) in plugins {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("manifest.yaml"), manifest).unwrap();
+            std::fs::write(dir.join(name).join("mail.js"), adapter).unwrap();
+        }
         let unpinned = Registry::read(&dir).unwrap();
-        let tools = unpinned.entries[0].discover().await.unwrap();
-        crate::registry::write_pins(&unpinned.entries[0], &tools).unwrap();
+        for entry in &unpinned.entries {
+            let tools = entry.discover().await.unwrap();
+            crate::registry::write_pins(entry, &tools).unwrap();
+        }
 
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
         std::fs::write(
@@ -780,6 +812,14 @@ mod wire {
                 "name: pinned\ndescription: Needs notes 1.x.\nuses:\n  notes: { version: '1', tools: [add_note] }\ncode: |\n  async () => 1\n",
             ),
             ("off.yaml", "name: off\ndescription: Switched off.\nenabled: false\ncode: |\n  async () => 1\n"),
+            (
+                "inbox.yaml",
+                "name: inbox\ndescription: Mail across accounts.\nuses:\n  mail: { tools: [list] }\ncode: |\n  async () => { const e = await mail.all.list({}); return [e.items.length, e.errors.map((x) => x.account + ':' + x.code)]; }\n",
+            ),
+            (
+                "nosy.yaml",
+                "name: nosy\ndescription: Reads mail without declaring it.\ncode: |\n  async () => (await mail.all.list({})).errors.length\n",
+            ),
         ] {
             std::fs::write(dir.join("scripts").join(file), text).unwrap();
         }
@@ -789,18 +829,20 @@ mod wire {
         let run_log = Arc::new(RunLog::new(dir.join("runs.jsonl")));
         let paused = Arc::new(PausedRuns::default());
         let scripts_dir = dir.join("scripts");
+        let store = crate::memory::open("memory").unwrap();
         let mcp = StreamableHttpService::new(
             move || {
                 let launcher = Arc::new(crate::sandbox::Launcher::for_tests());
-                Ok(Composer::new(
-                    run_log.clone(),
-                    catalog.clone(),
-                    registry.clone(),
-                    paused.clone(),
-                    true,
-                    scripts_dir.clone(),
+                Ok(Composer {
+                    run_log: run_log.clone(),
+                    catalog: catalog.clone(),
+                    registry: registry.clone(),
+                    paused: paused.clone(),
+                    host_approvals: true,
+                    scripts_dir: scripts_dir.clone(),
                     launcher,
-                ))
+                    store: store.clone(),
+                })
             },
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default(),
@@ -934,6 +976,61 @@ mod wire {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn snippets_remember_across_runs_through_the_store() {
+        let url = server().await;
+        let (client, _) = connect(url, ProtocolVersion::LATEST, false).await;
+        let saved =
+            execute(&client, r#"async () => memory.put({ ns: "notes", key: "prof:smith", value: { due: "friday" } })"#)
+                .await;
+        assert_eq!(saved["result"], json!({"saved": true}), "{saved}");
+        let found = execute(&client, r#"async () => [await memory.get({ ns: "notes", key: "prof:smith" }), (await memory.search({ query: "friday" })).length]"#).await;
+        assert_eq!(found["result"], json!([{"due": "friday"}, 1]));
+        let refused = execute(&client, r#"async () => memory.get({ ns: "_proposals", key: "x" })"#).await;
+        assert!(refused["error"].as_str().unwrap().contains("reserved"), "{refused}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_call_lists_mail_across_providers_and_names_the_failed_account() {
+        let url = server().await;
+        let (client, _) = connect(url, ProtocolVersion::LATEST, false).await;
+        let out = execute(
+            &client,
+            r#"async () => {
+                const env = await mail.all.list({});
+                const one = await mail.work.get({ id: "work:g1" });
+                let cross;
+                try { await mail.work.get({ id: "school:o7" }); } catch (e) { cross = e.message; }
+                return { env, one: one.subject + " " + one.id, cross, accounts: mail.accounts, caps: mail.caps("school") };
+            }"#,
+        )
+        .await;
+        let r = &out["result"];
+        assert_eq!(
+            r["env"]["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["school:o7", "work:g1"],
+            "newest first, ids carry their account: {out}"
+        );
+        assert_eq!(r["env"]["items"][0]["from"], "lab@uni.edu");
+        assert_eq!(r["env"]["errors"][0]["account"], "old");
+        assert_eq!(r["env"]["errors"][0]["code"], "auth_expired");
+        assert_eq!(r["env"]["partial"], true);
+        assert_eq!(r["one"], "Grades due work:g1");
+        assert!(r["cross"].as_str().unwrap().contains("belongs to another account"));
+        assert_eq!(r["accounts"], json!(["work", "school", "old"]));
+        assert_eq!(r["caps"], json!(["list"]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_capability_write_held_for_approval_comes_back_pending() {
+        let url = server().await;
+        // This client cannot be asked, so the write waits for `composer approve`.
+        let (client, _) = connect_with(url, ProtocolVersion::LATEST, false, false).await;
+        let out = execute(&client, r#"async () => await tasks.home.create({ title: "Send grades" })"#).await;
+        assert_eq!(out["result"]["status"], "pending", "{out}");
+        assert!(out["result"]["proposalId"].is_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn table_views_carry_their_rows() {
         let url = server().await;
         let (apps, _) = connect(url, ProtocolVersion::LATEST, true).await;
@@ -978,6 +1075,10 @@ mod wire {
         // The CLI upstream reports no version, so a version pin cannot be satisfied.
         assert_eq!(run("pinned", json!({})).await["error"], "pinned: needs notes 1, but notes reports no version");
         assert_eq!(run("off", json!({})).await["error"], "script off is disabled");
+        // `uses: { mail: [list] }` expands to the tools each provider's adapter calls for list.
+        assert_eq!(run("inbox", json!({})).await["result"], json!([2, ["old:auth_expired"]]));
+        // Undeclared, every provider call is refused, and the fan-out reports all three accounts.
+        assert_eq!(run("nosy", json!({})).await["result"], json!(3));
 
         let s = crate::telemetry::stats(&log, 1);
         assert_eq!(s["tools"]["notes.add_note"]["outcomes"], json!({"denied": 1, "pending": 1}));
@@ -1055,6 +1156,32 @@ mod wire {
         // With nobody to ask, the upstream gets a decline instead of hanging.
         let out = registry.call("vault", "guarded", json!({}), None).await.unwrap();
         assert_eq!(out, json!("Decline:null"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upstream_down_at_start_comes_back_without_a_restart() {
+        // Find a free port, then leave it closed while the registry starts.
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let dir = std::env::temp_dir().join(format!("composer-reconnect-{}", rand_suffix()));
+        std::fs::create_dir_all(dir.join("vault")).unwrap();
+        std::fs::write(
+            dir.join("vault/manifest.yaml"),
+            format!("name: vault\nupstream: {{ url: \"http://127.0.0.1:{port}/mcp\" }}\nrisk: {{ guarded: read }}\n"),
+        )
+        .unwrap();
+        let registry = Registry::load(&dir).await.unwrap();
+        assert!(registry.entries[0].snapshot().is_err());
+
+        let up = StreamableHttpService::new(
+            || Ok(AskingUpstream),
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default(),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        tokio::spawn(async move { axum::serve(listener, axum::Router::new().nest_service("/mcp", up)).await.unwrap() });
+
+        registry.reconnect_failed().await;
+        assert_eq!(registry.entries[0].snapshot().unwrap()[0].name, "guarded");
     }
 
     #[tokio::test(flavor = "multi_thread")]

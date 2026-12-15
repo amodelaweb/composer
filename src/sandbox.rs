@@ -38,6 +38,7 @@ struct Job {
     code: String,
     namespaces: Vec<(String, Vec<(String, String)>)>,
     scripts: Vec<(String, String)>,
+    prelude: String,
     can_ask: bool,
 }
 
@@ -75,8 +76,25 @@ impl Launcher {
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(MACOS_PROFILE).arg(&self.exe);
             c
+        } else if cfg!(target_os = "linux") && Path::new("/usr/bin/bwrap").exists() {
+            // bubblewrap: read-only view of the system, every namespace new (no network), a
+            // fresh /tmp, and the child dies with the server. No private /dev or /proc mounts:
+            // rootless containers refuse them, and the executor needs neither.
+            let mut c = Command::new("/usr/bin/bwrap");
+            c.args(["--ro-bind", "/", "/", "--ro-bind", "/dev", "/dev", "--tmpfs", "/tmp"]).args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--new-session",
+                "--clearenv",
+            ]);
+            // bwrap clears the environment itself, so variables meant for the child go through it.
+            for (k, v) in &self.env {
+                c.args(["--setenv", k, v]);
+            }
+            c.arg("--").arg(&self.exe);
+            c
         } else if cfg!(target_os = "linux") && Path::new("/usr/bin/unshare").exists() {
-            // New user and network namespaces: the child sees only a downed loopback.
+            // Fallback without bubblewrap: new user and network namespaces, so no network.
             let mut c = Command::new("/usr/bin/unshare");
             c.args(["--user", "--map-root-user", "--net", "--"]).arg(&self.exe);
             c
@@ -106,6 +124,7 @@ fn run_inner(launcher: &Launcher, code: &str, bridge: &Bridge) -> Result<RunResu
         code: code.into(),
         namespaces: bridge.namespaces.clone(),
         scripts: bridge.scripts.clone(),
+        prelude: bridge.prelude.clone(),
         can_ask: bridge.ask.is_some(),
     };
     let send = |w: &mut std::process::ChildStdin, v: &dyn erased::Line| {
@@ -222,7 +241,7 @@ pub fn child_main() {
             }
         }) as Arc<runtime::AskFn>
     });
-    let bridge = Bridge { namespaces: job.namespaces, call, ask, scripts: job.scripts };
+    let bridge = Bridge { namespaces: job.namespaces, call, ask, scripts: job.scripts, prelude: job.prelude };
     let out = runtime::run(&job.code, &bridge);
     emit(&ToParent::Done { result: out.result, error: out.error, logs: out.logs, calls: out.calls });
 }
@@ -376,6 +395,29 @@ mod tests {
         assert!(!touch.status.success() && !target.exists());
         let env = probe("/usr/bin/env", &[]);
         assert_eq!(String::from_utf8_lossy(&env.stdout), "", "the child inherited environment variables");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_child_has_no_network_no_writes_and_no_environment() {
+        let probe = |exe: &str, args: &[&str]| {
+            let l = Launcher { exe: exe.into(), args: args.iter().map(|s| s.to_string()).collect(), env: vec![] };
+            let mut cmd = l.command();
+            cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            cmd.output().unwrap()
+        };
+        assert!(std::path::Path::new("/usr/bin/bwrap").exists(), "tests expect bubblewrap on Linux");
+        let curl =
+            probe("/usr/bin/curl", &["-s", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", "https://example.com"]);
+        assert_eq!(String::from_utf8_lossy(&curl.stdout), "000");
+        // The working tree is visible read-only: writing next to the binary fails.
+        let target = std::env::current_exe().unwrap().with_file_name("composer-sandbox-write-probe");
+        let touch = probe("/usr/bin/touch", &[target.to_str().unwrap()]);
+        assert!(!touch.status.success() && !target.exists(), "{}", String::from_utf8_lossy(&touch.stderr));
+        // bubblewrap sets only PWD; nothing is inherited.
+        let env = probe("/usr/bin/env", &[]);
+        let vars: Vec<String> = String::from_utf8_lossy(&env.stdout).lines().map(str::to_string).collect();
+        assert!(vars.iter().all(|v| v.starts_with("PWD=")), "the child inherited environment variables: {vars:?}");
     }
 
     /// Not a test: the entry point of the child process when tests run the sandbox.

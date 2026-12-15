@@ -1,0 +1,7 @@
+target/
+plugins/
+rules/
+.git/
+.direnv/
+*.db
+runs.jsonl

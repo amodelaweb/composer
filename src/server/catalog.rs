@@ -20,7 +20,7 @@ const MAX_LIMIT: usize = 100;
 
 /// The `search` tool description: compact SDL so the agent never needs introspection.
 pub const SEARCH_DESCRIPTION: &str = "Query the catalog of upstream MCP servers, their tools and saved scripts with GraphQL. Check { scripts { name signature } } first: running a saved script costs less than writing new code. Select only the fields you need; for exact argument and result types ask { declarations(upstream: \"todoist\") } (TypeScript) rather than inputSchema. Example: { tools(match: \"mail\", limit: 5) { name risk signature } }. Tools with risk unclassified are denied.
-type Query { stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, limit: Int = 20): [Tool!]! }
+type Query { capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, limit: Int = 20): [Tool!]! }
 type Upstream { name: String!  namespace: String!  connected: Boolean!  error: String  toolCount: Int!  tools(match: String, limit: Int = 20): [Tool!]! }
 type Script { name: String!  description: String!  signature: String!  enabled: Boolean!  tool: Boolean!  uses: JSON!  inputSchema: JSON! }
 type Proposal { id: String!  tool: String!  args: JSON!  reason: String!  status: String!  result: JSON  error: String  createdAt: Int! }
@@ -44,6 +44,11 @@ pub struct Query;
 
 #[Object]
 impl Query {
+    /// Capability accounts (`mail`, `calendar`, `tasks`) and the plugins behind them.
+    async fn capabilities(&self, ctx: &Context<'_>) -> Json<Value> {
+        Json(crate::capabilities::summary(registry(ctx)))
+    }
+
     /// Usage over the last `days`: runs, script share, per-tool calls and outcomes, latency,
     /// estimated tokens, and raw snippets worth saving as scripts.
     async fn stats(&self, ctx: &Context<'_>, #[graphql(default = 7)] days: u32) -> Json<Value> {
@@ -451,6 +456,7 @@ mod tests {
             "createdAt",
             "scriptErrors",
             "declarations",
+            "capabilities",
             "enabled",
             "uses",
             "stats",
