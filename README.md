@@ -56,15 +56,40 @@ The answer is all the model reads:
 
 ## What agents write
 
-**Discover.** `search` takes GraphQL over what is connected, so the model asks only for
-what it needs:
+**Discover.** `search` takes GraphQL over what is connected. `find` ranks saved scripts,
+capability verbs and upstream tools by the words of a task and returns each one's TypeScript,
+so the model loads only the few interfaces it needs:
 
 ```graphql
-{ upstreams { name connected toolCount } }
-{ tools(match: "search", limit: 5) { name risk signature } }
-{ declarations(upstream: "todoist") }
-{ scripts { name signature } }
+{ find(query: "unread mail into tasks", limit: 3) { kind name typescript } }
 ```
+
+```ts
+/** Turn unread mail matching a pattern, from every account, into tasks due today. */
+scripts.followups(args?: { pattern: string }): Promise<any>
+```
+
+Upstream tools come back as documented interfaces built from their live schemas, the same
+declarations `composer lint` typechecks against:
+
+```ts
+namespace todoist {
+  interface findTasksInput {
+    /** @default 10 min: 1 */
+    limit?: number;
+    /** Words to look for */
+    query: string;
+  }
+  interface findTasksOutput {
+    tasks?: Array<{ id?: string }>;
+  }
+}
+/** Find tasks. More text. */
+todoist.findTasks(args: todoist.findTasksInput): Promise<todoist.findTasksOutput>;
+```
+
+Narrower queries exist too: `{ upstreams { name connected } }`, `{ tools(match: "pull request") { name risk } }`,
+`{ declarations(upstream: "todoist") }` (a whole upstream), `{ scripts { name signature } }`.
 
 **Call any upstream** as an async function on its namespace, e.g.
 `await todoist.findTasks({ searchText: "grades" })`. Arguments are checked against the

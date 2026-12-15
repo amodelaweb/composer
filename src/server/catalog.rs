@@ -19,12 +19,13 @@ const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
 
 /// The `search` tool description: compact SDL so the agent never needs introspection.
-pub const SEARCH_DESCRIPTION: &str = "Query the catalog of upstream MCP servers, their tools and saved scripts with GraphQL. Check { scripts { name signature } } first: running a saved script costs less than writing new code. Select only the fields you need; for exact argument and result types ask { declarations(upstream: \"todoist\") } (TypeScript) rather than inputSchema. Example: { tools(match: \"mail\", limit: 5) { name risk signature } }. Tools with risk unclassified are denied.
-type Query { capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, limit: Int = 20): [Tool!]! }
+pub const SEARCH_DESCRIPTION: &str = "Query the catalog of upstream MCP servers, their tools and saved scripts with GraphQL. Start with { find(query: \"what you want to do\") { kind name summary typescript } }: it ranks saved scripts, capability verbs (mail, calendar, tasks) and upstream tools by your words and returns each one's TypeScript interface, ready to call in execute. A saved script costs less than new code. Select only the fields you need; { declarations(upstream: \"todoist\") } gives a whole upstream. Tools with risk unclassified are denied.
+type Query { find(query: String!, limit: Int = 5): [Hit!]!  capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, limit: Int = 20): [Tool!]! }
 type Upstream { name: String!  namespace: String!  connected: Boolean!  error: String  toolCount: Int!  tools(match: String, limit: Int = 20): [Tool!]! }
 type Script { name: String!  description: String!  signature: String!  enabled: Boolean!  tool: Boolean!  uses: JSON!  inputSchema: JSON! }
 type Proposal { id: String!  tool: String!  args: JSON!  reason: String!  status: String!  result: JSON  error: String  createdAt: Int! }
-type Tool { name: String!  upstream: String!  risk: String!  suggestedRisk: String!  pin: String!  mode: String!  summary: String!  description: String!  signature: String!  inputSchema: JSON!  outputSchema: JSON }";
+type Hit { kind: String!  name: String!  summary: String!  typescript: String!  risk: String  mode: String }
+type Tool { typescript: String!  name: String!  upstream: String!  risk: String!  suggestedRisk: String!  pin: String!  mode: String!  summary: String!  description: String!  signature: String!  inputSchema: JSON!  outputSchema: JSON }";
 
 /// Where saved scripts are read from, on every query.
 pub struct ScriptsDir(pub PathBuf);
@@ -44,6 +45,94 @@ pub struct Query;
 
 #[Object]
 impl Query {
+    /// Everything callable, ranked by the words of `query`: saved scripts, capability verbs
+    /// and upstream tools, each with the TypeScript to call it.
+    async fn find(&self, ctx: &Context<'_>, query: String, #[graphql(default = 5)] limit: i32) -> Vec<Hit> {
+        let words = words(&query);
+        let limit = (limit.max(0) as usize).min(MAX_LIMIT);
+        let mut hits: Vec<(Rank, Hit)> = Vec::new();
+        for s in scripts::load(&ctx.data_unchecked::<ScriptsDir>().0).0.into_iter().filter(|s| s.enabled) {
+            let params: Vec<String> = s.params.keys().cloned().collect();
+            let fields = [(s.name.clone(), 3), (s.description.clone(), 1), (params.join(" "), 1)];
+            if let Some(mut rank) = rank(&words, &fields) {
+                rank.1 += 1; // a saved script sends no code: prefer it on a tie
+                let doc = s.description.split_whitespace().collect::<Vec<_>>().join(" ");
+                let typescript =
+                    format!("/** {doc} */\nscripts.{}(args?: {}): Promise<any>", s.name, dts::ts(&s.input_schema(), 1));
+                hits.push((
+                    rank,
+                    Hit {
+                        kind: "script".into(),
+                        name: format!("scripts.{}", s.name),
+                        summary: doc,
+                        typescript,
+                        risk: None,
+                        mode: None,
+                    },
+                ));
+            }
+        }
+        let registry = registry(ctx);
+        for c in crate::capabilities::CONTRACTS {
+            let accounts: Vec<String> = registry
+                .entries()
+                .iter()
+                .flat_map(|e| {
+                    e.provides.iter().filter(|p| p.capability == c.name).map(|p| p.account.clone()).collect::<Vec<_>>()
+                })
+                .collect();
+            if accounts.is_empty() {
+                continue;
+            }
+            for (verb, args) in c.verbs {
+                let fields = [(format!("{} {verb}", c.name), 3), (format!("{} {}", c.item, accounts.join(" ")), 1)];
+                if let Some(rank) = rank(&words, &fields) {
+                    let typescript = format!(
+                        "// every account at once; or {}.<account>.{verb}(args) for one of: {}\n{}.all.{verb}(args?: {args}): Promise<Envelope<{item}>>\ntype {item} = {}\ntype Envelope<T> = {{ items: T[]; errors: {{ account: string; code: string; message: string }}[]; partial: boolean }}",
+                        c.name,
+                        accounts.join(", "),
+                        c.name,
+                        c.item,
+                        item = format!("{}Item", capital(c.name))
+                    );
+                    let summary = format!("{} {verb} across accounts: {}", c.name, accounts.join(", "));
+                    hits.push((
+                        rank,
+                        Hit {
+                            kind: "capability".into(),
+                            name: format!("{}.all.{verb}", c.name),
+                            summary,
+                            typescript,
+                            risk: None,
+                            mode: None,
+                        },
+                    ));
+                }
+            }
+        }
+        for e in registry.entries() {
+            let Ok(tools) = e.snapshot() else { continue };
+            for t in &tools {
+                if let Some(rank) = rank(&words, &tool_fields(&e, t)) {
+                    let info = info(&e, t);
+                    hits.push((
+                        rank,
+                        Hit {
+                            kind: "tool".into(),
+                            name: info.name,
+                            summary: info.summary,
+                            typescript: info.typescript,
+                            risk: Some(info.risk),
+                            mode: Some(info.mode),
+                        },
+                    ));
+                }
+            }
+        }
+        hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+        hits.into_iter().take(limit).map(|(_, h)| h).collect()
+    }
+
     /// Capability accounts (`mail`, `calendar`, `tasks`) and the plugins behind them.
     async fn capabilities(&self, ctx: &Context<'_>) -> Json<Value> {
         Json(crate::capabilities::summary(registry(ctx)))
@@ -168,7 +257,24 @@ impl Upstream {
 }
 
 #[derive(SimpleObject)]
+pub struct Hit {
+    /// script, capability or tool.
+    kind: String,
+    /// What to call in execute, e.g. `scripts.today`, `mail.all.list`, `todoist.findTasks`.
+    name: String,
+    summary: String,
+    /// The interface and the call, as TypeScript.
+    typescript: String,
+    /// For tools: read, write-soft, write-hard or unclassified (denied).
+    risk: Option<String>,
+    /// For tools: auto, conditional, approve or deny.
+    mode: Option<String>,
+}
+
+#[derive(SimpleObject)]
 pub struct ToolInfo {
+    /// The tool's input (and output) interfaces and its call, as TypeScript.
+    typescript: String,
     /// Callable path inside execute, e.g. `gmailWork.search_threads`.
     name: String,
     upstream: String,
@@ -239,29 +345,90 @@ fn registry<'a>(ctx: &Context<'a>) -> &'a Registry {
 
 fn find<'a>(entries: impl Iterator<Item = &'a Entry>, pattern: Option<&str>, limit: Option<i32>) -> Vec<ToolInfo> {
     let limit = limit.map_or(DEFAULT_LIMIT, |l| (l.max(0) as usize).min(MAX_LIMIT));
-    let needle = pattern.map(str::to_lowercase);
-    let snapshots: Vec<(&Entry, Vec<Tool>)> = entries.filter_map(|e| Some((e, e.snapshot().ok()?))).collect();
-    let mut hits: Vec<(u8, &Entry, &Tool)> = snapshots
-        .iter()
-        .flat_map(|(e, tools)| tools.iter().map(move |t| (*e, t)))
-        .filter_map(|(e, t)| {
-            let rank = match &needle {
-                None => 0,
-                // Raw upstream name or the name snippets call (`find-tasks` / `findTasks`).
-                Some(n)
-                    if t.name.to_lowercase().contains(n.as_str())
-                        || js_name(&t.name).to_lowercase().contains(n.as_str()) =>
-                {
-                    0
-                }
-                Some(n) if t.description.as_deref().unwrap_or("").to_lowercase().contains(n.as_str()) => 1,
-                Some(_) => return None,
-            };
-            Some((rank, e, t))
-        })
+    let query = pattern.map(words).unwrap_or_default();
+    let mut hits: Vec<(Rank, ToolInfo)> = Vec::new();
+    for e in entries {
+        let Ok(tools) = e.snapshot() else { continue };
+        for t in &tools {
+            let rank = if query.is_empty() { Some(Rank(1, 0)) } else { rank(&query, &tool_fields(e, t)) };
+            if let Some(r) = rank {
+                hits.push((r, info(e, t)));
+            }
+        }
+    }
+    // Stable: equal ranks keep upstream order.
+    hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+    hits.into_iter().take(limit).map(|(_, t)| t).collect()
+}
+
+/// What a tool is found by: its name weighs most, then its upstream, then its description and
+/// parameters.
+fn tool_fields(e: &Entry, t: &Tool) -> [(String, u32); 4] {
+    let params: Vec<String> = t
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| format!("{k} {}", v.get("description").and_then(Value::as_str).unwrap_or("")))
         .collect();
-    hits.sort_by_key(|(rank, _, _)| *rank);
-    hits.into_iter().take(limit).map(|(_, e, t)| info(e, t)).collect()
+    [
+        (format!("{} {}", t.name, js_name(&t.name)), 3),
+        (format!("{} {}", e.name, e.namespace), 2),
+        (t.description.as_deref().unwrap_or("").to_string(), 1),
+        (params.join(" "), 1),
+    ]
+}
+
+/// (every word matched, score): all-word matches first, then by weight.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+struct Rank(u8, u32);
+
+/// Lowercase words, split on punctuation and camelCase, with a trailing plural `s` dropped.
+fn words(text: &str) -> Vec<String> {
+    let mut spaced = String::new();
+    let mut prev_lower = false;
+    for c in text.chars() {
+        if c.is_uppercase() && prev_lower {
+            spaced.push(' ');
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+        spaced.push(if c.is_alphanumeric() { c } else { ' ' });
+    }
+    spaced
+        .split_whitespace()
+        .map(|w| {
+            let w = w.to_lowercase();
+            match w.strip_suffix('s') {
+                Some(stem) if w.len() > 3 && !w.ends_with("ss") => stem.to_string(),
+                _ => w,
+            }
+        })
+        .collect()
+}
+
+/// How well `fields` (text, weight) match the query words; `None` when no word matches.
+/// Query words of four letters or more also match inside a longer word (`mail` in `gmail`).
+fn rank(query: &[String], fields: &[(String, u32)]) -> Option<Rank> {
+    let fields: Vec<(Vec<String>, u32)> = fields.iter().map(|(t, w)| (words(t), *w)).collect();
+    let (mut matched, mut score) = (0, 0);
+    for q in query {
+        let best = fields
+            .iter()
+            .filter(|(ws, _)| ws.iter().any(|w| w == q || (q.len() > 3 && w.contains(q.as_str()))))
+            .map(|(_, w)| *w)
+            .max();
+        if let Some(w) = best {
+            matched += 1;
+            score += w;
+        }
+    }
+    (matched > 0).then(|| Rank(u8::from(matched == query.len()), score))
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
 }
 
 fn info(e: &Entry, t: &Tool) -> ToolInfo {
@@ -271,6 +438,7 @@ fn info(e: &Entry, t: &Tool) -> ToolInfo {
     let description = t.description.as_deref().unwrap_or("").trim().to_string();
     let schema = Value::Object(t.input_schema.as_ref().clone());
     ToolInfo {
+        typescript: dts::tool_typescript(&e.namespace, t),
         signature: format!("{name}({})", ts_type(&schema)),
         summary: description.lines().next().unwrap_or("").chars().take(120).collect(),
         mode: match policy::decide(&e.name, t, &risk, pin, e.autonomy.get(t.name.as_ref()), &Value::Null, 0) {
@@ -391,6 +559,23 @@ mod tests {
                 {"name": "todoist", "connected": false, "error": "timed out", "toolCount": 0}
             ]})
         );
+    }
+
+    #[tokio::test]
+    async fn find_ranks_by_every_word_and_returns_typescript() {
+        let data = run(r#"{ find(query: "send an email message") { kind name risk mode typescript } }"#).await;
+        let first = &data["find"][0];
+        assert_eq!((first["kind"].as_str(), first["name"].as_str()), (Some("tool"), Some("gmailWork.send_message")));
+        assert_eq!((first["risk"].as_str(), first["mode"].as_str()), (Some("unclassified"), Some("deny")));
+
+        let data = run(r#"{ find(query: "search threads by labels") { name typescript } }"#).await;
+        assert_eq!(data["find"][0]["name"], "gmailWork.search_threads");
+        let ts = data["find"][0]["typescript"].as_str().unwrap();
+        assert!(ts.contains("interface search_threadsInput {"), "{ts}");
+        assert!(ts.contains("  query: string;") && ts.contains("  labels?: string[];"), "{ts}");
+        assert!(ts.contains("/** Search mail threads. Long details here. */\ngmailWork.search_threads(args: gmailWork.search_threadsInput): Promise<any>"), "{ts}");
+
+        assert_eq!(run(r#"{ find(query: "calendar invite") { name } }"#).await, json!({"find": []}));
     }
 
     #[tokio::test]

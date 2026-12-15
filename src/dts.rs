@@ -43,7 +43,9 @@ declare const ui: {
 };
 "#;
 
-/// Declarations for the connected upstreams (or one of them) and the enabled scripts.
+/// Declarations for the connected upstreams (or one of them) and the enabled scripts. Each
+/// upstream is a type-only namespace of documented interfaces (`todoist.findTasksInput`) beside
+/// the callable object of the same name.
 pub fn declarations(registry: &Registry, scripts: &[Script], only: Option<&str>) -> String {
     let mut out = String::new();
     for e in registry.entries() {
@@ -51,35 +53,100 @@ pub fn declarations(registry: &Registry, scripts: &[Script], only: Option<&str>)
             continue;
         }
         let Ok(tools) = e.snapshot() else { continue };
-        out.push_str(&format!("declare const {}: {{\n", e.namespace));
-        for t in tools {
-            if let Some(d) = t.description.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-                out.push_str(&format!("  /** {} */\n", d.lines().next().unwrap_or("").replace("*/", "* /")));
-            }
-            let input = ts(&Value::Object(t.input_schema.as_ref().clone()), 1);
-            let output =
-                t.output_schema.as_ref().map_or("any".to_string(), |o| ts(&Value::Object(o.as_ref().clone()), 1));
-            let optional = if t.input_schema.get("required").and_then(Value::as_array).is_some_and(|r| !r.is_empty()) {
-                ""
-            } else {
-                "?"
-            };
-            out.push_str(&format!("  {}(args{optional}: {input}): Promise<{output}>;\n", key(&js_name(&t.name))));
+        let (mut types, mut members) = (String::new(), String::new());
+        for t in &tools {
+            let (ty, member) = tool_parts(&e.namespace, t);
+            types.push_str(&ty);
+            members.push_str(&member);
         }
-        out.push_str("};\n");
+        out.push_str(&format!(
+            "declare namespace {} {{\n{types}}}\ndeclare const {}: {{\n{members}}};\n",
+            e.namespace, e.namespace
+        ));
     }
     if only.is_none() {
         out.push_str(&crate::capabilities::declarations(registry));
         out.push_str("declare const scripts: {\n");
         for s in scripts.iter().filter(|s| s.enabled) {
-            if !s.description.trim().is_empty() {
-                out.push_str(&format!("  /** {} */\n", s.description.trim().replace("*/", "* /")));
-            }
+            out.push_str(&doc(&s.description, "  "));
             out.push_str(&format!("  {}(args?: {}): Promise<any>;\n", key(&s.name), ts(&s.input_schema(), 1)));
         }
         out.push_str("};\n");
     }
     out
+}
+
+/// One tool as a reader sees it in a search hit: its interfaces and its call.
+pub fn tool_typescript(ns: &str, t: &rmcp::model::Tool) -> String {
+    let (types, member) = tool_parts(ns, t);
+    let member = member.replacen(&format!("  {}(", key(&js_name(&t.name))), &format!("{ns}.{}(", js_name(&t.name)), 1);
+    let member: String = member.lines().map(|l| l.strip_prefix("  ").unwrap_or(l)).collect::<Vec<_>>().join("\n");
+    if types.is_empty() { member } else { format!("namespace {ns} {{\n{types}}}\n{member}") }
+}
+
+/// The interfaces a tool needs (inside its namespace) and its member line (inside the object).
+fn tool_parts(ns: &str, t: &rmcp::model::Tool) -> (String, String) {
+    let name = js_name(&t.name);
+    let input = Value::Object(t.input_schema.as_ref().clone());
+    let mut types = String::new();
+    let has_props = input.get("properties").and_then(Value::as_object).is_some_and(|p| !p.is_empty());
+    let input_ty = if has_props {
+        types.push_str(&format!("  interface {name}Input {}\n", interface_body(&input, "  ")));
+        format!("{ns}.{name}Input")
+    } else {
+        "Record<string, never>".into()
+    };
+    let output_ty = match t.output_schema.as_ref().map(|o| Value::Object(o.as_ref().clone())) {
+        Some(o) if o.get("properties").is_some() => {
+            types.push_str(&format!("  interface {name}Output {}\n", interface_body(&o, "  ")));
+            format!("{ns}.{name}Output")
+        }
+        Some(o) => ts(&o, 1),
+        None => "any".into(),
+    };
+    let optional =
+        if input.get("required").and_then(Value::as_array).is_some_and(|r| !r.is_empty()) { "" } else { "?" };
+    let member = format!(
+        "{}  {}(args{optional}: {input_ty}): Promise<{output_ty}>;\n",
+        doc(t.description.as_deref().unwrap_or(""), "  "),
+        key(&name)
+    );
+    (types, member)
+}
+
+/// `{ ... }` with one documented line per top-level field; nested types stay inline.
+fn interface_body(s: &Value, indent: &str) -> String {
+    let required: Vec<&str> =
+        s.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut out = String::from("{\n");
+    for (k, v) in s.get("properties").and_then(Value::as_object).into_iter().flatten() {
+        let mut notes: Vec<String> =
+            v.get("description").and_then(Value::as_str).map(|d| d.to_string()).into_iter().collect();
+        if let Some(d) = v.get("default") {
+            notes.push(format!("@default {d}"));
+        }
+        for (field, label) in [("format", "format"), ("minimum", "min"), ("maximum", "max"), ("pattern", "pattern")] {
+            if let Some(x) = v.get(field) {
+                notes.push(format!("{label}: {}", x.as_str().map_or(x.to_string(), str::to_string)));
+            }
+        }
+        out.push_str(&doc(&notes.join(" "), &format!("{indent}  ")));
+        let opt = if required.contains(&k.as_str()) { "" } else { "?" };
+        out.push_str(&format!("{indent}  {}{opt}: {};\n", key(k), ts(v, 2)));
+    }
+    out.push_str(indent);
+    out.push('}');
+    out
+}
+
+/// A one-line JSDoc comment (first 300 characters, whitespace collapsed), or nothing.
+fn doc(text: &str, indent: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return String::new();
+    }
+    let short: String = flat.chars().take(300).collect();
+    format!("{indent}/** {} */\n", short.replace("*/", "* /"))
 }
 
 /// JSON Schema -> TypeScript type, nested.
@@ -155,9 +222,33 @@ fn key(k: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::json;
 
-    use super::ts;
+    use super::{tool_typescript, ts};
+
+    #[test]
+    fn tool_interfaces_document_each_field() {
+        let mut t = rmcp::model::Tool::new(
+            "find-tasks",
+            "Find tasks.\nMore text.",
+            Arc::new(
+                json!({"type": "object", "required": ["query"], "properties": {
+                    "query": {"type": "string", "description": "Words to look for"},
+                    "limit": {"type": "integer", "default": 10, "minimum": 1}
+                }})
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        );
+        t.output_schema = Some(Arc::new(json!({"type": "object", "properties": {"tasks": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}}}}}}).as_object().unwrap().clone()));
+        assert_eq!(
+            tool_typescript("todoist", &t),
+            "namespace todoist {\n  interface findTasksInput {\n    /** @default 10 min: 1 */\n    limit?: number;\n    /** Words to look for */\n    query: string;\n  }\n  interface findTasksOutput {\n    tasks?: Array<{ id?: string }>;\n  }\n}\n/** Find tasks. More text. */\ntodoist.findTasks(args: todoist.findTasksInput): Promise<todoist.findTasksOutput>;"
+        );
+    }
 
     #[test]
     fn schemas_become_nested_types() {
