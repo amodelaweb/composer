@@ -400,9 +400,9 @@ async fn start_login(a: &Admin, o: OAuthStart, name: String, upstream: Value, re
         spec: oauth::OAuthSpec {
             credentials: None,
             secret: Some(format!("OAUTH_{}", secret_prefix(&name))),
+            scopes: meta.login_scopes(o.scopes),
             auth_url: meta.authorization_endpoint,
             token_url: meta.token_endpoint,
-            scopes: o.scopes,
             resource: o.resource,
             issuer: Some(o.authorization_server),
         },
@@ -423,13 +423,21 @@ struct Again {
 /// registered for this page's callback; otherwise registers a new one.
 async fn sign_in_again(State(a): Adm, Path(name): Path<String>, Json(r): Json<Again>) -> Reply {
     let e = entry(&a, &name)?;
-    let spec = e
+    let mut spec = e
         .oauth_spec()
         .filter(|o| o.secret.is_some())
         .cloned()
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, format!("{name} does not sign in from this page")))?;
     let start = async {
         let redirect = callback_url(&r.origin);
+        // Signing in again keeps the server's current scopes, including the one that yields a refresh token.
+        let meta = match spec.issuer.as_deref() {
+            Some(issuer) => Some(oauth::discover(issuer).await?),
+            None => None,
+        };
+        if let Some(meta) = &meta {
+            spec.scopes = meta.login_scopes(std::mem::take(&mut spec.scopes));
+        }
         let (client_id, client_secret) = match oauth::load(&spec).ok().filter(|s| s.redirect == redirect) {
             Some(s) => (s.client_id, s.client_secret),
             None => {
@@ -437,8 +445,7 @@ async fn sign_in_again(State(a): Adm, Path(name): Path<String>, Json(r): Json<Ag
                     .issuer
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("{name} has no client for {redirect}; add it again with replace"))?;
-                let meta = oauth::discover(issuer).await?;
-                let endpoint = meta.registration_endpoint.ok_or_else(|| {
+                let endpoint = meta.and_then(|m| m.registration_endpoint).ok_or_else(|| {
                     anyhow::anyhow!("{issuer} has no dynamic registration; add {name} again with your own client")
                 })?;
                 oauth::register(&endpoint, &redirect).await?
