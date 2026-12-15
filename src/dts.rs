@@ -23,6 +23,14 @@ declare const memory: {
   list(args: { ns: string; prefix?: string; limit?: number }): Promise<MemoryItem[]>;
   search(args: { query: string; ns?: string; limit?: number }): Promise<MemoryItem[]>;
 };
+type JudgeField =
+  | "string" | "number" | "integer" | "boolean" | "date"
+  | { type?: "string" | "number" | "integer" | "boolean" | "date"; enum?: string[]; optional?: boolean; description?: string };
+/** A small model (models.yaml) reads untrusted text and answers only in the shape asked for. */
+declare const judge: {
+  classify<L extends string>(args: { text: string; labels: L[]; instructions?: string; model?: string }): Promise<{ label: L }>;
+  extract(args: { text: string; fields: Record<string, JudgeField>; instructions?: string; model?: string }): Promise<Record<string, any>>;
+};
 declare const ui: {
   ask(message: string): Promise<string | null>;
   confirm(message: string): Promise<boolean>;

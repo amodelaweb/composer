@@ -107,6 +107,8 @@ pub struct Composer {
     pub store: Arc<dyn MemoryStore>,
     /// The admin page as the human reaches it, e.g. `https://composer.example.com/admin`.
     pub admin_url: String,
+    /// Small models snippets hand untrusted text to (`judge.classify`, `judge.extract`).
+    pub judge: Arc<crate::judge::Judge>,
 }
 
 impl Composer {
@@ -246,12 +248,18 @@ impl Composer {
         let (call_ask, host_approvals, run_log) =
             (ask.clone(), self.host_approvals && may_approve, self.run_log.clone());
         namespaces.push(("memory".into(), MEMORY_VERBS.iter().map(|v| (v.to_string(), v.to_string())).collect()));
+        if !self.judge.config.models.is_empty() {
+            namespaces
+                .push(("judge".into(), crate::judge::VERBS.iter().map(|v| (v.to_string(), v.to_string())).collect()));
+        }
         let (store, writer) = (self.store.clone(), client.clone().unwrap_or_else(|| "agent".into()));
+        let (judge, judged) = (self.judge.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         runtime::Bridge {
             namespaces,
             // The executor runs on a blocking thread, so it may block on the async call.
             call: Arc::new(move |ns, tool, args| {
                 let started = Instant::now();
+                let mut model_usage: Option<crate::judge::Usage> = None;
                 let out = (|| {
                     // Memory is the Composer's own store, not an upstream: no gate, no `uses`.
                     if ns == "memory" {
@@ -259,6 +267,19 @@ impl Composer {
                     }
                     if allowed.as_ref().is_some_and(|a| !a.contains(&(ns.to_string(), tool.to_string()))) {
                         return Err(format!("denied: {ns}.{} is not in this script's uses", registry::js_name(tool)));
+                    }
+                    // A small model reads untrusted text; no upstream, no gate, but its own budget.
+                    if ns == "judge" {
+                        let n = judged.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n >= judge.config.max_calls_per_run {
+                            return Err(format!(
+                                "judge budget of {} calls per run exhausted",
+                                judge.config.max_calls_per_run
+                            ));
+                        }
+                        let (answer, usage) = handle.block_on(judge.call(tool, &args))?;
+                        model_usage = Some(usage);
+                        return Ok(answer);
                     }
                     let out = handle.block_on(registry.call(ns, tool, args.clone(), call_ask.clone()))?;
                     match (&call_ask, out.get("status").and_then(Value::as_str)) {
@@ -280,7 +301,24 @@ impl Composer {
                     Err(_) => "error",
                 };
                 let bytes = out.as_ref().map_or(0, |v| v.to_string().len());
-                run_log.record_call(&format!("{ns}.{tool}"), client.as_deref(), outcome, started.elapsed(), bytes);
+                match model_usage {
+                    Some(u) => run_log.record_model(
+                        &format!("judge.{}.{tool}", u.model),
+                        client.as_deref(),
+                        outcome,
+                        started.elapsed(),
+                        bytes,
+                        u.input_tokens,
+                        u.output_tokens,
+                    ),
+                    None => run_log.record_call(
+                        &format!("{ns}.{tool}"),
+                        client.as_deref(),
+                        outcome,
+                        started.elapsed(),
+                        bytes,
+                    ),
+                }
                 out
             }),
             ask,
@@ -829,6 +867,37 @@ mod wire {
     }
 
     /// A Composer whose every request is authenticated as a caller holding `scopes`.
+    /// An OpenAI-compatible stand-in: classifies by keyword and extracts a fixed title, so
+    /// snippets can be tested against `judge` without a real model.
+    async fn fake_model() -> crate::judge::Judge {
+        use axum::{Json, Router, routing::post};
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(req): Json<Value>| async move {
+                let text = req["messages"][1]["content"].as_str().unwrap_or_default().to_lowercase();
+                let props = &req["response_format"]["json_schema"]["schema"]["properties"];
+                let answer = if let Some(labels) = props["label"]["enum"].as_array() {
+                    let pick = if text.contains("grade") { &labels[0] } else { labels.last().unwrap() };
+                    json!({"label": pick})
+                } else {
+                    json!({"title": "Send the final grades", "due": "2026-12-18", "ignored": "x"})
+                };
+                Json(json!({
+                    "choices": [{"message": {"content": answer.to_string()}}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 8},
+                }))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let config: crate::judge::Config = serde_norway::from_str(&format!(
+            "max_calls_per_run: 3\nmodels:\n  local: {{ provider: openai, url: {url}, model: tiny }}\n"
+        ))
+        .unwrap();
+        crate::judge::Judge::new(config).unwrap()
+    }
+
     async fn server_as(scopes: &[&str]) -> (String, std::path::PathBuf) {
         let principal = crate::auth::Principal {
             name: "token:test".into(),
@@ -919,6 +988,7 @@ mod wire {
         let paused = Arc::new(PausedRuns::default());
         let scripts_dir = dir.join("scripts");
         let store = crate::memory::open("memory").unwrap();
+        let judge = Arc::new(fake_model().await);
         let mcp = StreamableHttpService::new(
             move || {
                 let launcher = Arc::new(crate::sandbox::Launcher::for_tests());
@@ -932,6 +1002,7 @@ mod wire {
                     launcher,
                     store: store.clone(),
                     admin_url: "https://composer.test/admin".into(),
+                    judge: judge.clone(),
                 })
             },
             LocalSessionManager::default().into(),
@@ -1033,6 +1104,45 @@ mod wire {
             .await
             .unwrap();
         assert_eq!(res.structured_content.unwrap(), json!({"status": "done", "result": {"added": "hi"}}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snippets_hand_untrusted_text_to_a_small_model_and_get_checked_answers() {
+        let (url, log) = server_as(&["search", "execute"]).await;
+        let (client, _) = connect(url, ProtocolVersion::LATEST, false).await;
+
+        // Filter on the host, judge each item, keep only what matters.
+        let out = execute(
+            &client,
+            r#"async () => {
+              const inbox = await mail.all.list({});
+              const verdicts = [];
+              for (const m of inbox.items) {
+                const { label } = await judge.classify({ text: m.subject + "\n" + m.snippet, labels: ["task", "ignore"] });
+                if (label === "task") verdicts.push(await judge.extract({ text: m.snippet, fields: { title: "string", due: { type: "date", optional: true } } }));
+              }
+              return verdicts;
+            }"#,
+        )
+        .await;
+        assert_eq!(out["error"], Value::Null, "{out}");
+        // Only the declared fields come back, checked: the model's extra field is dropped.
+        assert_eq!(out["result"], json!([{"title": "Send the final grades", "due": "2026-12-18"}]));
+
+        // The per-run budget (3 here) holds.
+        let out = execute(
+            &client,
+            r#"async () => { for (let i = 0; i < 4; i++) await judge.classify({ text: "x", labels: ["a", "b"] }); }"#,
+        )
+        .await;
+        assert!(out["error"].as_str().unwrap().contains("judge budget of 3"), "{out}");
+        // Shapes outside the flat field language are refused before any model call.
+        let out = execute(&client, r#"async () => judge.extract({ text: "x", fields: { list: "array" } })"#).await;
+        assert!(out["error"].as_str().unwrap().contains("unknown field type"), "{out}");
+
+        // Metrics name the model and count its tokens.
+        let stats = crate::telemetry::stats(&log, 1);
+        assert_eq!(stats["tools"]["judge.local.classify"]["modelTokens"]["input"], 50 * 5);
     }
 
     #[tokio::test(flavor = "multi_thread")]

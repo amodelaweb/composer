@@ -75,6 +75,41 @@ account and returns `{ items, errors, partial }`; a dead account shows up in `er
 instead of failing the call. `mail.work.list(...)` reads one account. Plugins map their
 own tools onto these contracts with a small adapter.
 
+**Hand untrusted text to a small model** with `judge`, so the main model reads a few verdicts
+instead of every document. The script filters on the host, and a cheap or local model reads
+each remaining item:
+
+```js
+async () => {
+  const inbox = await mail.all.list({ unread: true });
+  const out = [];
+  for (const m of inbox.items) {
+    const { label } = await judge.classify({ text: `${m.subject}\n${m.snippet}`, labels: ["task", "event", "ignore"] });
+    if (label === "ignore") continue;
+    const f = await judge.extract({ text: m.snippet, fields: { title: "string", due: { type: "date", optional: true } } });
+    out.push({ id: m.id, label, title: f.title, due: f.due });
+  }
+  return out;
+}
+```
+
+The text is quarantined: the model is told it is data, and it can only answer in the flat
+shape asked for: labels from the list, capped strings, numbers, booleans and dates. The host
+checks every answer before the script sees it, so text inside an email cannot turn itself
+into an action. Writes built from the answers still pass the approval rules. Models live in
+`models.yaml`: any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, OpenRouter, OpenAI)
+or Anthropic. Each run has a call budget, and `composer stats` shows calls and tokens per
+model.
+
+```yaml
+# models.yaml
+default: local
+max_calls_per_run: 20        # also: max_input_chars (20000), max_field_chars (300)
+models:
+  local: { provider: openai, url: http://localhost:11434/v1, model: "qwen3:8b" }
+  haiku: { provider: anthropic, model: claude-haiku-5-5, key_env: ANTHROPIC_API_KEY }
+```
+
 **Remember between runs** with `memory`. This returns new mail once, then `[]`:
 
 ```js
@@ -159,6 +194,7 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_AUTH` | `$COMPOSER_PLUGINS/auth.yaml` | callers, OIDC providers and the login |
 | `COMPOSER_DEV_TOKEN`, `COMPOSER_APPROVER_TOKEN` | none | static tokens: search + execute, and approve |
 | `COMPOSER_HOST_APPROVALS` | off | `1` lets approvers approve writes in the chat client |
+| `COMPOSER_MODELS` | `$COMPOSER_PLUGINS/models.yaml` | models for `judge` (keys through `key_env`, also settable in the admin page) |
 | `COMPOSER_RUN_LOG`, `COMPOSER_SCRIPTS` | `runs.jsonl`, `$COMPOSER_PLUGINS/scripts` | metrics log, saved scripts |
 
 ## Adding servers
@@ -241,6 +277,7 @@ src/
   policy/        pins, risk, autonomy, approvals
   auth.rs        tokens and OIDC; secrets.rs, the encrypted secret store
   issuer.rs      the OAuth server MCP clients sign in through (registration, tokens)
+  judge.rs       small models for untrusted text: providers, schemas, answer checks
   memory/        SQLite (FTS5), files and in-memory stores
   telemetry/     run log and stats
 official/        official plugins (Todoist, Gmail), built into the binary

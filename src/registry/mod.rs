@@ -117,7 +117,7 @@ fn load_provides(
 }
 
 /// Namespaces the sandbox defines itself; no plugin may take them.
-pub const RESERVED: [&str; 7] = ["memory", "scripts", "ui", "console", "mail", "calendar", "tasks"];
+pub const RESERVED: [&str; 8] = ["memory", "scripts", "ui", "console", "mail", "calendar", "tasks", "judge"];
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
