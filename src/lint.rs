@@ -75,7 +75,8 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
         out.extend(errors.into_iter().map(|e| error(e.trim_start_matches(&format!("{}: ", s.name)).to_string())));
     }
     for (plugin, uses) in &s.uses {
-        if uses.version.is_none() {
+        // Capabilities are contracts the Composer defines; only upstreams have versions.
+        if uses.version.is_none() && crate::capabilities::contract(plugin).is_none() {
             out.push(warning(format!("uses {plugin} without a version; it may change under the script")));
         }
     }
@@ -317,7 +318,22 @@ fn tsc(label: &str, registry: &Registry, all: &[Script], source: &str) -> Vec<Pr
 
 #[cfg(test)]
 mod tests {
-    use super::{calls, mentions};
+    use super::{calls, check, mentions};
+    use crate::{registry::Registry, scripts::Script};
+
+    #[test]
+    fn only_upstreams_need_a_version() {
+        let s: Script = serde_norway::from_str(
+            "name: s\ndescription: d\nuses:\n  mail: { tools: [list] }\n  notes: { tools: [add] }\ncode: |\n  async () => 1\n",
+        )
+        .unwrap();
+        let versions: Vec<String> = check(&s, &[], &Registry::default())
+            .into_iter()
+            .map(|p| p.message)
+            .filter(|m| m.contains("without a version"))
+            .collect();
+        assert_eq!(versions, ["uses notes without a version; it may change under the script"]);
+    }
 
     #[test]
     fn finds_calls_outside_strings_and_comments() {
