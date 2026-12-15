@@ -1,10 +1,11 @@
 # systemd unit for running the Composer 24/7 on a Linux host.
 #   install -m 755 target/release/composer /usr/local/bin/composer
 #   install -m 644 deploy/composer.service /etc/systemd/system/composer.service
-#   git clone <your private plugins repo> /etc/composer/plugins     # plugins, scripts, auth.yaml
-#   install -m 600 /dev/null /etc/composer/env                      # secrets: TODOIST_API_KEY=… etc.
+#   git clone <your private plugins repo> /var/lib/composer/plugins # plugins, scripts, auth.yaml
+#   install -m 600 /dev/null /etc/composer/env                      # COMPOSER_SECRET_KEY=$(openssl rand -hex 32), tokens
 #   apt install bubblewrap                                           # the executor sandbox
 #   systemctl daemon-reload && systemctl enable --now composer
+# The plugins folder lives in the state directory so the admin page can add servers and pin them.
 [Unit]
 Description=Composer MCP gateway
 After=network-online.target
@@ -14,7 +15,7 @@ Wants=network-online.target
 ExecStart=/usr/local/bin/composer
 EnvironmentFile=/etc/composer/env
 Environment=COMPOSER_ADDR=127.0.0.1:8787
-Environment=COMPOSER_PLUGINS=/etc/composer/plugins
+Environment=COMPOSER_PLUGINS=/var/lib/composer/plugins
 Environment=COMPOSER_STORE=sqlite:/var/lib/composer/composer.db
 Environment=COMPOSER_RUN_LOG=/var/lib/composer/runs.jsonl
 WorkingDirectory=/var/lib/composer

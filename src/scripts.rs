@@ -107,11 +107,9 @@ impl Script {
                 // A capability (`mail`) stands for every provider of it, through the tools each
                 // adapter declares per verb.
                 if capabilities::contract(plugin).is_some() {
-                    let providers: Vec<_> = registry
-                        .entries
-                        .iter()
-                        .filter(|e| e.provides.iter().any(|p| &p.capability == plugin))
-                        .collect();
+                    let all = registry.entries();
+                    let providers: Vec<_> =
+                        all.iter().filter(|e| e.provides.iter().any(|p| &p.capability == plugin)).collect();
                     if providers.is_empty() {
                         errors.push(format!("{}: uses {plugin}, but no plugin provides it", script.name));
                     }
@@ -136,7 +134,8 @@ impl Script {
                     }
                     continue;
                 }
-                let Some(entry) = registry.entries.iter().find(|e| &e.name == plugin || &e.namespace == plugin) else {
+                let Some(entry) = registry.entries().into_iter().find(|e| &e.name == plugin || &e.namespace == plugin)
+                else {
                     errors.push(format!("{}: uses {plugin}, which is not installed", script.name));
                     continue;
                 };

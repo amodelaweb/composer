@@ -186,7 +186,7 @@ impl Composer {
     ) -> runtime::Bridge {
         let mut namespaces: Vec<(String, Vec<(String, String)>)> = self
             .registry
-            .entries
+            .entries()
             .iter()
             .filter_map(|e| {
                 let tools = e.snapshot().ok()?;
@@ -781,9 +781,9 @@ mod wire {
             std::fs::write(dir.join(name).join("mail.js"), adapter).unwrap();
         }
         let unpinned = Registry::read(&dir).unwrap();
-        for entry in &unpinned.entries {
+        for entry in unpinned.entries() {
             let tools = entry.discover().await.unwrap();
-            crate::registry::write_pins(entry, &tools).unwrap();
+            crate::registry::write_pins(&entry, &tools).unwrap();
         }
 
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
@@ -1139,8 +1139,8 @@ mod wire {
         )
         .unwrap();
         let unpinned = Registry::read(&dir).unwrap();
-        let tools = unpinned.entries[0].discover().await.unwrap();
-        crate::registry::write_pins(&unpinned.entries[0], &tools).unwrap();
+        let tools = unpinned.entries()[0].discover().await.unwrap();
+        crate::registry::write_pins(&unpinned.entries()[0], &tools).unwrap();
         let registry = Arc::new(Registry::load(&dir).await.unwrap());
 
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1170,7 +1170,7 @@ mod wire {
         )
         .unwrap();
         let registry = Registry::load(&dir).await.unwrap();
-        assert!(registry.entries[0].snapshot().is_err());
+        assert!(registry.entries()[0].snapshot().is_err());
 
         let up = StreamableHttpService::new(
             || Ok(AskingUpstream),
@@ -1181,7 +1181,7 @@ mod wire {
         tokio::spawn(async move { axum::serve(listener, axum::Router::new().nest_service("/mcp", up)).await.unwrap() });
 
         registry.reconnect_failed().await;
-        assert_eq!(registry.entries[0].snapshot().unwrap()[0].name, "guarded");
+        assert_eq!(registry.entries()[0].snapshot().unwrap()[0].name, "guarded");
     }
 
     #[tokio::test(flavor = "multi_thread")]

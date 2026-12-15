@@ -3,6 +3,7 @@
 
 pub mod args;
 pub mod cli;
+pub mod detect;
 pub mod install;
 pub mod oauth;
 pub mod openapi;
@@ -11,7 +12,10 @@ pub mod sse;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -37,6 +41,41 @@ use crate::{
     policy::{self, Decision, Pin, Rule, approvals::Approvals},
     runtime::{Answer, AskFn, Question},
 };
+
+/// One plugin folder: manifest, pins and adapters. `None` when it has no manifest.
+fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
+    let path = plugin_dir.join("manifest.yaml");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let m: Manifest = serde_norway::from_str(&std::fs::read_to_string(&path)?)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let pins_path = plugin_dir.join("pins.json");
+    let pins = match std::fs::read_to_string(&pins_path) {
+        Ok(s) => serde_json::from_str(&s).with_context(|| format!("parsing {}", pins_path.display()))?,
+        Err(_) => BTreeMap::new(),
+    };
+    if RESERVED.contains(&namespace(&m.name).as_str()) {
+        anyhow::bail!("plugin {} would shadow the built-in `{}` namespace; rename it", m.name, namespace(&m.name));
+    }
+    let (provides, provides_calls) = load_provides(&m, plugin_dir)?;
+    Ok(Some(Entry {
+        provides,
+        provides_calls,
+        namespace: namespace(&m.name),
+        forwarder: Forwarder { plugin: m.name.clone(), ..Default::default() },
+        name: m.name,
+        dir: plugin_dir.to_path_buf(),
+        risk: m.risk,
+        pins,
+        autonomy: m.autonomy,
+        spec: m.upstream,
+        tools: RwLock::new(Err("not connected".into())),
+        version: RwLock::new(None),
+        conn: tokio::sync::Mutex::new(None),
+        sign_in: AtomicBool::new(false),
+    }))
+}
 
 /// Reads each `provides` adapter from inside the plugin folder and checks its contract.
 #[allow(clippy::type_complexity)]
@@ -213,6 +252,8 @@ pub struct Entry {
     pub version: RwLock<Option<String>>,
     conn: tokio::sync::Mutex<Option<Conn>>,
     forwarder: Forwarder,
+    /// The OAuth grant was refused: a person must sign in again; retries cannot fix it.
+    pub sign_in: AtomicBool,
 }
 
 impl Entry {
@@ -229,6 +270,17 @@ impl Entry {
             None => Pin::Unpinned,
             Some(h) if *h == tool_hash(tool) => Pin::Ok,
             Some(_) => Pin::Changed,
+        }
+    }
+
+    /// `mcp-http`, `mcp-sse`, `stdio`, `openapi` or `cli`, as the admin page names them.
+    pub fn kind(&self) -> &'static str {
+        match (&self.spec.url, self.spec.transport.as_deref(), &self.spec.command, &self.spec.openapi) {
+            (Some(_), Some("sse"), _, _) => "mcp-sse",
+            (Some(_), _, _, _) => "mcp-http",
+            (_, _, Some(_), _) => "stdio",
+            (_, _, _, Some(_)) => "openapi",
+            _ => "cli",
         }
     }
 
@@ -292,12 +344,21 @@ impl Entry {
 
     /// PATH, HOME, TMPDIR and the variables the manifest names; nothing else reaches a child.
     fn child_env(&self) -> Vec<(String, std::ffi::OsString)> {
-        BASE_ENV
-            .iter()
-            .copied()
-            .chain(self.spec.env.iter().map(String::as_str))
-            .filter_map(|k| std::env::var_os(k).map(|v| (k.to_string(), v)))
-            .collect()
+        let base = BASE_ENV.iter().filter_map(|k| std::env::var_os(k).map(|v| (k.to_string(), v)));
+        // The variables the manifest names: a stored secret first, else the server's environment.
+        let named = self.spec.env.iter().filter_map(|k| crate::secrets::lookup(k).map(|v| (k.clone(), v.into())));
+        base.chain(named).collect()
+    }
+
+    /// Names this upstream needs that are set nowhere yet.
+    pub fn missing_secrets(&self) -> Vec<String> {
+        self.secret_names().filter(|k| crate::secrets::lookup(k).is_none()).map(str::to_string).collect()
+    }
+
+    /// Every secret or variable name the connection reads.
+    pub fn secret_names(&self) -> impl Iterator<Item = &str> {
+        let oauth = self.spec.oauth.as_ref().and_then(|o| o.secret.as_deref());
+        self.spec.env.iter().map(String::as_str).chain(self.spec.token_env.as_deref()).chain(oauth)
     }
 
     #[cfg(test)]
@@ -331,6 +392,7 @@ impl Entry {
             tools: RwLock::new(tools),
             version: RwLock::new(None),
             conn: tokio::sync::Mutex::new(None),
+            sign_in: AtomicBool::new(false),
             forwarder: Forwarder { plugin: name.into(), ..Default::default() },
         }
     }
@@ -393,10 +455,21 @@ impl Entry {
     /// Bearer token for HTTP kinds, and when it expires.
     async fn token(&self) -> anyhow::Result<(Option<String>, Option<Instant>)> {
         if let Some(var) = &self.spec.token_env {
-            return Ok((Some(std::env::var(var).with_context(|| format!("env {var} not set"))?), None));
+            let token = crate::secrets::lookup(var).with_context(|| format!("secret {var} is not set"))?;
+            return Ok((Some(token), None));
         }
         if let Some(o) = &self.spec.oauth {
-            let (token, ttl) = oauth::access_token(o).await?;
+            let result = oauth::access_token(o).await;
+            let refused = result.as_ref().err().is_some_and(|e| e.downcast_ref::<oauth::SignInRequired>().is_some());
+            self.sign_in.store(refused, Ordering::Relaxed);
+            let how = if o.secret.is_some() {
+                "sign in again from the Composer admin page (/admin)"
+            } else {
+                "run `composer login` again"
+            };
+            let (token, ttl) = result.map_err(|e| {
+                if refused { e.context(format!("{} needs a new sign-in: {how}", self.name)) } else { e }
+            })?;
             return Ok((Some(token), Some(Instant::now() + ttl)));
         }
         Ok((None, None))
@@ -410,60 +483,65 @@ enum Outcome {
 
 #[derive(Default)]
 pub struct Registry {
-    pub entries: Vec<Entry>,
+    /// Changes at runtime when the admin page adds or removes a server; readers take a snapshot.
+    entries: RwLock<Vec<Arc<Entry>>>,
     pub approvals: Approvals,
 }
 
 impl Registry {
+    pub fn from_entries(entries: Vec<Entry>) -> Self {
+        Self { entries: RwLock::new(entries.into_iter().map(Arc::new).collect()), approvals: Approvals::default() }
+    }
+
+    /// The upstreams right now. Cheap: shared handles.
+    pub fn entries(&self) -> Vec<Arc<Entry>> {
+        self.entries.read().expect("entries lock").clone()
+    }
+
+    /// Adds or replaces the plugin in `dir` and connects it. Its failure to connect is recorded,
+    /// like at start, not returned.
+    pub async fn put_plugin(&self, dir: &Path) -> anyhow::Result<Arc<Entry>> {
+        let entry = Arc::new(read_entry(dir)?.context("no manifest.yaml")?);
+        match entry.discover().await {
+            Ok(t) => tracing::info!("upstream {}: {} tools", entry.name, t.len()),
+            Err(err) => {
+                tracing::warn!("upstream {} failed: {err:#}", entry.name);
+                *entry.tools.write().expect("tools lock") = Err(format!("{err:#}"));
+            }
+        }
+        let mut all = self.entries.write().expect("entries lock");
+        all.retain(|e| e.name != entry.name);
+        all.push(entry.clone());
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entry)
+    }
+
+    /// Forgets a plugin (its files stay where they are).
+    pub fn remove_plugin(&self, name: &str) -> bool {
+        let mut all = self.entries.write().expect("entries lock");
+        let before = all.len();
+        all.retain(|e| e.name != name);
+        all.len() != before
+    }
+
     /// Reads manifests and pins without connecting.
     pub fn read(dir: &Path) -> anyhow::Result<Self> {
         let mut entries = Vec::new();
         if dir.exists() {
             for item in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-                let plugin_dir = item?.path();
-                let path = plugin_dir.join("manifest.yaml");
-                if !path.is_file() {
-                    continue;
+                if let Some(entry) = read_entry(&item?.path())? {
+                    entries.push(entry);
                 }
-                let m: Manifest = serde_norway::from_str(&std::fs::read_to_string(&path)?)
-                    .with_context(|| format!("parsing {}", path.display()))?;
-                let pins_path = plugin_dir.join("pins.json");
-                let pins = match std::fs::read_to_string(&pins_path) {
-                    Ok(s) => serde_json::from_str(&s).with_context(|| format!("parsing {}", pins_path.display()))?,
-                    Err(_) => BTreeMap::new(),
-                };
-                if RESERVED.contains(&namespace(&m.name).as_str()) {
-                    anyhow::bail!(
-                        "plugin {} would shadow the built-in `{}` namespace; rename it",
-                        m.name,
-                        namespace(&m.name)
-                    );
-                }
-                let (provides, provides_calls) = load_provides(&m, &plugin_dir)?;
-                entries.push(Entry {
-                    provides,
-                    provides_calls,
-                    namespace: namespace(&m.name),
-                    forwarder: Forwarder { plugin: m.name.clone(), ..Default::default() },
-                    name: m.name,
-                    dir: plugin_dir,
-                    risk: m.risk,
-                    pins,
-                    autonomy: m.autonomy,
-                    spec: m.upstream,
-                    tools: RwLock::new(Err("not connected".into())),
-                    version: RwLock::new(None),
-                    conn: tokio::sync::Mutex::new(None),
-                });
             }
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Self { entries, approvals: Approvals::default() })
+        Ok(Self::from_entries(entries))
     }
 
     /// Retries every upstream that is not connected; logs what came back.
     pub async fn reconnect_failed(&self) {
-        let down = self.entries.iter().filter(|e| e.snapshot().is_err());
+        let entries = self.entries();
+        let down = entries.iter().filter(|e| e.snapshot().is_err());
         let attempts = down.map(|e| async move {
             match e.discover().await {
                 Ok(t) => tracing::info!("upstream {} reconnected: {} tools", e.name, t.len()),
@@ -479,7 +557,8 @@ impl Registry {
     /// Reads manifests and connects to every upstream at once. A failing upstream is recorded, never fatal.
     pub async fn load(dir: &Path) -> anyhow::Result<Self> {
         let registry = Self::read(dir)?;
-        let attempts = registry.entries.iter().map(|e| async move {
+        let entries = registry.entries();
+        let attempts = entries.iter().map(|e| async move {
             let result = e.connect().await;
             match result {
                 Ok(c) => {
@@ -496,8 +575,8 @@ impl Registry {
         Ok(registry)
     }
 
-    pub fn by_namespace(&self, ns: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.namespace == ns)
+    pub fn by_namespace(&self, ns: &str) -> Option<Arc<Entry>> {
+        self.entries().into_iter().find(|e| e.namespace == ns)
     }
 
     /// The gate for agent calls: runs, becomes a proposal (returned as `{status: "pending"}`), or is refused.
@@ -593,18 +672,19 @@ where
 }
 
 /// Records `tools` as the reviewed definitions of `entry` and reports what changed.
-pub fn write_pins(entry: &Entry, tools: &[Tool]) -> anyhow::Result<()> {
+pub fn write_pins(entry: &Entry, tools: &[Tool]) -> anyhow::Result<String> {
     let pins: BTreeMap<String, String> = tools.iter().map(|t| (t.name.to_string(), tool_hash(t))).collect();
     let changed = pins.iter().filter(|(k, v)| entry.pins.get(*k) != Some(*v)).count();
     let removed = entry.pins.keys().filter(|k| !pins.contains_key(*k)).count();
     std::fs::write(entry.dir.join("pins.json"), serde_json::to_string_pretty(&pins)? + "\n")?;
-    println!("{}: {} tools pinned ({changed} new or changed, {removed} removed)", entry.name, pins.len());
+    let mut report =
+        format!("{}: {} tools pinned ({changed} new or changed, {removed} removed)", entry.name, pins.len());
     let unclassified: Vec<&str> =
         tools.iter().filter(|t| entry.risk_of(&t.name) == "unclassified").map(|t| t.name.as_ref()).collect();
     if !unclassified.is_empty() {
-        println!("  unclassified, denied until added to the risk map: {}", unclassified.join(", "));
+        report += &format!("\n  unclassified, denied until added to the risk map: {}", unclassified.join(", "));
     }
-    Ok(())
+    Ok(report)
 }
 
 /// sha256 over the parts a model reads or a call depends on, with object keys sorted.

@@ -109,12 +109,16 @@ impl Query {
 
     /// Every registered upstream, connected or not.
     async fn upstreams(&self, ctx: &Context<'_>) -> Vec<Upstream> {
-        registry(ctx).entries.iter().enumerate().map(|(i, _)| Upstream { index: i }).collect()
+        registry(ctx).entries().into_iter().map(|entry| Upstream { entry }).collect()
     }
 
     /// One upstream by manifest name or namespace.
     async fn upstream(&self, ctx: &Context<'_>, name: String) -> Option<Upstream> {
-        registry(ctx).entries.iter().position(|e| e.name == name || e.namespace == name).map(|index| Upstream { index })
+        registry(ctx)
+            .entries()
+            .into_iter()
+            .find(|e| e.name == name || e.namespace == name)
+            .map(|entry| Upstream { entry })
     }
 
     /// Tools across all upstreams, ranked: name matches before description matches.
@@ -125,42 +129,41 @@ impl Query {
         upstream: Option<String>,
         limit: Option<i32>,
     ) -> Vec<ToolInfo> {
-        let entries = registry(ctx).entries.iter().filter(|e| match &upstream {
-            Some(u) => &e.name == u || &e.namespace == u,
-            None => true,
-        });
-        find(entries, pattern.as_deref(), limit)
+        let entries: Vec<Arc<Entry>> = registry(ctx)
+            .entries()
+            .into_iter()
+            .filter(|e| match &upstream {
+                Some(u) => &e.name == u || &e.namespace == u,
+                None => true,
+            })
+            .collect();
+        find(entries.iter().map(|e| e.as_ref()), pattern.as_deref(), limit)
     }
 }
 
 pub struct Upstream {
-    index: usize,
+    entry: Arc<Entry>,
 }
 
 #[Object]
 impl Upstream {
-    async fn name(&self, ctx: &Context<'_>) -> String {
-        entry(ctx, self.index).name.clone()
+    async fn name(&self) -> String {
+        self.entry.name.clone()
     }
-    async fn namespace(&self, ctx: &Context<'_>) -> String {
-        entry(ctx, self.index).namespace.clone()
+    async fn namespace(&self) -> String {
+        self.entry.namespace.clone()
     }
-    async fn connected(&self, ctx: &Context<'_>) -> bool {
-        entry(ctx, self.index).snapshot().is_ok()
+    async fn connected(&self) -> bool {
+        self.entry.snapshot().is_ok()
     }
-    async fn error(&self, ctx: &Context<'_>) -> Option<String> {
-        entry(ctx, self.index).snapshot().err()
+    async fn error(&self) -> Option<String> {
+        self.entry.snapshot().err()
     }
-    async fn tool_count(&self, ctx: &Context<'_>) -> usize {
-        entry(ctx, self.index).snapshot().map_or(0, |t| t.len())
+    async fn tool_count(&self) -> usize {
+        self.entry.snapshot().map_or(0, |t| t.len())
     }
-    async fn tools(
-        &self,
-        ctx: &Context<'_>,
-        #[graphql(name = "match")] pattern: Option<String>,
-        limit: Option<i32>,
-    ) -> Vec<ToolInfo> {
-        find(std::iter::once(entry(ctx, self.index)), pattern.as_deref(), limit)
+    async fn tools(&self, #[graphql(name = "match")] pattern: Option<String>, limit: Option<i32>) -> Vec<ToolInfo> {
+        find(std::iter::once(self.entry.as_ref()), pattern.as_deref(), limit)
     }
 }
 
@@ -232,10 +235,6 @@ impl From<Proposal> for ProposalInfo {
 
 fn registry<'a>(ctx: &Context<'a>) -> &'a Registry {
     ctx.data_unchecked::<Arc<Registry>>()
-}
-
-fn entry<'a>(ctx: &Context<'a>, index: usize) -> &'a Entry {
-    &registry(ctx).entries[index]
 }
 
 fn find<'a>(entries: impl Iterator<Item = &'a Entry>, pattern: Option<&str>, limit: Option<i32>) -> Vec<ToolInfo> {
@@ -370,7 +369,7 @@ mod tests {
             ]),
         );
         let down = Entry::fixture("todoist", BTreeMap::new(), BTreeMap::new(), Err("timed out".into()));
-        Arc::new(Registry { entries: vec![mail, down], ..Default::default() })
+        Arc::new(Registry::from_entries(vec![mail, down]))
     }
 
     async fn run(query: &str) -> Value {
@@ -432,7 +431,7 @@ mod tests {
             Ok(vec![tool("find-tasks-by-date", "Tasks by date", json!({"type": "object"}))]),
         );
         let res = schema(
-            Arc::new(Registry { entries: vec![todo], ..Default::default() }),
+            Arc::new(Registry::from_entries(vec![todo])),
             std::path::PathBuf::from("/nonexistent"),
             std::path::PathBuf::from("/nonexistent"),
         )

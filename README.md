@@ -62,6 +62,57 @@ oidc:                                     # any number of OpenID Connect provide
   button are only offered to callers holding `approve`.
 - Metrics break runs down per caller (`token:<name>` or `<provider>:<user>`).
 
+## Adding servers from the browser
+
+Open `/admin` on the running server. With `admin_login` in `auth.yaml` it sends you to your
+identity provider first, and only people whose token carries `approve` get a session
+(8 hours, an HttpOnly cookie; the API also requires the page's own `x-composer` header, so
+another site cannot use the cookie):
+
+```yaml
+admin_login:
+  provider: authentik            # one of the `oidc` entries
+  client_id: composer
+  client_secret_env: COMPOSER_ADMIN_CLIENT_SECRET
+  # scopes: [openid, profile, email]
+```
+
+Register `<resource>/admin/oauth/callback` as a redirect URI on that client. Without
+`admin_login`, the page asks for a bearer token with `approve`
+(`composer token create admin --scopes approve`); bearer tokens work for the API either way.
+
+Then paste a URL or a command; the Composer works out what it is, the way an MCP client's
+"add connector" does:
+
+| You paste | It tries | Result |
+|---|---|---|
+| `https://…` | an MCP `initialize` POST | Streamable HTTP MCP |
+| | a GET that opens an event stream with an `endpoint` event | legacy HTTP+SSE MCP |
+| | the URL, then `/openapi.json`, `/swagger.json`, `/v3/api-docs`, … | an OpenAPI API |
+| | a 401 naming `resource_metadata` (RFC 9728) | sign in with OAuth |
+| | a 401, and authorization metadata at the server's origin | sign in with OAuth (MCP 2025-03-26 servers) |
+| | any other 401 | ask for an API key |
+| `npx -y @scope/server`, `uvx …`, any command | a test start without secrets | stdio MCP, with its tool count |
+
+- **Keys** typed into the page are stored encrypted (ChaCha20-Poly1305) in the store under
+  `COMPOSER_SECRET_KEY` (64 hex characters: `openssl rand -hex 32`), never in a manifest
+  or the repo. A URL's key becomes `<NAME>_TOKEN`; a command's variables keep their names.
+  Without `COMPOSER_SECRET_KEY`, values come only from the server's environment.
+- **OAuth** sign-ins discover the authorization server, register a client dynamically
+  (or use one you enter; its redirect URI is `<your origin>/admin/oauth/callback`), and use
+  PKCE and the resource indicator. The refresh token lives in the secret store as
+  `OAUTH_<NAME>`; a rotated one is saved on every refresh.
+- **Signing in again:** access tokens are refreshed before they expire. When the provider
+  refuses the refresh token (revoked, expired, or the server was reset), the server shows
+  *sign-in expired* and agents get an error telling them a person must sign in again.
+  *Sign in again* on the page reuses the registered client (or
+  registers a new one from another origin) and reconnects without a restart.
+- **Review** lists the tools with a suggested risk class from their own hints. Saving
+  writes the classes into the manifest and pins the definitions; until then the tools
+  stay denied, as with `composer pin`.
+- The new plugin folder goes into `COMPOSER_PLUGINS`, which must be writable. Removing a
+  server deletes its folder and the secrets named after it.
+
 ## Your plugins
 
 The Composer ships no personal configuration. Your upstreams, pins, risk maps and
@@ -211,7 +262,7 @@ is marked failed, not re-run). Values are capped at 64 KB.
 
 - `deploy/composer.service`: a hardened systemd unit (dynamic user, read-only system,
   state in `/var/lib/composer`, secrets from `/etc/composer/env`, plugins from your private
-  repo in `/etc/composer/plugins`).
+  repo in `/var/lib/composer/plugins`, writable so the admin page can add servers).
 - `Containerfile`: `podman build -t composer .` for the runtime image;
   `podman build --target test -t composer-test .` runs the whole suite on Linux. Run
   containers with `--security-opt seccomp=unconfined` (or a seccomp profile allowing user

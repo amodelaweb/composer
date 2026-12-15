@@ -158,8 +158,8 @@ pub async fn add(plugins: &Path, source: &str) -> anyhow::Result<()> {
         }
     }
     if let Some(o) = &manifest.upstream.oauth {
-        let creds = oauth::expand(&o.credentials);
-        if creds.exists() {
+        let creds = oauth::expand(o.credentials.as_deref().unwrap_or_default());
+        if o.credentials.is_some() && creds.exists() {
             println!("  ok   OAuth credentials at {}", creds.display());
         } else {
             ready = false;
@@ -187,14 +187,15 @@ pub async fn add(plugins: &Path, source: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     let registry = Registry::read(plugins)?;
-    let entry = registry.entries.iter().find(|e| e.name == name).context("installed plugin not found")?;
+    let entries = registry.entries();
+    let entry = entries.iter().find(|e| e.name == name).context("installed plugin not found")?;
     let tools = entry.discover().await.with_context(|| format!("connecting to {name}"))?;
     println!("{name} offers {} tools:", tools.len());
     for t in &tools {
         println!("  {:12} {}", entry.risk_of(&t.name), t.name);
     }
     if confirm(&format!("Pin these {} tool definitions as reviewed?", tools.len()))? {
-        super::write_pins(entry, &tools)?;
+        println!("{}", super::write_pins(entry, &tools)?);
     } else {
         println!("not pinned; its tools stay denied until `composer pin {name}`");
     }

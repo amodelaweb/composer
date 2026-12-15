@@ -39,14 +39,20 @@ pub struct Api {
 }
 
 pub async fn load(spec: &OpenApiSpec, plugin_dir: &Path, token: Option<String>) -> anyhow::Result<(Api, Vec<Tool>)> {
+    let base = Url::parse(&spec.base_url)?;
     let text = if spec.spec.starts_with("http://") || spec.spec.starts_with("https://") {
-        reqwest::get(&spec.spec).await?.error_for_status()?.text().await?
+        let url = Url::parse(&spec.spec)?;
+        let mut req = reqwest::Client::new().get(url.clone());
+        // The API's own token, sent only to the API's own origin.
+        if let Some(t) = token.as_ref().filter(|_| url.origin() == base.origin()) {
+            req = req.bearer_auth(t);
+        }
+        req.send().await?.error_for_status()?.text().await?
     } else {
         std::fs::read_to_string(plugin_dir.join(&spec.spec)).with_context(|| format!("reading {}", spec.spec))?
     };
     let doc: Value = serde_norway::from_str(&text).context("parsing OpenAPI document")?;
     let (ops, tools) = operations(&doc, &spec.operations)?;
-    let base = Url::parse(&spec.base_url)?;
     let version = doc.pointer("/info/version").and_then(Value::as_str).map(str::to_string);
     Ok((Api { version, base, ops, http: reqwest::Client::new(), token }, tools))
 }

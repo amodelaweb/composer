@@ -75,7 +75,8 @@ pub struct Provider {
 /// the upstream namespaces exist. The fan-out, id prefixing and account checks live here, once,
 /// so adapters only translate.
 pub fn prelude(registry: &Registry) -> String {
-    let providers: Vec<&Provider> = registry.entries.iter().flat_map(|e| e.provides.iter()).collect();
+    let entries = registry.entries();
+    let providers: Vec<&Provider> = entries.iter().flat_map(|e| e.provides.iter()).collect();
     if providers.is_empty() {
         return String::new();
     }
@@ -186,8 +187,9 @@ pub fn declarations(registry: &Registry) -> String {
         "type Envelope<T> = { items: T[]; errors: { account: string; code: string; message: string }[]; partial: boolean };\n",
     );
     for c in CONTRACTS {
+        let entries = registry.entries();
         let accounts: Vec<&Provider> =
-            registry.entries.iter().flat_map(|e| e.provides.iter()).filter(|p| p.capability == c.name).collect();
+            entries.iter().flat_map(|e| e.provides.iter()).filter(|p| p.capability == c.name).collect();
         if accounts.is_empty() {
             continue;
         }
@@ -236,7 +238,7 @@ pub fn adapter_type(c: &Contract, ns: &str) -> String {
 pub fn summary(registry: &Registry) -> Value {
     json!(
         registry
-            .entries
+            .entries()
             .iter()
             .flat_map(|e| e
                 .provides

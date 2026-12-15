@@ -47,6 +47,25 @@ pub struct AuthConfig {
     pub tokens: Vec<TokenEntry>,
     #[serde(default)]
     pub oidc: Vec<OidcConfig>,
+    /// Browser sign-in for the admin page through one of the `oidc` providers.
+    pub admin_login: Option<AdminLogin>,
+}
+
+/// The admin page signs people in with the authorization-code flow; the access token it gets is
+/// checked like any bearer token, and only `approve` holders get a session.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdminLogin {
+    /// Name of an `oidc` provider.
+    pub provider: String,
+    pub client_id: String,
+    /// Environment variable (or stored secret) holding the client secret; none for a public client.
+    pub client_secret_env: Option<String>,
+    #[serde(default = "default_login_scopes")]
+    pub scopes: Vec<String>,
+}
+
+fn default_login_scopes() -> Vec<String> {
+    ["openid", "profile", "email"].map(String::from).to_vec()
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +108,8 @@ struct Provider {
 
 pub struct Auth {
     resource: Option<String>,
+    /// The admin login and its provider's issuer.
+    admin_login: Option<(AdminLogin, String)>,
     tokens: Vec<(String, [u8; 32], BTreeSet<String>)>,
     providers: Vec<Provider>,
     http: reqwest::Client,
@@ -160,10 +181,24 @@ impl Auth {
             };
             providers.push(Provider { audience, cfg: p, keys: tokio::sync::RwLock::new(None) });
         }
+        let admin_login = match config.admin_login {
+            Some(l) => {
+                let p = providers
+                    .iter()
+                    .find(|p| p.cfg.name == l.provider)
+                    .with_context(|| format!("admin_login: no oidc provider named {}", l.provider))?;
+                if resource.is_none() {
+                    bail!("admin_login needs `resource`, the public URL its redirect goes to");
+                }
+                let issuer = p.cfg.issuer.clone();
+                Some((l, issuer))
+            }
+            None => None,
+        };
         if tokens.is_empty() && providers.is_empty() {
             bail!("no authentication configured: add tokens or oidc providers to auth.yaml, or set COMPOSER_DEV_TOKEN");
         }
-        Ok(Self { resource, tokens, providers, http: reqwest::Client::new() })
+        Ok(Self { resource, admin_login, tokens, providers, http: reqwest::Client::new() })
     }
 
     pub async fn authenticate(&self, bearer: &str) -> Result<Principal, String> {
@@ -183,6 +218,14 @@ impl Auth {
             }
         }
         found.ok_or_else(|| "invalid token".into())
+    }
+
+    pub fn admin_login(&self) -> Option<(&AdminLogin, &str)> {
+        self.admin_login.as_ref().map(|(l, i)| (l, i.as_str()))
+    }
+
+    pub fn resource(&self) -> Option<&str> {
+        self.resource.as_deref()
     }
 
     /// RFC 9728 protected resource metadata, so MCP clients can find the authorization servers.
@@ -326,7 +369,7 @@ pub fn new_token(name: &str, scope_list: &[String]) -> anyhow::Result<(String, S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use axum::{Json, Router, routing::get};
@@ -336,8 +379,8 @@ mod tests {
     use super::{Auth, AuthConfig, new_token};
 
     /// Test-only Ed25519 key; its public half is in `jwks` below.
-    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIL8T06Am2DqGYmKklQ6BnLygc7yKDmD9NvUGWlWD0pU8\n-----END PRIVATE KEY-----\n";
-    const X: &str = "LtW9plhYy-FtSrzG4r9w9NKh65NgaiZPyHjuapvrEpg";
+    pub(crate) const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIL8T06Am2DqGYmKklQ6BnLygc7yKDmD9NvUGWlWD0pU8\n-----END PRIVATE KEY-----\n";
+    pub(crate) const X: &str = "LtW9plhYy-FtSrzG4r9w9NKh65NgaiZPyHjuapvrEpg";
 
     /// A stand-in IdP: discovery document plus key set, like Authentik or Keycloak serve.
     async fn idp() -> String {
@@ -352,13 +395,13 @@ mod tests {
         issuer
     }
 
-    fn sign(claims: Value, kid: &str) -> String {
+    pub(crate) fn sign(claims: Value, kid: &str) -> String {
         let mut h = Header::new(Algorithm::EdDSA);
         h.kid = Some(kid.into());
         jsonwebtoken::encode(&h, &claims, &EncodingKey::from_ed_pem(KEY.as_bytes()).unwrap()).unwrap()
     }
 
-    fn now() -> u64 {
+    pub(crate) fn now() -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
     }
 

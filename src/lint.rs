@@ -81,13 +81,14 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
     }
 
     // What the code calls, against what it declares.
-    let namespaces: Vec<&str> = registry.entries.iter().map(|e| e.namespace.as_str()).collect();
+    let entries = registry.entries();
+    let namespaces: Vec<&str> = entries.iter().map(|e| e.namespace.as_str()).collect();
     let called = calls(&s.code, &namespaces);
     let declared: BTreeSet<(String, String)> = s
         .uses
         .iter()
         .filter_map(|(plugin, u)| {
-            let ns = registry.entries.iter().find(|e| &e.name == plugin || &e.namespace == plugin)?.namespace.clone();
+            let ns = registry.entries().iter().find(|e| &e.name == plugin || &e.namespace == plugin)?.namespace.clone();
             Some(u.tools.iter().map(move |t| (ns.clone(), js_name(t))).collect::<Vec<_>>())
         })
         .flatten()
@@ -97,7 +98,7 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
         let mut spaces = vec![format!("{}.all", c.name)];
         spaces.extend(
             registry
-                .entries
+                .entries()
                 .iter()
                 .flat_map(|e| e.provides.iter())
                 .filter(|p| p.capability == c.name)
@@ -127,7 +128,7 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
     }
     // Writes inside a script still go through the gate; say so up front.
     for (ns, method) in &called {
-        let Some(e) = registry.entries.iter().find(|e| &e.namespace == ns) else { continue };
+        let Some(e) = entries.iter().find(|e| &e.namespace == ns) else { continue };
         let Some(raw) = e.snapshot().ok().and_then(|t| t.into_iter().find(|t| js_name(&t.name) == *method)) else {
             continue;
         };
@@ -237,7 +238,7 @@ fn typecheck(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
 /// typechecks against its contract with `up` typed as the provider's real API.
 pub fn lint_adapters(registry: &Registry, all: &[Script], typecheck: bool) -> Vec<(String, Vec<Problem>)> {
     let mut report = Vec::new();
-    for e in &registry.entries {
+    for e in registry.entries() {
         for p in &e.provides {
             let mut problems = Vec::new();
             if let Err(err) = runtime::compiles(&p.adapter) {

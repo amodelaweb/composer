@@ -1,0 +1,954 @@
+//! The admin page: paste a URL or command, let the Composer work out what it is, give it a key
+//! or sign in, review its tools and pin them, all while the server runs.
+//!
+//! Who gets in: with `admin_login` in auth.yaml, people sign in through the OIDC provider and
+//! get a session cookie if they hold `approve`; the page itself redirects to that sign-in.
+//! Bearer tokens with `approve` also work for the API (scripts, or setups without a provider).
+//! The OAuth callback is public: it only completes a sign-in an approver started.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post, put},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    auth::{Auth, Principal},
+    policy,
+    registry::{self, Entry, Registry, detect, oauth},
+    secrets::{self, Secrets},
+};
+
+const LOGIN_TTL: Duration = Duration::from_secs(600);
+const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
+const COOKIE: &str = "composer_admin";
+const PAGE: &str = include_str!("admin.html");
+
+pub struct Admin {
+    pub registry: Arc<Registry>,
+    pub secrets: Arc<Secrets>,
+    /// Where new plugin folders are written; must be writable.
+    pub plugins: PathBuf,
+    auth: Arc<Auth>,
+    logins: Mutex<HashMap<String, Pending>>,
+    sessions: Mutex<HashMap<String, (Principal, Instant)>>,
+}
+
+/// A sign-in between the authorize redirect and the callback.
+struct Pending {
+    login: oauth::Login,
+    target: Target,
+    started: Instant,
+}
+
+enum Target {
+    /// A new server (or a new connection for one), written once the sign-in succeeds.
+    Add { name: String, upstream: Value, replace: bool },
+    /// A server whose grant was refused: store the new one and reconnect.
+    Again { name: String },
+    /// A person signing in to this page.
+    Page,
+}
+
+type Adm = State<Arc<Admin>>;
+type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+
+fn fail(status: StatusCode, msg: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({"error": msg.to_string()})))
+}
+
+impl Admin {
+    pub fn new(registry: Arc<Registry>, secrets: Arc<Secrets>, plugins: PathBuf, auth: Arc<Auth>) -> Self {
+        Self { registry, secrets, plugins, auth, logins: Mutex::default(), sessions: Mutex::default() }
+    }
+
+    /// The approver behind a session cookie, if it is still valid.
+    fn session(&self, headers: &HeaderMap) -> Option<Principal> {
+        let id = cookie(headers, COOKIE)?;
+        let mut sessions = self.sessions.lock().expect("sessions lock");
+        sessions.retain(|_, (_, at)| at.elapsed() < SESSION_TTL);
+        sessions.get(id).map(|(p, _)| p.clone())
+    }
+
+    fn remember(&self, login: oauth::Login, target: Target) -> anyhow::Result<String> {
+        let state = oauth::random_hex()?;
+        let url = login.authorize_url(&state)?.to_string();
+        let mut logins = self.logins.lock().expect("logins lock");
+        logins.retain(|_, p| p.started.elapsed() < LOGIN_TTL);
+        logins.insert(state, Pending { login, target, started: Instant::now() });
+        Ok(url)
+    }
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|kv| kv.trim().strip_prefix(name)?.strip_prefix('='))
+}
+
+/// Needs `approve`: a session (with the page's own header, which other sites cannot send
+/// without a CORS preflight this server never allows) or a bearer token.
+async fn guard(State(a): Adm, mut req: Request, next: Next) -> Response {
+    let principal = match a.session(req.headers()) {
+        Some(p) if req.headers().contains_key("x-composer") => Ok(p),
+        _ => match req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+            Some(v) => match v.strip_prefix("Bearer ") {
+                Some(t) => a.auth.authenticate(t.trim()).await,
+                None => Err("not a bearer token".into()),
+            },
+            None => Err("sign in first".into()),
+        },
+    };
+    match principal {
+        Ok(p) if p.can("approve") => {
+            req.extensions_mut().insert(p);
+            next.run(req).await
+        }
+        Ok(p) => fail(StatusCode::FORBIDDEN, format!("{} lacks scope approve", p.name)).into_response(),
+        Err(e) => fail(StatusCode::UNAUTHORIZED, e).into_response(),
+    }
+}
+
+/// The JSON API, behind `guard`.
+pub fn api(admin: Arc<Admin>) -> Router {
+    Router::new()
+        .route("/admin/api/detect", post(detect_kind))
+        .route("/admin/api/servers", get(servers).post(add_server))
+        .route("/admin/api/servers/{name}", get(server).delete(remove_server))
+        .route("/admin/api/servers/{name}/review", post(review))
+        .route("/admin/api/servers/{name}/sign-in", post(sign_in_again))
+        .route("/admin/api/secrets", get(list_secrets))
+        .route("/admin/api/secrets/{name}", put(set_secret).delete(delete_secret))
+        .route("/admin/api/logout", post(logout))
+        .layer(middleware::from_fn_with_state(admin.clone(), guard))
+        .with_state(admin)
+}
+
+/// The page, its sign-in, and the OAuth redirect target.
+pub fn public(admin: Arc<Admin>) -> Router {
+    Router::new()
+        .route("/admin", get(page))
+        .route("/admin/login", get(login))
+        .route("/admin/oauth/callback", get(callback))
+        .with_state(admin)
+}
+
+/// With a login configured, nobody sees the page before signing in.
+async fn page(State(a): Adm, headers: HeaderMap) -> Response {
+    if a.auth.admin_login().is_some() && a.session(&headers).is_none() {
+        return Redirect::to("/admin/login").into_response();
+    }
+    Html(PAGE).into_response()
+}
+
+fn callback_url(origin: &str) -> String {
+    format!("{}/admin/oauth/callback", origin.trim_end_matches('/'))
+}
+
+async fn login(State(a): Adm) -> Response {
+    let start = async {
+        let (l, issuer) = a.auth.admin_login().ok_or_else(|| anyhow::anyhow!("no admin_login in auth.yaml"))?;
+        let meta = oauth::discover(issuer).await?;
+        let client_secret = match &l.client_secret_env {
+            Some(var) => secrets::lookup(var).ok_or_else(|| anyhow::anyhow!("{var} is not set"))?,
+            None => String::new(),
+        };
+        let login = oauth::Login {
+            spec: oauth::OAuthSpec {
+                credentials: None,
+                secret: None,
+                auth_url: meta.authorization_endpoint,
+                token_url: meta.token_endpoint,
+                scopes: l.scopes.clone(),
+                resource: None,
+                issuer: Some(issuer.to_string()),
+            },
+            client_id: l.client_id.clone(),
+            client_secret,
+            redirect: callback_url(a.auth.resource().expect("checked at load")),
+            verifier: oauth::random_hex()? + &oauth::random_hex()?,
+        };
+        a.remember(login, Target::Page)
+    };
+    match start.await {
+        Ok(url) => Redirect::to(&url).into_response(),
+        Err(e) => message("Sign-in unavailable", &format!("{e:#}")).into_response(),
+    }
+}
+
+async fn logout(State(a): Adm, headers: HeaderMap) -> Response {
+    if let Some(id) = cookie(&headers, COOKIE) {
+        a.sessions.lock().expect("sessions lock").remove(id);
+    }
+    ([(header::SET_COOKIE, format!("{COOKIE}=; Path=/admin; Max-Age=0; HttpOnly; SameSite=Lax"))], Json(json!({})))
+        .into_response()
+}
+
+fn message(title: &str, body: &str) -> Html<String> {
+    Html(format!(
+        "<!doctype html><meta charset=utf-8><title>{t}</title><body style=\"font:16px system-ui;margin:3rem\"><h1>{t}</h1><p>{b}</p><script>window.opener&&window.opener.postMessage('composer-oauth',location.origin)</script>",
+        t = escape(title),
+        b = escape(body)
+    ))
+}
+
+#[derive(Deserialize)]
+struct DetectArgs {
+    input: String,
+}
+
+async fn detect_kind(Json(a): Json<DetectArgs>) -> Json<detect::Detected> {
+    Json(detect::detect(&a.input).await)
+}
+
+fn summary(e: &Entry) -> Value {
+    let tools = e.snapshot();
+    let list = tools.as_deref().unwrap_or_default();
+    let count = |pin: policy::Pin| list.iter().filter(|t| e.pin_of(t) == pin).count();
+    json!({
+        "name": e.name,
+        "namespace": e.namespace,
+        "kind": e.kind(),
+        "version": *e.version.read().expect("version lock"),
+        "connected": tools.is_ok(),
+        "error": tools.as_ref().err(),
+        "tools": list.len(),
+        "unpinned": count(policy::Pin::Unpinned),
+        "changed": count(policy::Pin::Changed),
+        "unclassified": list.iter().filter(|t| e.risk_of(&t.name) == "unclassified").count(),
+        "missing": e.missing_secrets(),
+        "signIn": e.sign_in.load(std::sync::atomic::Ordering::Relaxed),
+        // A sign-in this page can redo (stored in the secret store, not a file).
+        "oauth": e.oauth_spec().is_some_and(|o| o.secret.is_some()),
+    })
+}
+
+fn detail(e: &Entry) -> Value {
+    let mut v = summary(e);
+    v["toolList"] = e
+        .snapshot()
+        .unwrap_or_default()
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "risk": e.risk_of(&t.name),
+                "suggested": policy::suggest(t),
+                "pin": e.pin_of(t).as_str(),
+            })
+        })
+        .collect();
+    v
+}
+
+async fn servers(State(a): Adm) -> Json<Value> {
+    Json(a.registry.entries().iter().map(|e| summary(e)).collect())
+}
+
+fn entry(a: &Admin, name: &str) -> Result<Arc<Entry>, (StatusCode, Json<Value>)> {
+    a.registry
+        .entries()
+        .into_iter()
+        .find(|e| e.name == name)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no server {name}")))
+}
+
+async fn server(State(a): Adm, Path(name): Path<String>) -> Reply {
+    Ok(Json(detail(&*entry(&a, &name)?)))
+}
+
+#[derive(Deserialize)]
+struct AddServer {
+    name: String,
+    /// The `upstream` that detection returned; only its location fields are used.
+    upstream: Value,
+    /// API key or bearer token, for URL kinds.
+    token: Option<String>,
+    /// Variables for a stdio server, stored as secrets.
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    oauth: Option<OAuthStart>,
+    /// Replace the connection of an existing server, keeping its risk map and other settings.
+    #[serde(default)]
+    replace: bool,
+}
+
+#[derive(Deserialize)]
+struct OAuthStart {
+    authorization_server: String,
+    /// The page's origin; the callback is under it.
+    origin: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    resource: Option<String>,
+    /// For servers without dynamic registration.
+    client_id: Option<String>,
+    client_secret: Option<String>,
+}
+
+/// `todo-work` -> `TODO_WORK`, the prefix of secrets this server owns.
+fn secret_prefix(name: &str) -> String {
+    name.to_ascii_uppercase().replace('-', "_")
+}
+
+fn check_plugin_name(name: &str) -> Result<(), String> {
+    let ok = (1..=40).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !ok {
+        return Err(format!("name {name:?} must be lowercase letters, digits and dashes, starting with a letter"));
+    }
+    if registry::RESERVED.contains(&registry::namespace(name).as_str()) {
+        return Err(format!("{name} is a built-in namespace"));
+    }
+    Ok(())
+}
+
+/// Keeps only the fields that say where the server is; credentials are set here, not by the page.
+fn location(upstream: &Value) -> Result<serde_json::Map<String, Value>, String> {
+    let mut out = serde_json::Map::new();
+    for k in ["url", "transport", "command", "args", "openapi"] {
+        if let Some(v) = upstream.get(k).filter(|v| !v.is_null()) {
+            out.insert(k.into(), v.clone());
+        }
+    }
+    if ["url", "command", "openapi"].iter().filter(|k| out.contains_key(**k)).count() != 1 {
+        return Err("upstream needs exactly one of url, command or openapi".into());
+    }
+    Ok(out)
+}
+
+async fn add_server(State(a): Adm, Json(req): Json<AddServer>) -> Reply {
+    let bad = |e: String| fail(StatusCode::BAD_REQUEST, e);
+    check_plugin_name(&req.name).map_err(bad)?;
+    let exists = a.registry.entries().iter().any(|e| e.name == req.name) || a.plugins.join(&req.name).exists();
+    if exists && !req.replace {
+        return Err(fail(StatusCode::CONFLICT, format!("{} already exists", req.name)));
+    }
+    let mut upstream = location(&req.upstream).map_err(bad)?;
+    let prefix = secret_prefix(&req.name);
+    let needs_store = req.token.is_some() || !req.env.is_empty() || req.oauth.is_some();
+    if needs_store && !a.secrets.can_store() {
+        return Err(bad("the server has no COMPOSER_SECRET_KEY, so it cannot keep keys; set one and restart".into()));
+    }
+    for k in req.env.keys() {
+        secrets::check_name(k).map_err(bad)?;
+    }
+    if let Some(token) = req.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        let var = format!("{prefix}_TOKEN");
+        a.secrets.set(&var, token, "admin").map_err(bad)?;
+        upstream.insert("token_env".into(), json!(var));
+    }
+    for (k, v) in &req.env {
+        a.secrets.set(k, v, "admin").map_err(bad)?;
+    }
+    if !req.env.is_empty() {
+        upstream.insert("env".into(), json!(req.env.keys().collect::<Vec<_>>()));
+    }
+
+    if let Some(o) = req.oauth {
+        let url = start_login(&a, o, req.name, Value::Object(upstream), req.replace)
+            .await
+            .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+        return Ok(Json(json!({"authorize": url})));
+    }
+    let e = install(&a, &req.name, Value::Object(upstream), req.replace).await.map_err(|e| bad(format!("{e:#}")))?;
+    Ok(Json(detail(&e)))
+}
+
+async fn start_login(a: &Admin, o: OAuthStart, name: String, upstream: Value, replace: bool) -> anyhow::Result<String> {
+    let meta = oauth::discover(&o.authorization_server).await?;
+    let redirect = callback_url(&o.origin);
+    let (client_id, client_secret) = match (o.client_id.filter(|c| !c.is_empty()), &meta.registration_endpoint) {
+        (Some(id), _) => (id, o.client_secret.unwrap_or_default()),
+        (None, Some(endpoint)) => oauth::register(endpoint, &redirect).await?,
+        (None, None) => anyhow::bail!(
+            "{} has no dynamic client registration; create a client with redirect URI {redirect} and enter its id",
+            o.authorization_server
+        ),
+    };
+    let login = oauth::Login {
+        spec: oauth::OAuthSpec {
+            credentials: None,
+            secret: Some(format!("OAUTH_{}", secret_prefix(&name))),
+            auth_url: meta.authorization_endpoint,
+            token_url: meta.token_endpoint,
+            scopes: o.scopes,
+            resource: o.resource,
+            issuer: Some(o.authorization_server),
+        },
+        client_id,
+        client_secret,
+        redirect,
+        verifier: oauth::random_hex()? + &oauth::random_hex()?,
+    };
+    a.remember(login, Target::Add { name, upstream, replace })
+}
+
+#[derive(Deserialize)]
+struct Again {
+    origin: String,
+}
+
+/// A new sign-in for a server whose grant stopped working. Reuses its client when it was
+/// registered for this page's callback; otherwise registers a new one.
+async fn sign_in_again(State(a): Adm, Path(name): Path<String>, Json(r): Json<Again>) -> Reply {
+    let e = entry(&a, &name)?;
+    let spec = e
+        .oauth_spec()
+        .filter(|o| o.secret.is_some())
+        .cloned()
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, format!("{name} does not sign in from this page")))?;
+    let start = async {
+        let redirect = callback_url(&r.origin);
+        let (client_id, client_secret) = match oauth::load(&spec).ok().filter(|s| s.redirect == redirect) {
+            Some(s) => (s.client_id, s.client_secret),
+            None => {
+                let issuer = spec
+                    .issuer
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("{name} has no client for {redirect}; add it again with replace"))?;
+                let meta = oauth::discover(issuer).await?;
+                let endpoint = meta.registration_endpoint.ok_or_else(|| {
+                    anyhow::anyhow!("{issuer} has no dynamic registration; add {name} again with your own client")
+                })?;
+                oauth::register(&endpoint, &redirect).await?
+            }
+        };
+        let verifier = oauth::random_hex()? + &oauth::random_hex()?;
+        let login = oauth::Login { spec, client_id, client_secret, redirect, verifier };
+        a.remember(login, Target::Again { name: name.clone() })
+    };
+    let url = start.await.map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    Ok(Json(json!({"authorize": url})))
+}
+
+#[derive(Deserialize)]
+struct Callback {
+    state: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+async fn callback(State(a): Adm, Query(q): Query<Callback>) -> Response {
+    let pending = q.state.and_then(|s| a.logins.lock().expect("logins lock").remove(&s));
+    let Some(p) = pending.filter(|p| p.started.elapsed() < LOGIN_TTL) else {
+        return message("Sign-in failed", "This sign-in expired or was already used; start again.").into_response();
+    };
+    if let Some(err) = q.error {
+        return message("Sign-in failed", &format!("Access was not granted: {err}")).into_response();
+    }
+    let Some(code) = q.code else {
+        return message("Sign-in failed", "The callback carried no code.").into_response();
+    };
+    let result = match p.target {
+        Target::Page => return page_session(&a, p.login, &code).await,
+        Target::Add { name, mut upstream, replace } => {
+            let spec = &p.login.spec;
+            let oauth = json!({
+                "secret": spec.secret, "auth_url": spec.auth_url, "token_url": spec.token_url,
+                "scopes": spec.scopes, "resource": spec.resource, "issuer": spec.issuer,
+            });
+            async {
+                p.login.finish(&code).await?;
+                upstream["oauth"] = oauth;
+                install(&a, &name, upstream, replace).await
+            }
+            .await
+        }
+        Target::Again { name } => {
+            async {
+                p.login.finish(&code).await?;
+                let e = a.registry.entries().into_iter().find(|e| e.name == name);
+                let e = e.ok_or_else(|| anyhow::anyhow!("{name} was removed meanwhile"))?;
+                a.registry.put_plugin(&e.dir).await
+            }
+            .await
+        }
+    };
+    match result {
+        Ok(e) => message("Connected", &format!("{} is connected. You can close this tab.", e.name)).into_response(),
+        Err(e) => message("Sign-in failed", &format!("{e:#}")).into_response(),
+    }
+}
+
+/// Finishes a person's sign-in to the page: their access token must carry `approve`.
+async fn page_session(a: &Admin, login: oauth::Login, code: &str) -> Response {
+    let secure = login.redirect.starts_with("https://");
+    let principal = async {
+        let tokens = login.exchange(code).await?;
+        a.auth.authenticate(&tokens.access_token).await.map_err(anyhow::Error::msg)
+    }
+    .await;
+    let p = match principal {
+        Ok(p) if p.can("approve") => p,
+        Ok(p) => return message("Not allowed", &format!("{} may not manage this Composer.", p.name)).into_response(),
+        Err(e) => return message("Sign-in failed", &format!("{e:#}")).into_response(),
+    };
+    let Ok(id) = oauth::random_hex().and_then(|a| oauth::random_hex().map(|b| a + &b)) else {
+        return message("Sign-in failed", "no randomness").into_response();
+    };
+    tracing::info!("admin sign-in: {}", p.name);
+    a.sessions.lock().expect("sessions lock").insert(id.clone(), (p, Instant::now()));
+    let cookie = format!(
+        "{COOKIE}={id}; Path=/admin; Max-Age={}; HttpOnly; SameSite=Lax{}",
+        SESSION_TTL.as_secs(),
+        if secure { "; Secure" } else { "" }
+    );
+    ([(header::SET_COOKIE, cookie)], Redirect::to("/admin")).into_response()
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Writes the plugin's manifest and connects it. A new folder is removed again if the manifest
+/// does not load; a replaced one keeps everything but its `upstream`.
+async fn install(a: &Admin, name: &str, upstream: Value, replace: bool) -> anyhow::Result<Arc<Entry>> {
+    let dir = a.plugins.join(name);
+    let path = dir.join("manifest.yaml");
+    let existing = replace.then(|| std::fs::read_to_string(&path).ok()).flatten();
+    let mut manifest: Value = match &existing {
+        Some(text) => serde_norway::from_str(text)?,
+        None => json!({"name": name, "risk": {}}),
+    };
+    manifest["upstream"] = upstream;
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&path, serde_norway::to_string(&manifest)?)?;
+    match a.registry.put_plugin(&dir).await {
+        Ok(e) => Ok(e),
+        Err(err) => {
+            match existing {
+                Some(text) => std::fs::write(&path, text)?,
+                None => std::fs::remove_dir_all(&dir)?,
+            }
+            Err(err)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Review {
+    /// Tool -> read, write-soft or write-hard.
+    risk: BTreeMap<String, String>,
+}
+
+/// Saves the risk classes and pins the tool definitions as they are now: the review step.
+async fn review(State(a): Adm, Path(name): Path<String>, Json(r): Json<Review>) -> Reply {
+    let e = entry(&a, &name)?;
+    let bad = |m: String| fail(StatusCode::BAD_REQUEST, m);
+    let tools = e.snapshot().map_err(|err| fail(StatusCode::CONFLICT, format!("{name} is not connected: {err}")))?;
+    for (tool, class) in &r.risk {
+        if !tools.iter().any(|t| t.name == *tool) {
+            return Err(bad(format!("{name} has no tool {tool}")));
+        }
+        if !policy::RISK_CLASSES.contains(&class.as_str()) {
+            return Err(bad(format!("{tool}: risk must be one of {}", policy::RISK_CLASSES.join(", "))));
+        }
+    }
+    let path = e.dir.join("manifest.yaml");
+    let io = |err: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"));
+    let mut manifest: Value =
+        serde_norway::from_str(&std::fs::read_to_string(&path).map_err(|e| io(e.into()))?).map_err(|e| io(e.into()))?;
+    if !manifest["risk"].is_object() {
+        manifest["risk"] = json!({});
+    }
+    for (tool, class) in r.risk {
+        manifest["risk"][tool] = json!(class);
+    }
+    std::fs::write(&path, serde_norway::to_string(&manifest).map_err(|e| io(e.into()))?).map_err(|e| io(e.into()))?;
+    registry::write_pins(&e, &tools).map_err(io)?;
+    let e = a.registry.put_plugin(&e.dir).await.map_err(io)?;
+    Ok(Json(detail(&e)))
+}
+
+/// Forgets the server, deletes its folder and the secrets named after it.
+async fn remove_server(State(a): Adm, Path(name): Path<String>) -> Reply {
+    let e = entry(&a, &name)?;
+    a.registry.remove_plugin(&name);
+    std::fs::remove_dir_all(&e.dir).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    let prefix = secret_prefix(&name);
+    for owned in [format!("{prefix}_TOKEN"), format!("OAUTH_{prefix}")] {
+        let _ = a.secrets.delete(&owned);
+    }
+    Ok(Json(json!({"removed": name})))
+}
+
+async fn list_secrets(State(a): Adm) -> Reply {
+    let names = a.secrets.names().map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let entries = a.registry.entries();
+    let list: Vec<Value> = names
+        .into_iter()
+        .map(|(name, at)| {
+            let used_by: Vec<&str> =
+                entries.iter().filter(|e| e.secret_names().any(|s| s == name)).map(|e| e.name.as_str()).collect();
+            json!({"name": name, "updatedAt": at, "usedBy": used_by})
+        })
+        .collect();
+    Ok(Json(json!({"canStore": a.secrets.can_store(), "secrets": list})))
+}
+
+#[derive(Deserialize)]
+struct SecretValue {
+    value: String,
+}
+
+async fn set_secret(State(a): Adm, Path(name): Path<String>, Json(v): Json<SecretValue>) -> Reply {
+    a.secrets.set(&name, &v.value, "admin").map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    // Servers that were waiting for this value can connect now.
+    let registry = a.registry.clone();
+    tokio::spawn(async move { registry.reconnect_failed().await });
+    Ok(Json(json!({"saved": name})))
+}
+
+async fn delete_secret(State(a): Adm, Path(name): Path<String>) -> Reply {
+    match a.secrets.delete(&name) {
+        Ok(true) => Ok(Json(json!({"deleted": name}))),
+        Ok(false) => Err(fail(StatusCode::NOT_FOUND, format!("no secret {name}"))),
+        Err(e) => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{
+        Form, Json, Router,
+        extract::{Query, State},
+        http::{HeaderMap, StatusCode},
+        routing::{get, post},
+    };
+    use base64::Engine as _;
+    use serde_json::{Value, json};
+    use sha2::Digest as _;
+
+    use super::{Admin, api, public};
+    use crate::{
+        auth::{Auth, AuthConfig},
+        memory,
+        registry::Registry,
+        secrets::Secrets,
+    };
+
+    const APPROVER: &str = "approver-token";
+
+    /// One secret store for the whole process: upstream connections read the installed one.
+    fn shared_secrets() -> Arc<Secrets> {
+        static SHARED: std::sync::OnceLock<Arc<Secrets>> = std::sync::OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                let s = Arc::new(Secrets::new(memory::open("memory").unwrap(), Some(&"ab".repeat(32))).unwrap());
+                crate::secrets::install(s.clone());
+                s
+            })
+            .clone()
+    }
+
+    async fn serve(app: Router) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{a}")
+    }
+
+    /// A notes API whose document is public and whose calls need `Bearer <token>`.
+    async fn notes_api(token: &'static str) -> String {
+        let doc = json!({
+            "openapi": "3.0.0", "info": {"title": "Notes", "version": "2.1"},
+            "paths": {
+                "/notes": {"get": {"operationId": "listNotes"}},
+                "/notes/{id}": {"delete": {"operationId": "deleteNote", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}]}}
+            }
+        });
+        serve(Router::new().route("/openapi.json", get(move || async move { Json(doc) })).route(
+            "/notes",
+            get(move |h: HeaderMap| async move {
+                if h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {token}")) {
+                    Ok(Json(json!([{"id": "1", "text": "hi"}])))
+                } else {
+                    Err(StatusCode::UNAUTHORIZED)
+                }
+            }),
+        ))
+        .await
+    }
+
+    /// One admin over a temp plugins folder; the secrets become the process-wide ones.
+    async fn admin() -> (Arc<Admin>, String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("composer-admin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth = Arc::new(Auth::from_config(AuthConfig::default(), None, Some(APPROVER.into())).unwrap());
+        let admin = Arc::new(Admin::new(Arc::new(Registry::default()), shared_secrets(), dir.clone(), auth));
+        let base = serve(api(admin.clone()).merge(public(admin.clone()))).await;
+        (admin, base, dir)
+    }
+
+    async fn call(method: reqwest::Method, url: String, body: Option<Value>) -> (StatusCode, Value) {
+        let mut req = reqwest::Client::new().request(method, url).bearer_auth(APPROVER);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let res = req.send().await.unwrap();
+        let status = StatusCode::from_u16(res.status().as_u16()).unwrap();
+        (status, res.json().await.unwrap_or_default())
+    }
+
+    #[derive(Default)]
+    struct AuthServer {
+        challenge: Option<String>,
+        resource: Option<String>,
+        /// Refresh tokens issued so far; only the last one works.
+        issued: usize,
+        /// The person revoked the grant: every refresh is refused.
+        revoked: bool,
+    }
+
+    #[tokio::test]
+    async fn add_review_sign_in_and_remove() {
+        use reqwest::Method;
+        let (admin, base, dir) = admin().await;
+
+        // --- An API with a key: detected, added, reviewed, called, removed.
+        let api_url = notes_api("k-123").await;
+        let (_, found) = call(Method::POST, format!("{base}/admin/api/detect"), Some(json!({"input": api_url}))).await;
+        assert_eq!((found["kind"].as_str(), found["serverName"].as_str()), (Some("openapi"), Some("Notes")));
+
+        let add = json!({"name": "notes", "upstream": found["upstream"], "token": "k-123"});
+        let (status, server) = call(Method::POST, format!("{base}/admin/api/servers"), Some(add.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{server}");
+        assert_eq!((server["tools"].as_u64(), server["unpinned"].as_u64()), (Some(2), Some(2)));
+        let suggested: Vec<_> = server["toolList"].as_array().unwrap().iter().map(|t| t["suggested"].clone()).collect();
+        assert_eq!(suggested, [json!("read"), json!("write-hard")]);
+        let (status, _) = call(Method::POST, format!("{base}/admin/api/servers"), Some(add)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let manifest = std::fs::read_to_string(dir.join("notes/manifest.yaml")).unwrap();
+        assert!(manifest.contains("token_env: NOTES_TOKEN") && !manifest.contains("k-123"), "{manifest}");
+
+        // Unpinned tools are refused; reviewed ones run with the stored key.
+        assert!(admin.registry.call("notes", "listNotes", json!({}), None).await.is_err());
+        let review = json!({"risk": {"listNotes": "read", "deleteNote": "write-hard"}});
+        let (status, server) = call(Method::POST, format!("{base}/admin/api/servers/notes/review"), Some(review)).await;
+        assert_eq!(status, StatusCode::OK, "{server}");
+        assert_eq!((server["unpinned"].as_u64(), server["unclassified"].as_u64()), (Some(0), Some(0)));
+        let notes = admin.registry.call("notes", "listNotes", json!({}), None).await.unwrap();
+        assert!(notes.to_string().contains("hi"), "{notes}");
+
+        let (_, secrets) = call(Method::GET, format!("{base}/admin/api/secrets"), None).await;
+        assert_eq!(
+            secrets["secrets"][0],
+            json!({"name": "NOTES_TOKEN", "updatedAt": secrets["secrets"][0]["updatedAt"], "usedBy": ["notes"]})
+        );
+        assert!(!secrets.to_string().contains("k-123"));
+
+        let (status, _) = call(Method::DELETE, format!("{base}/admin/api/servers/notes"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!dir.join("notes").exists() && admin.registry.entries().is_empty());
+        assert!(admin.secrets.get("NOTES_TOKEN").unwrap().is_none());
+
+        // --- OAuth: discovery, dynamic registration, PKCE, callback, refresh-token rotation.
+        let state = Arc::new(Mutex::new(AuthServer::default()));
+        let as_base = serve(
+            Router::new()
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(|State(_): State<Arc<Mutex<AuthServer>>>, h: HeaderMap| async move {
+                        let host = h["host"].to_str().unwrap().to_string();
+                        Json(json!({
+                            "authorization_endpoint": format!("http://{host}/authorize"),
+                            "token_endpoint": format!("http://{host}/token"),
+                            "registration_endpoint": format!("http://{host}/register"),
+                        }))
+                    }),
+                )
+                .route("/register", post(|| async { Json(json!({"client_id": "c-dyn"})) }))
+                .route(
+                    "/authorize",
+                    get(|State(s): State<Arc<Mutex<AuthServer>>>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                        let mut s = s.lock().unwrap();
+                        assert_eq!((q["client_id"].as_str(), q["code_challenge_method"].as_str()), ("c-dyn", "S256"));
+                        s.challenge = Some(q["code_challenge"].clone());
+                        s.resource = q.get("resource").cloned();
+                        format!("{}?code=k1&state={}", q["redirect_uri"], q["state"])
+                    }),
+                )
+                .route(
+                    "/token",
+                    post(|State(s): State<Arc<Mutex<AuthServer>>>, Form(f): Form<std::collections::HashMap<String, String>>| async move {
+                        let mut s = s.lock().unwrap();
+                        assert_eq!(f.get("resource"), s.resource.as_ref());
+                        match f["grant_type"].as_str() {
+                            "authorization_code" => {
+                                let sent = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                    .encode(sha2::Sha256::digest(f["code_verifier"].as_bytes()));
+                                assert_eq!(Some(sent), s.challenge, "PKCE verifier does not match");
+                                assert_eq!(f["code"], "k1");
+                                (s.issued, s.revoked) = (1, false);
+                                Ok(Json(json!({"access_token": "a0", "refresh_token": "r1"})))
+                            }
+                            _ if s.revoked => {
+                                Err((StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#))
+                            }
+                            _ => {
+                                assert_eq!(f["refresh_token"], format!("r{}", s.issued), "a rotated-out refresh token");
+                                s.issued += 1;
+                                Ok(Json(json!({"access_token": "a1", "refresh_token": format!("r{}", s.issued), "expires_in": 3600})))
+                            }
+                        }
+                    }),
+                )
+                .with_state(state.clone()),
+        )
+        .await;
+        let api_url = notes_api("a1").await;
+        let add = json!({
+            "name": "notes-oauth",
+            "upstream": {"openapi": {"spec": format!("{api_url}/openapi.json"), "base_url": api_url}},
+            "oauth": {"authorization_server": as_base, "origin": base, "scopes": ["notes"], "resource": api_url},
+        });
+        let (status, started) = call(Method::POST, format!("{base}/admin/api/servers"), Some(add)).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        // The browser's part: the authorization server sends it back to the callback.
+        let back = reqwest::get(started["authorize"].as_str().unwrap()).await.unwrap().text().await.unwrap();
+        let page = reqwest::get(&back).await.unwrap().text().await.unwrap();
+        assert!(page.contains("notes-oauth is connected"), "{page}");
+        // The same state cannot finish a second sign-in.
+        assert!(reqwest::get(&back).await.unwrap().text().await.unwrap().contains("expired or was already used"));
+
+        let e = admin.registry.entries();
+        assert_eq!((e.len(), e[0].snapshot().map(|t| t.len())), (1, Ok(2)));
+        let stored: Value = serde_json::from_str(&admin.secrets.get("OAUTH_NOTES_OAUTH").unwrap().unwrap()).unwrap();
+        assert_eq!((stored["client_id"].as_str(), stored["refresh_token"].as_str()), (Some("c-dyn"), Some("r2")));
+        let review = json!({"risk": {"listNotes": "read", "deleteNote": "write-hard"}});
+        call(Method::POST, format!("{base}/admin/api/servers/notes-oauth/review"), Some(review)).await;
+        assert!(admin.registry.call("notesOauth", "listNotes", json!({}), None).await.is_ok());
+
+        // --- The person revokes access: the server says so, and one sign-in fixes it.
+        state.lock().unwrap().revoked = true;
+        let e = admin.registry.put_plugin(&dir.join("notes-oauth")).await.unwrap();
+        let (_, server) = call(Method::GET, format!("{base}/admin/api/servers/notes-oauth"), None).await;
+        assert_eq!((server["signIn"].as_bool(), server["oauth"].as_bool()), (Some(true), Some(true)), "{server}");
+        assert!(server["error"].as_str().unwrap().contains("needs a new sign-in"), "{server}");
+        drop(e);
+        let (status, again) =
+            call(Method::POST, format!("{base}/admin/api/servers/notes-oauth/sign-in"), Some(json!({"origin": base})))
+                .await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        // Same callback, so the registered client is reused, not registered again.
+        assert!(again["authorize"].as_str().unwrap().contains("client_id=c-dyn"));
+        let back = reqwest::get(again["authorize"].as_str().unwrap()).await.unwrap().text().await.unwrap();
+        let page = reqwest::get(&back).await.unwrap().text().await.unwrap();
+        assert!(page.contains("notes-oauth is connected"), "{page}");
+        let (_, server) = call(Method::GET, format!("{base}/admin/api/servers/notes-oauth"), None).await;
+        assert_eq!((server["signIn"].as_bool(), server["connected"].as_bool()), (Some(false), Some(true)), "{server}");
+        assert!(admin.registry.call("notesOauth", "listNotes", json!({}), None).await.is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A browser signing in through the IdP: only approvers get a session, and the session only
+    /// works with the page's own header.
+    #[tokio::test]
+    async fn page_sign_in_through_the_provider() {
+        use crate::auth::tests::{X, now, sign};
+        let group = Arc::new(Mutex::new("infra-admin"));
+        let idp_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idp = format!("http://{}", idp_l.local_addr().unwrap());
+        let issuer = format!("{idp}/application/o/composer/");
+        let (iss, g) = (issuer.clone(), group.clone());
+        let base_doc = idp.clone();
+        let idp_app = Router::new()
+            .route(
+                "/application/o/composer/.well-known/openid-configuration",
+                get(move || {
+                    let (i, b) = (iss.clone(), base_doc.clone());
+                    async move {
+                        Json(json!({"issuer": i, "jwks_uri": format!("{b}/jwks"),
+                            "authorization_endpoint": format!("{b}/authorize"), "token_endpoint": format!("{b}/token")}))
+                    }
+                }),
+            )
+            .route("/jwks", get(|| async { Json(json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "x": X, "kid": "k1", "alg": "EdDSA"}]})) }))
+            .route(
+                "/authorize",
+                get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    assert_eq!((q["client_id"].as_str(), q["scope"].as_str()), ("composer", "openid profile email"));
+                    format!("{}?code=c1&state={}", q["redirect_uri"], q["state"])
+                }),
+            )
+            .route(
+                "/token",
+                post(move |Form(f): Form<std::collections::HashMap<String, String>>| {
+                    let (i, g) = (issuer.clone(), *g.lock().unwrap());
+                    async move {
+                        assert_eq!((f["code"].as_str(), f["client_secret"].as_str()), ("c1", "idp-secret"));
+                        let claims = json!({"iss": i, "aud": "composer", "exp": now() + 600, "preferred_username": "santi", "groups": [g]});
+                        Json(json!({"access_token": sign(claims, "k1"), "token_type": "Bearer"}))
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(idp_l, idp_app).await.unwrap() });
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        // SAFETY: test-only variable read by this test's login; no other test reads it.
+        unsafe { std::env::set_var("COMPOSER_TEST_IDP_SECRET", "idp-secret") };
+        let config: AuthConfig = serde_norway::from_str(&format!(
+            "resource: {base}\noidc:\n  - name: authentik\n    issuer: {idp}/application/o/composer/\n    audience: [composer]\n    scopes_claim: groups\n    grants: {{ infra-admin: [search, execute, approve], staff: [search] }}\nadmin_login:\n  provider: authentik\n  client_id: composer\n  client_secret_env: COMPOSER_TEST_IDP_SECRET\n"
+        ))
+        .unwrap();
+        let auth = Arc::new(Auth::from_config(config, None, None).unwrap());
+        let dir = std::env::temp_dir().join(format!("composer-admin-login-{}", std::process::id()));
+        let admin = Arc::new(Admin::new(Arc::new(Registry::default()), shared_secrets(), dir, auth));
+        let app = api(admin.clone()).merge(public(admin));
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let browser = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let location = |r: &reqwest::Response| r.headers()["location"].to_str().unwrap().to_string();
+        // Signs in as whoever the IdP says; returns the session cookie, if one was set.
+        let sign_in = || async {
+            let r = browser.get(format!("{base}/admin")).send().await.unwrap();
+            assert_eq!((r.status().as_u16(), location(&r)), (303, "/admin/login".to_string()));
+            let r = browser.get(format!("{base}/admin/login")).send().await.unwrap();
+            let back = browser.get(location(&r)).send().await.unwrap().text().await.unwrap();
+            let r = browser.get(back).send().await.unwrap();
+            r.headers().get("set-cookie").map(|c| c.to_str().unwrap().split(';').next().unwrap().to_string())
+        };
+
+        let cookie = sign_in().await.expect("an approver gets a session");
+        let r = browser.get(format!("{base}/admin")).header("cookie", &cookie).send().await.unwrap();
+        assert!(r.status().is_success() && r.text().await.unwrap().contains("Add a server"));
+        let servers = format!("{base}/admin/api/servers");
+        // The cookie alone does not work: a cross-site form could send it, but not the header.
+        let r = browser.get(&servers).header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 401);
+        let r = browser.get(&servers).header("cookie", &cookie).header("x-composer", "1").send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+
+        // Signing out ends the session.
+        let logout = format!("{base}/admin/api/logout");
+        browser.post(&logout).header("cookie", &cookie).header("x-composer", "1").send().await.unwrap();
+        let r = browser.get(&servers).header("cookie", &cookie).header("x-composer", "1").send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 401);
+
+        // Someone the IdP knows but who may not approve gets no session.
+        *group.lock().unwrap() = "staff";
+        assert_eq!(sign_in().await, None);
+    }
+}

@@ -1,3 +1,4 @@
+mod admin;
 mod auth;
 mod capabilities;
 mod dts;
@@ -8,6 +9,7 @@ mod registry;
 mod runtime;
 mod sandbox;
 mod scripts;
+mod secrets;
 mod server;
 mod telemetry;
 
@@ -100,6 +102,12 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let log_path = std::env::var("COMPOSER_RUN_LOG").unwrap_or_else(|_| "runs.jsonl".into());
 
     let store = memory::open(&std::env::var("COMPOSER_STORE").unwrap_or_else(|_| "sqlite:composer.db".into()))?;
+    // Secrets before upstreams: connecting reads them.
+    let secrets = Arc::new(secrets::Secrets::new(store.clone(), std::env::var("COMPOSER_SECRET_KEY").ok().as_deref())?);
+    if !secrets.can_store() {
+        tracing::warn!("COMPOSER_SECRET_KEY is not set: secrets come from the environment only");
+    }
+    secrets::install(secrets.clone());
     let mut registry = registry::Registry::load(plugins).await?;
     // Pending proposals live in the store, so a restart does not lose them.
     registry.approvals = policy::approvals::Approvals::with_store(store.clone()).map_err(anyhow::Error::msg)?;
@@ -163,7 +171,17 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         );
     // Liveness only: upstream detail stays behind auth (`{ upstreams }` in search).
     let health = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
-    let app = mcp.merge(graphql).merge(approvals).merge(well_known).merge(health);
+    // Add, review and remove servers and their keys from a browser while the server runs.
+    // Sign-in: a session from `admin_login`, or a bearer token with `approve`.
+    let admin = Arc::new(admin::Admin::new(registry.clone(), secrets.clone(), plugins.to_path_buf(), auth.clone()));
+    let admin_api = admin::api(admin.clone());
+    let app = mcp
+        .merge(graphql)
+        .merge(approvals)
+        .merge(well_known)
+        .merge(health)
+        .merge(admin_api)
+        .merge(admin::public(admin));
 
     // Upstreams that were down at start, or dropped since, come back without a restart.
     let watched = registry.clone();
@@ -308,7 +326,7 @@ fn set_enabled(dir: &std::path::Path, name: &str, on: bool) -> anyhow::Result<()
 /// Pinning is the review step: the diff of pins.json in git is what gets approved.
 async fn pin(plugins: &std::path::Path, only: &[String]) -> anyhow::Result<()> {
     let registry = registry::Registry::load(plugins).await?;
-    for e in registry.entries.iter().filter(|e| only.is_empty() || only.contains(&e.name)) {
+    for e in registry.entries().iter().filter(|e| only.is_empty() || only.contains(&e.name)) {
         let tools = match e.snapshot() {
             Ok(t) => t,
             Err(err) => {
@@ -316,14 +334,15 @@ async fn pin(plugins: &std::path::Path, only: &[String]) -> anyhow::Result<()> {
                 continue;
             }
         };
-        registry::write_pins(e, &tools)?;
+        println!("{}", registry::write_pins(e, &tools)?);
     }
     Ok(())
 }
 
 async fn login(plugins: &std::path::Path, name: &str, client_file: &str) -> anyhow::Result<()> {
     let manifests = registry::Registry::read(plugins)?;
-    let entry = manifests.entries.iter().find(|e| e.name == name).with_context(|| format!("no plugin {name}"))?;
+    let entries = manifests.entries();
+    let entry = entries.iter().find(|e| e.name == name).with_context(|| format!("no plugin {name}"))?;
     let spec = entry.oauth_spec().with_context(|| format!("{name} has no oauth section"))?;
     let path = registry::oauth::login(spec, client_file.as_ref()).await?;
     println!("{name}: refresh token stored at {}", path.display());

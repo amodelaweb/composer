@@ -38,7 +38,7 @@ declare const ui: {
 /// Declarations for the connected upstreams (or one of them) and the enabled scripts.
 pub fn declarations(registry: &Registry, scripts: &[Script], only: Option<&str>) -> String {
     let mut out = String::new();
-    for e in &registry.entries {
+    for e in registry.entries() {
         if only.is_some_and(|o| o != e.name && o != e.namespace) {
             continue;
         }

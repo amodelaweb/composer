@@ -1,0 +1,155 @@
+//! Secrets: API keys and tokens for upstreams, entered once (admin page or CLI) and stored
+//! encrypted in the Composer's store. ChaCha20-Poly1305 under a 32-byte master key from
+//! `COMPOSER_SECRET_KEY` (64 hex characters), with the secret's name as associated data so a
+//! ciphertext cannot be moved to another name. Values are only ever read back by the host to
+//! hand them to the upstream that names them; no API returns them.
+
+use std::{
+    io::Read,
+    sync::{Arc, OnceLock},
+};
+
+use chacha20poly1305::{
+    ChaCha20Poly1305, Key, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use serde_json::json;
+
+use crate::memory::{Item, MemoryStore, now_ms};
+
+const NS: &str = "_secrets";
+
+pub struct Secrets {
+    store: Arc<dyn MemoryStore>,
+    cipher: Option<ChaCha20Poly1305>,
+}
+
+/// The process-wide secrets, set once at start; upstream connections look names up here.
+static GLOBAL: OnceLock<Arc<Secrets>> = OnceLock::new();
+
+pub fn install(s: Arc<Secrets>) {
+    let _ = GLOBAL.set(s);
+}
+
+/// A named value for an upstream: the stored secret, else the process environment.
+pub fn lookup(name: &str) -> Option<String> {
+    GLOBAL.get().and_then(|s| s.get(name).ok().flatten()).or_else(|| std::env::var(name).ok())
+}
+
+/// Stores through the installed secrets; used for values the server itself refreshes.
+pub fn store(name: &str, value: &str) -> Result<(), String> {
+    GLOBAL.get().ok_or("no secret store")?.set(name, value, "composer")
+}
+
+/// Secret names look like environment variables, since that is how upstreams receive them.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let ok = name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if ok { Ok(()) } else { Err(format!("secret name {name:?} must look like ENV_NAME (A-Z, 0-9, _)")) }
+}
+
+impl Secrets {
+    /// `key_hex` is the master key; without one, secrets cannot be stored (lookups still fall
+    /// back to the environment).
+    pub fn new(store: Arc<dyn MemoryStore>, key_hex: Option<&str>) -> anyhow::Result<Self> {
+        let cipher = match key_hex {
+            Some(h) => {
+                let bytes = hex::decode(h.trim())
+                    .map_err(|_| anyhow::anyhow!("COMPOSER_SECRET_KEY must be 64 hex characters"))?;
+                let key: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("COMPOSER_SECRET_KEY must be 32 bytes (64 hex characters)"))?;
+                Some(ChaCha20Poly1305::new(&Key::from(key)))
+            }
+            None => None,
+        };
+        Ok(Self { store, cipher })
+    }
+
+    pub fn can_store(&self) -> bool {
+        self.cipher.is_some()
+    }
+
+    fn cipher(&self) -> Result<&ChaCha20Poly1305, String> {
+        self.cipher.as_ref().ok_or_else(|| "no COMPOSER_SECRET_KEY set; secrets cannot be stored".to_string())
+    }
+
+    pub fn set(&self, name: &str, value: &str, by: &str) -> Result<(), String> {
+        check_name(name)?;
+        if value.is_empty() || value.len() > 16 * 1024 {
+            return Err(format!("{name}: value must be 1 to 16384 bytes"));
+        }
+        let mut nonce = [0u8; 12];
+        std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut nonce)).map_err(|e| e.to_string())?;
+        let ct = self
+            .cipher()?
+            .encrypt(&Nonce::from(nonce), Payload { msg: value.as_bytes(), aad: name.as_bytes() })
+            .map_err(|_| "encryption failed".to_string())?;
+        let value = json!({"nonce": hex::encode(nonce), "ct": hex::encode(ct)});
+        self.store.put(&Item { ns: NS.into(), key: name.into(), value, by: by.into(), updated_at: now_ms() })
+    }
+
+    pub fn get(&self, name: &str) -> Result<Option<String>, String> {
+        let Some(item) = self.store.get(NS, name)? else { return Ok(None) };
+        let field = |k: &str| {
+            item.value[k].as_str().and_then(|h| hex::decode(h).ok()).ok_or_else(|| format!("{name}: corrupt"))
+        };
+        let (nonce, ct) = (field("nonce")?, field("ct")?);
+        let nonce: [u8; 12] = nonce.try_into().map_err(|_| format!("{name}: corrupt"))?;
+        let plain = self
+            .cipher()?
+            .decrypt(&Nonce::from(nonce), Payload { msg: &ct, aad: name.as_bytes() })
+            .map_err(|_| format!("{name}: cannot decrypt (wrong COMPOSER_SECRET_KEY?)"))?;
+        String::from_utf8(plain).map(Some).map_err(|_| format!("{name}: not UTF-8"))
+    }
+
+    pub fn delete(&self, name: &str) -> Result<bool, String> {
+        self.store.delete(NS, name)
+    }
+
+    /// Names and when each was set; never values.
+    pub fn names(&self) -> Result<Vec<(String, u64)>, String> {
+        Ok(self.store.list(NS, "", usize::MAX)?.into_iter().map(|i| (i.key, i.updated_at)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Secrets;
+    use crate::memory::{self, Item};
+
+    const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    #[test]
+    fn secrets_round_trip_encrypted_and_bound_to_their_name() {
+        let store = memory::open("memory").unwrap();
+        let s = Secrets::new(store.clone(), Some(KEY)).unwrap();
+        s.set("TODOIST_API_KEY", "tk_live_123", "token:me").unwrap();
+        assert_eq!(s.get("TODOIST_API_KEY").unwrap().as_deref(), Some("tk_live_123"));
+        assert_eq!(s.names().unwrap()[0].0, "TODOIST_API_KEY");
+
+        // At rest it is ciphertext.
+        let raw = store.get("_secrets", "TODOIST_API_KEY").unwrap().unwrap();
+        assert!(!raw.value.to_string().contains("tk_live_123"));
+
+        // Moved under another name, it does not decrypt.
+        store.put(&Item { key: "OTHER".into(), ..raw }).unwrap();
+        assert!(s.get("OTHER").unwrap_err().contains("cannot decrypt"));
+
+        // Another master key cannot read it.
+        let other = Secrets::new(store, Some(&"ff".repeat(32))).unwrap();
+        assert!(other.get("TODOIST_API_KEY").is_err());
+    }
+
+    #[test]
+    fn names_and_keys_are_checked() {
+        let store = memory::open("memory").unwrap();
+        assert!(Secrets::new(store.clone(), Some("abcd")).is_err());
+        let none = Secrets::new(store.clone(), None).unwrap();
+        assert!(none.set("A", "b", "x").unwrap_err().contains("COMPOSER_SECRET_KEY"));
+        let s = Secrets::new(store, Some(KEY)).unwrap();
+        assert!(s.set("lower", "v", "x").is_err());
+        assert!(s.set("A", "", "x").is_err());
+    }
+}
