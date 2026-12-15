@@ -1146,6 +1146,40 @@ mod wire {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn find_puts_scripts_and_capabilities_beside_tools() {
+        let url = server().await;
+        let (client, _) = connect(url, ProtocolVersion::LATEST, false).await;
+        let search = |q: &str| {
+            let req =
+                CallToolRequestParams::new("search").with_arguments(json!({"query": q}).as_object().unwrap().clone());
+            let client = &client;
+            async move {
+                let out = client.call_tool(req).await.unwrap();
+                let text = out.content[0].as_text().unwrap().text.clone();
+                serde_json::from_str::<Value>(&text).unwrap()
+            }
+        };
+        let hits = search(r#"{ find(query: "count to a number") { kind name typescript } }"#).await;
+        assert_eq!(
+            (hits["data"]["find"][0]["kind"].as_str(), hits["data"]["find"][0]["name"].as_str()),
+            (Some("script"), Some("scripts.count"))
+        );
+        assert!(
+            hits["data"]["find"][0]["typescript"].as_str().unwrap().contains("scripts.count(args?: { n: number })"),
+            "{hits}"
+        );
+
+        let hits = search(r#"{ find(query: "list mail", limit: 1) { kind name typescript } }"#).await;
+        let hit = &hits["data"]["find"][0];
+        assert_eq!((hit["kind"].as_str(), hit["name"].as_str()), (Some("capability"), Some("mail.all.list")));
+        let ts = hit["typescript"].as_str().unwrap();
+        assert!(
+            ts.contains("Promise<Envelope<MailItem>>") && ts.contains("type MailItem = {") && ts.contains("work"),
+            "{ts}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn connect_hands_out_admin_links_not_secrets() {
         let url = server().await;
         let (client, _) = connect(url, ProtocolVersion::LATEST, false).await;
