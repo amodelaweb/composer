@@ -40,4 +40,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t composer .
+      - run: docker build -f Containerfile -t composer .
