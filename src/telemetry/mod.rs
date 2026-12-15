@@ -78,6 +78,31 @@ impl RunLog {
             "result_bytes": result_bytes,
         }));
     }
+
+    /// A `judge` call: like a tool call, plus the tokens the model provider reports.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_model(
+        &self,
+        tool: &str,
+        client: Option<&str>,
+        outcome: &str,
+        took: Duration,
+        result_bytes: usize,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) {
+        self.append(json!({
+            "ts": now_ms(),
+            "type": "call",
+            "tool": tool,
+            "client": client,
+            "outcome": outcome,
+            "duration_ms": took.as_millis() as u64,
+            "result_bytes": result_bytes,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        }));
+    }
 }
 
 #[derive(Default)]
@@ -87,6 +112,8 @@ struct Agg {
     ms: Vec<u64>,
     bytes: u64,
     outcomes: BTreeMap<String, u64>,
+    /// Model tokens, for `judge` calls.
+    tokens: (u64, u64),
 }
 
 impl Agg {
@@ -109,6 +136,9 @@ impl Agg {
         });
         if !self.outcomes.is_empty() {
             v["outcomes"] = json!(self.outcomes);
+        }
+        if self.tokens != (0, 0) {
+            v["modelTokens"] = json!({"input": self.tokens.0, "output": self.tokens.1});
         }
         v
     }
@@ -143,6 +173,8 @@ pub fn stats(path: &Path, days: u32) -> Value {
             let agg = tools.entry(v["tool"].as_str().unwrap_or("?").to_string()).or_default();
             agg.add(outcome == "ok", ms, bytes);
             *agg.outcomes.entry(outcome).or_default() += 1;
+            agg.tokens.0 += v["input_tokens"].as_u64().unwrap_or(0);
+            agg.tokens.1 += v["output_tokens"].as_u64().unwrap_or(0);
             continue;
         }
         let ok = v["ok"].as_bool().unwrap_or(false);
@@ -230,6 +262,8 @@ mod tests {
         log.record_call("todoist.find-tasks", None, "ok", Duration::from_millis(120), 300);
         log.record_call("todoist.add-tasks", None, "pending", Duration::from_millis(3), 60);
         log.record_call("todoist.delete-object", None, "denied", Duration::from_millis(1), 0);
+        log.record_model("judge.local.classify", None, "ok", Duration::from_millis(400), 20, 900, 12);
+        log.record_model("judge.local.classify", None, "ok", Duration::from_millis(300), 20, 700, 10);
 
         let s = stats(&path, 7);
         assert_eq!(s["runs"]["count"], 5);
@@ -242,6 +276,8 @@ mod tests {
         assert_eq!(s["tools"]["todoist.find-tasks"]["p95Ms"], 120);
         assert_eq!(s["tools"]["todoist.add-tasks"]["outcomes"]["pending"], 1);
         assert_eq!(s["tools"]["todoist.delete-object"]["okRate"], 0.0);
+        assert_eq!(s["tools"]["judge.local.classify"]["modelTokens"], serde_json::json!({"input": 1600, "output": 22}));
+        assert!(s["tools"]["todoist.find-tasks"].get("modelTokens").is_none());
         // The repeated raw snippet is the one worth saving as a script.
         assert_eq!(s["saveAsScript"].as_array().unwrap().len(), 1);
         assert_eq!(s["saveAsScript"][0]["runs"], 3);

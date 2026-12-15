@@ -76,7 +76,7 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
     }
     for (plugin, uses) in &s.uses {
         // Capabilities are contracts the Composer defines; only upstreams have versions.
-        if uses.version.is_none() && crate::capabilities::contract(plugin).is_none() {
+        if uses.version.is_none() && crate::capabilities::contract(plugin).is_none() && plugin != "judge" {
             out.push(warning(format!("uses {plugin} without a version; it may change under the script")));
         }
     }
@@ -111,6 +111,19 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
             if !declared_verbs.contains(&&verb) {
                 out.push(error(format!("calls {}.{verb} but does not declare it in `uses.{}`", c.name, c.name)));
             }
+        }
+    }
+    // `judge.classify`, declared as `uses: { judge: { tools: [classify] } }`.
+    let judge_declared: Vec<&String> = s.uses.get("judge").map(|u| u.tools.iter().collect()).unwrap_or_default();
+    let judge_called = calls(&s.code, &["judge"]);
+    for (_, verb) in &judge_called {
+        if !judge_declared.contains(&verb) {
+            out.push(error(format!("calls judge.{verb} but does not declare it in `uses.judge`")));
+        }
+    }
+    for verb in judge_declared {
+        if !judge_called.contains(&("judge".to_string(), verb.clone())) {
+            out.push(warning(format!("declares judge.{verb} in `uses` but never calls it")));
         }
     }
     for (ns, method) in &called {
@@ -229,7 +242,7 @@ fn mentions(code: &str, word: &str) -> bool {
 fn typecheck(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
     let params = dts::ts(&s.input_schema(), 1);
     let source = format!(
-        "const __script: (args: {params}) => unknown = (\n{}\n);\nexport {{}};\n",
+        "/** @type {{(args: {params}) => unknown}} */ const __script = (\n{}\n);\nexport {{}};\n",
         s.code.trim().trim_end_matches(';')
     );
     tsc(&format!("script-{}", s.name), registry, all, &source)
@@ -262,7 +275,7 @@ pub fn lint_adapters(registry: &Registry, all: &[Script], typecheck: bool) -> Ve
                 let contract = crate::capabilities::contract(&p.capability).expect("validated at load");
                 let ty = crate::capabilities::adapter_type(contract, &e.namespace);
                 let source = format!(
-                    "const __adapter: {ty} = (\n{}\n);\nexport {{}};\n",
+                    "/** @type {{{ty}}} */ const __adapter = (\n{}\n);\nexport {{}};\n",
                     p.adapter.trim().trim_end_matches(';')
                 );
                 problems.extend(tsc(&format!("adapter-{}-{}", e.name, p.capability), registry, all, &source));
@@ -283,14 +296,29 @@ fn tsc(label: &str, registry: &Registry, all: &[Script], source: &str) -> Vec<Pr
     }
     let decls = format!("{}{}", dts::PRELUDE, dts::declarations(registry, all, None));
     if std::fs::write(dir.join("composer.d.ts"), decls)
-        .and_then(|_| std::fs::write(dir.join("check.ts"), source))
+        .and_then(|_| std::fs::write(dir.join("check.js"), source))
         .is_err()
     {
         return vec![warning("typecheck skipped: cannot write temp files")];
     }
     let out = Command::new("npx")
-        .args(["-y", "-p", TYPESCRIPT, "tsc", "--noEmit", "--strict", "--noImplicitAny", "false", "--target", "es2022"])
-        .args(["--lib", "es2022", "--skipLibCheck", "--pretty", "false", "check.ts", "composer.d.ts"])
+        // Checked as the JavaScript it is: `[]` grows its type as items are pushed, and untyped
+        // helper parameters are allowed, while calls, arguments and nulls are checked strictly.
+        .args([
+            "-y",
+            "-p",
+            TYPESCRIPT,
+            "tsc",
+            "--noEmit",
+            "--strict",
+            "--noImplicitAny",
+            "false",
+            "--allowJs",
+            "--checkJs",
+            "--target",
+            "es2022",
+        ])
+        .args(["--lib", "es2022", "--skipLibCheck", "--pretty", "false", "check.js", "composer.d.ts"])
         .current_dir(&dir)
         .output();
     let _ = std::fs::remove_dir_all(&dir);
@@ -302,7 +330,7 @@ fn tsc(label: &str, registry: &Registry, all: &[Script], source: &str) -> Vec<Pr
     let mut problems: Vec<Problem> = text
         .lines()
         .filter_map(|l| {
-            let rest = l.strip_prefix("check.ts(")?;
+            let rest = l.strip_prefix("check.js(")?;
             let (pos, msg) = rest.split_once("): ")?;
             let line: usize = pos.split(',').next()?.parse().ok()?;
             let msg = msg.split_once(": ").map_or(msg, |(_, m)| m);

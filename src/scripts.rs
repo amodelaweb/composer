@@ -104,6 +104,16 @@ impl Script {
         let mut queue = vec![self];
         while let Some(script) = queue.pop() {
             for (plugin, uses) in &script.uses {
+                if plugin == "judge" {
+                    for verb in &uses.tools {
+                        if crate::judge::VERBS.contains(&verb.as_str()) {
+                            allowed.insert(("judge".into(), verb.clone()));
+                        } else {
+                            errors.push(format!("{}: judge has no {verb}; use classify or extract", script.name));
+                        }
+                    }
+                    continue;
+                }
                 // A capability (`mail`) stands for every provider of it, through the tools each
                 // adapter declares per verb.
                 if capabilities::contract(plugin).is_some() {

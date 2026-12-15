@@ -3,6 +3,7 @@ mod auth;
 mod capabilities;
 mod dts;
 mod issuer;
+mod judge;
 mod lint;
 mod memory;
 mod policy;
@@ -131,6 +132,12 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let host_approvals = std::env::var("COMPOSER_HOST_APPROVALS").is_ok_and(|v| v == "1");
     let mcp_registry = registry.clone();
     let launcher = Arc::new(sandbox::Launcher::current()?);
+    // Small models for `judge` in snippets, from models.yaml beside the plugins.
+    let models = std::env::var("COMPOSER_MODELS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("models.yaml"));
+    let judge = Arc::new(judge::Judge::load(&models)?);
+    if !judge.config.models.is_empty() {
+        tracing::info!("judge models: {}", judge.names().join(", "));
+    }
     // Where `connect` links point: the public URL behind a proxy, else the bind address.
     let admin_url = format!("{}/admin", auth.resource().map_or_else(|| format!("http://{addr}"), str::to_string));
     let mcp = StreamableHttpService::new(
@@ -145,6 +152,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
                 launcher: launcher.clone(),
                 store: store.clone(),
                 admin_url: admin_url.clone(),
+                judge: judge.clone(),
             })
         },
         LocalSessionManager::default().into(),
