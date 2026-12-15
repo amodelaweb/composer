@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Composer</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --line: #d9d9de; --accent: #2457c5; --bg: transparent; --ok: #1f7a3d; --bad: #b3261e; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #ececf0; --muted: #a1a1a8; --line: #3a3a40; --accent: #7aa2ff; --ok: #6fd08f; --bad: #ff8a80; } }
+  body { margin: 0; padding: 12px; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  .muted { color: var(--muted); }
+  .error { color: var(--bad); }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); }
+  ul { margin: 0; padding-left: 18px; }
+  li { padding: 3px 0; }
+  .sub { display: block; color: var(--muted); font-size: 13px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--fg); cursor: pointer; }
+  button.primary { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 8px; }
+  .status-done { color: var(--ok); } .status-failed, .status-rejected { color: var(--bad); }
+</style>
+</head>
+<body>
+<main id="root" aria-live="polite"><p class="muted">Waiting for the result…</p></main>
+<script>
+// MCP Apps view (io.modelcontextprotocol/ui). Everything shown comes from tool results and may hold
+// untrusted text (mail, tasks), so it is only ever inserted as text nodes.
+let nextId = 1;
+const pending = new Map();
+window.addEventListener("message", (event) => {
+  const m = event.data;
+  if (!m || m.jsonrpc !== "2.0") return;
+  if (m.id !== undefined && pending.has(m.id) && ("result" in m || "error" in m)) {
+    const { resolve, reject } = pending.get(m.id);
+    pending.delete(m.id);
+    if (m.error) reject(new Error(m.error.message || "request failed")); else resolve(m.result);
+    return;
+  }
+  if (m.method === "ui/notifications/tool-result") render(m.params || {});
+  if (m.method === "ui/resource-teardown" && m.id !== undefined) window.parent.postMessage({ jsonrpc: "2.0", id: m.id, result: {} }, "*");
+});
+function request(method, params) {
+  const id = nextId++;
+  window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+}
+function notify(method, params) { window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*"); }
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "on") for (const [ev, fn] of Object.entries(v)) node.addEventListener(ev, fn);
+    else if (v !== undefined && v !== null) node.setAttribute(k, v);
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined) node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return node;
+}
+const text = (v) => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+function resize() { notify("ui/notifications/size-changed", { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight }); }
+
+function table(columns, rows) {
+  return el("table", {},
+    el("thead", {}, el("tr", {}, columns.map((c) => el("th", { scope: "col" }, c)))),
+    el("tbody", {}, rows.map((r) => el("tr", {}, columns.map((c) => el("td", {}, text(r[c])))))));
+}
+function list(items) {
+  return el("ul", {}, items.map((i) => typeof i === "object" && i !== null
+    ? el("li", {}, text(i.title ?? i.name ?? i.id), i.subtitle ? el("span", { class: "sub" }, text(i.subtitle)) : null)
+    : el("li", {}, text(i))));
+}
+function choices(view) {
+  const buttons = view.options.map((o) => el("button", { type: "button", class: "primary", on: { click: async () => {
+    buttons.forEach((b) => (b.disabled = true));
+    await request("ui/message", { role: "user", content: { type: "text", text: o } }).catch(() => {});
+  } } }, o));
+  return [el("p", {}, text(view.question)), el("div", { class: "row" }, buttons)];
+}
+function approvals(view) {
+  const items = view.proposals || [];
+  if (!items.length) return el("p", { class: "muted" }, "No writes are waiting for approval.");
+  return items.map((p) => {
+    const status = el("span", { class: "muted" }, "pending");
+    const decide = async (decision) => {
+      buttons.forEach((b) => (b.disabled = true));
+      status.textContent = "working…";
+      try {
+        const res = await request("tools/call", { name: "decide_proposal", arguments: { id: p.id, decision } });
+        const out = res.structuredContent || {};
+        status.textContent = out.status || (res.isError ? "failed" : "done");
+        status.className = "status-" + status.textContent;
+      } catch (e) {
+        status.textContent = "failed: " + e.message;
+        status.className = "status-failed";
+      }
+    };
+    const buttons = [
+      el("button", { type: "button", class: "primary", on: { click: () => decide("approve") } }, "Approve"),
+      el("button", { type: "button", on: { click: () => decide("reject") } }, "Reject"),
+    ];
+    return el("div", { class: "card" },
+      el("strong", {}, text(p.tool)), " ", status,
+      el("span", { class: "sub" }, text(p.reason)),
+      el("pre", {}, JSON.stringify(p.args, null, 2)),
+      el("div", { class: "row" }, buttons));
+  });
+}
+function body(result) {
+  const view = result && typeof result === "object" ? result.$view : null;
+  if (view) {
+    const title = view.title ? el("h2", {}, text(view.title)) : null;
+    if (view.type === "table") return [title, table(view.columns || [], view.rows || [])];
+    if (view.type === "list") return [title, list(view.items || [])];
+    if (view.type === "choices") return [title, choices(view)];
+    if (view.type === "approvals") return [el("h2", {}, view.title || "Waiting for approval"), approvals(view)];
+  }
+  if (Array.isArray(result) && result.length && result.every((r) => r && typeof r === "object" && !Array.isArray(r))) {
+    const columns = [...new Set(result.flatMap((r) => Object.keys(r)))];
+    return table(columns, result);
+  }
+  return el("pre", {}, JSON.stringify(result, null, 2));
+}
+function render(params) {
+  const out = params.structuredContent || {};
+  const root = document.getElementById("root");
+  root.replaceChildren(
+    out.error ? el("p", { class: "error" }, text(out.error)) : body(out.result),
+    out.logs && out.logs.length ? el("details", {}, el("summary", { class: "muted" }, `${out.logs.length} log lines`), el("pre", {}, out.logs.join("\n"))) : null,
+  );
+  resize();
+}
+(async () => {
+  try {
+    await request("ui/initialize", { appCapabilities: {}, clientInfo: { name: "composer-view", version: "1" }, protocolVersion: "2026-01-26" });
+    notify("ui/notifications/initialized", {});
+  } catch (e) {
+    document.getElementById("root").replaceChildren(el("p", { class: "error" }, "Host did not initialize the view: " + e.message));
+  }
+})();
+</script>
+</body>
+</html>

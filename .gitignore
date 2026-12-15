@@ -1,0 +1,10 @@
+*.db
+*.db-*
+.env
+.env.*
+runs.jsonl
+.direnv/
+
+# Private: your plugins and saved rules live in their own repo, cloned here.
+/plugins/
+/rules/

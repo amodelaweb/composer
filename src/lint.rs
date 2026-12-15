@@ -1,0 +1,273 @@
+//! `composer lint`: checks saved scripts against what is connected now, and typechecks them
+//! against declarations generated from the live tool schemas.
+
+use std::{collections::BTreeSet, path::Path, process::Command};
+
+use crate::{
+    dts,
+    registry::{Registry, js_name},
+    runtime,
+    scripts::{self, Script},
+};
+
+/// Pinned so a script typechecks the same way on every machine.
+const TYPESCRIPT: &str = "typescript@7.0.2";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Level {
+    Error,
+    Warning,
+}
+
+#[derive(Debug)]
+pub struct Problem {
+    pub level: Level,
+    pub message: String,
+}
+
+fn error(m: impl Into<String>) -> Problem {
+    Problem { level: Level::Error, message: m.into() }
+}
+
+fn warning(m: impl Into<String>) -> Problem {
+    Problem { level: Level::Warning, message: m.into() }
+}
+
+/// Problems per script (and per unreadable file), for `only` or all scripts.
+pub fn lint(registry: &Registry, dir: &Path, only: &[String], typecheck: bool) -> Vec<(String, Vec<Problem>)> {
+    let (all, file_errors) = scripts::load(dir);
+    let mut report: Vec<(String, Vec<Problem>)> = file_errors
+        .into_iter()
+        .map(|e| {
+            let (file, msg) = e.split_once(": ").unwrap_or(("?", e.as_str()));
+            (file.to_string(), vec![error(msg)])
+        })
+        .filter(|(file, _)| only.is_empty() || only.iter().any(|o| file.starts_with(o.as_str())))
+        .collect();
+    for s in all.iter().filter(|s| only.is_empty() || only.contains(&s.name)) {
+        let mut problems = check(s, &all, registry);
+        if typecheck && !problems.iter().any(|p| p.level == Level::Error) {
+            problems.extend(self::typecheck(s, &all, registry));
+        }
+        report.push((s.name.clone(), problems));
+    }
+    report
+}
+
+fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
+    let mut out = Vec::new();
+    if s.description.trim().is_empty() {
+        out.push(warning("no description; the agent finds scripts by it"));
+    }
+    for (name, p) in &s.params {
+        if !["string", "integer", "number", "boolean", "array", "object"].contains(&p.ty.as_str()) {
+            out.push(error(format!("param {name} has unknown type {}", p.ty)));
+        }
+        if !mentions(&s.code, name) {
+            out.push(warning(format!("param {name} is never used in the code")));
+        }
+    }
+    if let Err(e) = runtime::compiles(&s.code) {
+        out.push(error(format!("code does not compile: {e}")));
+        return out;
+    }
+    if let Err(errors) = s.preflight(registry, all) {
+        out.extend(errors.into_iter().map(|e| error(e.trim_start_matches(&format!("{}: ", s.name)).to_string())));
+    }
+    for (plugin, uses) in &s.uses {
+        if uses.version.is_none() {
+            out.push(warning(format!("uses {plugin} without a version; it may change under the script")));
+        }
+    }
+
+    // What the code calls, against what it declares.
+    let namespaces: Vec<&str> = registry.entries.iter().map(|e| e.namespace.as_str()).collect();
+    let called = calls(&s.code, &namespaces);
+    let declared: BTreeSet<(String, String)> = s
+        .uses
+        .iter()
+        .filter_map(|(plugin, u)| {
+            let ns = registry.entries.iter().find(|e| &e.name == plugin || &e.namespace == plugin)?.namespace.clone();
+            Some(u.tools.iter().map(move |t| (ns.clone(), js_name(t))).collect::<Vec<_>>())
+        })
+        .flatten()
+        .collect();
+    for (ns, method) in &called {
+        if ns == "scripts" {
+            if !s.scripts.contains(method) {
+                out.push(error(format!("calls scripts.{method} but does not list it in `scripts`")));
+            }
+        } else if !declared.contains(&(ns.clone(), method.clone())) {
+            out.push(error(format!("calls {ns}.{method} but does not declare it in `uses`; the run would be denied")));
+        }
+    }
+    for (ns, method) in &declared {
+        if !called.contains(&(ns.clone(), method.clone())) {
+            out.push(warning(format!("declares {ns}.{method} in `uses` but never calls it")));
+        }
+    }
+    // Writes inside a script still go through the gate; say so up front.
+    for (ns, method) in &called {
+        let Some(e) = registry.entries.iter().find(|e| &e.namespace == ns) else { continue };
+        let Some(raw) = e.snapshot().ok().and_then(|t| t.into_iter().find(|t| js_name(&t.name) == *method)) else {
+            continue;
+        };
+        let risk = e.risk_of(&raw.name);
+        if risk != "read" && risk != "unclassified" {
+            out.push(warning(format!("{ns}.{method} is {risk}: runs of this script may wait for approval")));
+        }
+    }
+    out
+}
+
+/// `ns.method(` occurrences for known namespaces and `scripts`, skipping strings and comments.
+fn calls(code: &str, namespaces: &[&str]) -> BTreeSet<(String, String)> {
+    let src = strip(code);
+    let mut out = BTreeSet::new();
+    let bytes: Vec<char> = src.chars().collect();
+    for ns in namespaces.iter().copied().chain(["scripts"]) {
+        let pat: Vec<char> = format!("{ns}.").chars().collect();
+        let mut i = 0;
+        while i + pat.len() <= bytes.len() {
+            let boundary = i == 0
+                || !(bytes[i - 1].is_alphanumeric()
+                    || bytes[i - 1] == '_'
+                    || bytes[i - 1] == '.'
+                    || bytes[i - 1] == '$');
+            if boundary && bytes[i..i + pat.len()] == pat[..] {
+                let rest: String = bytes[i + pat.len()..]
+                    .iter()
+                    .take_while(|c| c.is_alphanumeric() || **c == '_' || **c == '$')
+                    .collect();
+                if !rest.is_empty() {
+                    out.insert((ns.to_string(), rest));
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Blanks out string literals and comments so names inside them are not taken for calls.
+fn strip(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'/') => {
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                for n in chars.by_ref() {
+                    if prev == '*' && n == '/' {
+                        break;
+                    }
+                    prev = n;
+                }
+                out.push(' ');
+            }
+            '"' | '\'' | '`' => {
+                let quote = c;
+                let mut escaped = false;
+                for n in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                    } else if n == '\\' {
+                        escaped = true;
+                    } else if n == quote {
+                        break;
+                    }
+                }
+                out.push_str("\"\"");
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn mentions(code: &str, word: &str) -> bool {
+    code.match_indices(word).any(|(i, _)| {
+        let before = code[..i].chars().last();
+        let after = code[i + word.len()..].chars().next();
+        let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
+        !ident(before) && !ident(after)
+    })
+}
+
+/// Typechecks the script against the generated declarations with the TypeScript compiler,
+/// the way Code Mode gives models a typed API. Needs `npx`; skipped with a warning otherwise.
+fn typecheck(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
+    let dir = std::env::temp_dir().join(format!("composer-lint-{}-{}", std::process::id(), s.name));
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return vec![warning(format!("typecheck skipped: {e}"))];
+    }
+    let decls = format!("{}{}", dts::PRELUDE, dts::declarations(registry, all, None));
+    let params = dts::ts(&s.input_schema(), 1);
+    // The code starts on line 2, so a compiler line N is script line N - 1.
+    let script = format!(
+        "const __script: (args: {params}) => unknown = (\n{}\n);\nexport {{}};\n",
+        s.code.trim().trim_end_matches(';')
+    );
+    if std::fs::write(dir.join("composer.d.ts"), decls)
+        .and_then(|_| std::fs::write(dir.join("script.ts"), script))
+        .is_err()
+    {
+        return vec![warning("typecheck skipped: cannot write temp files")];
+    }
+    let out = Command::new("npx")
+        .args(["-y", "-p", TYPESCRIPT, "tsc", "--noEmit", "--strict", "--noImplicitAny", "false", "--target", "es2022"])
+        .args(["--lib", "es2022", "--skipLibCheck", "--pretty", "false", "script.ts", "composer.d.ts"])
+        .current_dir(&dir)
+        .output();
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => return vec![warning(format!("typecheck skipped: cannot run npx ({e})"))],
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut problems: Vec<Problem> = text
+        .lines()
+        .filter_map(|l| {
+            let rest = l.strip_prefix("script.ts(")?;
+            let (pos, msg) = rest.split_once("): ")?;
+            let line: usize = pos.split(',').next()?.parse().ok()?;
+            let msg = msg.split_once(": ").map_or(msg, |(_, m)| m);
+            Some(error(format!("type error at code line {}: {msg}", line.saturating_sub(1).max(1))))
+        })
+        .collect();
+    if !out.status.success() && problems.is_empty() {
+        let first = String::from_utf8_lossy(&out.stderr).lines().chain(text.lines()).next().unwrap_or("").to_string();
+        problems.push(warning(format!("typecheck did not run cleanly: {first}")));
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{calls, mentions};
+
+    #[test]
+    fn finds_calls_outside_strings_and_comments() {
+        let code = r#"async ({ limit }) => {
+            // todoist.addTasks in a comment
+            const note = "todoist.deleteObject in a string";
+            const a = await todoist.findTasks({ limit });
+            const b = await scripts.today();
+            return other.todoist.fake(a, b, note);
+        }"#;
+        let found: Vec<(String, String)> = calls(code, &["todoist"]).into_iter().collect();
+        assert_eq!(found, [("scripts".into(), "today".into()), ("todoist".into(), "findTasks".into())]);
+        assert!(mentions(code, "limit"));
+        assert!(!mentions(code, "lim"));
+    }
+}

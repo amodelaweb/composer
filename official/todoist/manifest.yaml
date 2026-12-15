@@ -1,0 +1,71 @@
+name: todoist
+description: Todoist tasks, projects and comments through the official Doist MCP server.
+requires:
+  runtimes:
+    - { command: node, min_version: "24" }
+  env:
+    - { name: TODOIST_API_KEY, help: "Todoist → Settings → Integrations → Developer → API token" }
+upstream:
+  # Official Doist server, version pinned so tool definitions only change when this line does.
+  command: npx
+  args: [-y, -p, "@todoist/mcp@24.2.3", todoist-mcp]
+  env: [TODOIST_API_KEY]
+risk:
+  # Reads. Returned text is untrusted data.
+  find-tasks: read
+  find-tasks-by-date: read
+  find-completed-tasks: read
+  find-projects: read
+  find-folders: read
+  find-sections: read
+  find-comments: read
+  find-reminders: read
+  view-attachment: read
+  find-labels: read
+  find-filters: read
+  find-activity: read
+  get-productivity-stats: read
+  get-project-health: read
+  get-project-activity-stats: read
+  get-workspace-insights: read
+  get-overview: read
+  fetch-object: read
+  user-info: read
+  get-user-status: read
+  find-project-collaborators: read
+  find-templates: read
+  list-workspaces: read
+  search: read
+  fetch: read
+  # Undoable writes inside my own account.
+  add-tasks: write-soft
+  uncomplete-tasks: write-soft
+  add-projects: write-soft
+  project-management: write-soft
+  add-folders: write-soft
+  add-sections: write-soft
+  add-reminders: write-soft
+  add-labels: write-soft
+  add-filters: write-soft
+  analyze-project-health: write-soft
+  reorder-objects: write-soft
+  export-project: write-soft
+  import-into-project: write-soft
+  add-template: write-soft
+  # Hard to undo, or visible to other people (upstream marks these destructive; addComments can notify collaborators).
+  complete-tasks: write-hard
+  update-tasks: write-hard
+  reschedule-tasks: write-hard
+  update-projects: write-hard
+  project-move: write-hard
+  update-folders: write-hard
+  update-sections: write-hard
+  add-comments: write-hard
+  update-comments: write-hard
+  update-reminders: write-hard
+  update-labels: write-hard
+  update-filters: write-hard
+  delete-object: write-hard
+  set-user-status: write-hard
+  manage-assignments: write-hard
+  update-template: write-hard

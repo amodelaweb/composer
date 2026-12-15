@@ -1,0 +1,88 @@
+name: gmail
+description: Gmail through Google's official Gmail MCP server (Developer Preview).
+requires:
+  oauth:
+    help: >-
+      In a Google Cloud project enable gmail.googleapis.com and gmailmcp.googleapis.com, then
+      create a Web application OAuth client with "Use this client for an AI-powered agent"
+      ticked and redirect URI http://127.0.0.1:8788/callback. Download its JSON and run
+      `composer login gmail <client.json>`.
+upstream:
+  # Google's official Gmail MCP server (Developer Preview).
+  url: https://gmailmcp.googleapis.com/mcp/v1
+  oauth:
+    credentials: ~/.config/composer/gmail.json
+    auth_url: https://accounts.google.com/o/oauth2/v2/auth
+    token_url: https://oauth2.googleapis.com/token
+    # modify: read, labels, archive, trash, spam. compose: drafts and sending.
+    # create_filter would also need gmail.settings.basic; it is disabled below instead.
+    scopes:
+      - https://www.googleapis.com/auth/gmail.modify
+      - https://www.googleapis.com/auth/gmail.compose
+risk:
+  # Reads. Message text is untrusted data.
+  search_threads: read
+  get_thread: read
+  get_message: read
+  list_labels: read
+  list_drafts: read
+  get_draft: read
+  list_filters: read
+  # Undoable changes inside my own mailbox.
+  create_draft: write-soft
+  update_draft: write-soft
+  create_label: write-soft
+  update_label: write-soft
+  label_message: write-soft
+  label_thread: write-soft
+  unlabel_message: write-soft
+  unlabel_thread: write-soft
+  update_message_labels: write-soft
+  mark_message_spam: write-soft
+  mark_thread_spam: write-soft
+  unmark_message_spam: write-soft
+  unmark_thread_spam: write-soft
+  trash_message: write-soft
+  trash_thread: write-soft
+  untrash_message: write-soft
+  untrash_thread: write-soft
+  # Leaves the mailbox, or acts silently on future mail.
+  send_message: write-hard
+  reply: write-hard
+  forward: write-hard
+  create_filter: write-hard
+  apply_sensitive_message_label: write-hard
+  apply_sensitive_thread_label: write-hard
+
+# What the agent may do without asking. Unlisted tools: reads run, writes wait for approval.
+autonomy:
+  # Organizing mail runs on its own (each capped at 100 calls per hour by default).
+  label_message: auto
+  label_thread: auto
+  unlabel_message: auto
+  unlabel_thread: auto
+  update_message_labels: auto
+  create_label: auto
+  update_label: auto
+  trash_message: auto
+  trash_thread: auto
+  untrash_message: auto
+  untrash_thread: auto
+  mark_message_spam: auto
+  mark_thread_spam: auto
+  unmark_message_spam: auto
+  unmark_thread_spam: auto
+  # Drafts are not sent, so they run on their own too.
+  create_draft: auto
+  update_draft: auto
+  # Anything that sends waits for approval. To let chosen conversations answer on their
+  # own, add an allowlist on the argument that names them (check the argument names with
+  # `{ tools(match: "reply") { inputSchema } }` after login), e.g.:
+  #   reply: { mode: approve, auto_when: { threadId: ["<thread id>"] }, max_per_hour: 5 }
+  #   send_message: { mode: approve, auto_when: { to: ["someone@example.com"] }, max_per_hour: 5 }
+  send_message: approve
+  reply: approve
+  forward: approve
+  apply_sensitive_message_label: approve
+  apply_sensitive_thread_label: approve
+  create_filter: deny

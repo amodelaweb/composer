@@ -1,0 +1,1073 @@
+//! MCP front door: exactly two tools, search and execute.
+
+pub mod catalog;
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc as std_mpsc},
+    time::{Duration, Instant},
+};
+
+use rmcp::{
+    ErrorData, Peer, RoleServer, ServerHandler,
+    handler::server::{
+        tool::{InputResponses, RequestState, ToolCallContext},
+        wrapper::Parameters,
+    },
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ElicitRequestParams, Implementation, InputRequest,
+        InputRequiredResult, ListResourcesResult, ListToolsResult, MetaObject, PaginatedRequestParams,
+        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ServerCapabilities, ServerConfig, Tool,
+    },
+    schemars,
+    service::{ElicitationMode, RequestContext},
+    tool, tool_handler, tool_router,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::{
+    auth::Principal,
+    registry::{self, Registry},
+    runtime::{self, Answer, AskFn, Question},
+    sandbox, scripts,
+    telemetry::RunLog,
+};
+
+/// The MCP Apps view (`io.modelcontextprotocol/ui`) that renders execute results.
+pub const VIEW_URI: &str = "ui://composer/view";
+const VIEW_MIME: &str = "text/html;profile=mcp-app";
+const VIEW_HTML: &str = include_str!("view.html");
+const UI_EXTENSION: &str = "io.modelcontextprotocol/ui";
+
+/// How long a human may take to answer before the question counts as cancelled.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
+const INPUT_KEY: &str = "question";
+
+type Ask = (Question, std_mpsc::SyncSender<Answer>);
+
+/// A snippet run, possibly paused on a question.
+struct Run {
+    handle: tokio::task::JoinHandle<runtime::RunResult>,
+    questions: mpsc::Receiver<Ask>,
+    waiting: Option<std_mpsc::SyncSender<Answer>>,
+    code: String,
+    script: Option<String>,
+    client: Option<String>,
+    started: Instant,
+}
+
+/// Runs paused on a question for a client that answers by retrying (protocol 2026-07-28).
+/// Keyed by a random id that only the asking client receives, as its `requestState`.
+#[derive(Default)]
+pub struct PausedRuns(Mutex<HashMap<String, (Instant, Run)>>);
+
+impl PausedRuns {
+    fn park(&self, run: Run) -> String {
+        let id = random_id();
+        let mut all = self.0.lock().expect("paused lock");
+        // A run whose question timed out has moved on; drop what nobody resumed.
+        all.retain(|_, (since, _)| since.elapsed() < ANSWER_TIMEOUT * 2);
+        all.insert(id.clone(), (Instant::now(), run));
+        id
+    }
+
+    fn take(&self, id: &str) -> Option<Run> {
+        self.0.lock().expect("paused lock").remove(id).map(|(_, run)| run)
+    }
+}
+
+/// Where questions for the human go.
+#[derive(Clone)]
+enum Channel {
+    /// The server sends `elicitation/create` mid-call (protocol up to 2025-11-25).
+    Request(Peer<RoleServer>),
+    /// The call returns `input_required` and the client retries with the answer (2026-07-28).
+    Retry,
+    None,
+}
+
+#[derive(Clone)]
+pub struct Composer {
+    run_log: Arc<RunLog>,
+    catalog: catalog::CatalogSchema,
+    registry: Arc<Registry>,
+    paused: Arc<PausedRuns>,
+    /// Ask the human in the chat client to approve writes, trusting the host to show it to them.
+    host_approvals: bool,
+    scripts_dir: PathBuf,
+    /// Starts the isolated child process each snippet runs in.
+    launcher: Arc<sandbox::Launcher>,
+}
+
+impl Composer {
+    pub fn new(
+        run_log: Arc<RunLog>,
+        catalog: catalog::CatalogSchema,
+        registry: Arc<Registry>,
+        paused: Arc<PausedRuns>,
+        host_approvals: bool,
+        scripts_dir: PathBuf,
+        launcher: Arc<sandbox::Launcher>,
+    ) -> Self {
+        Self { run_log, catalog, registry, paused, host_approvals, scripts_dir, launcher }
+    }
+
+    /// Runs a snippet, or resumes the paused run named by `state` with the human's answer.
+    async fn run_code(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        code: String,
+        script: Option<(String, scripts::Allowed)>,
+        state: Option<String>,
+        responses: Option<rmcp::model::InputResponses>,
+    ) -> CallToolResponse {
+        let channel = channel(&ctx);
+        if let Some(id) = state {
+            let Some(mut run) = self.paused.take(&id) else {
+                return CallToolResponse::Complete(CallToolResult::structured(
+                    json!({"result": null, "error": "this question expired or was already answered; run the snippet again", "logs": []}),
+                ));
+            };
+            if let Some(reply) = run.waiting.take() {
+                let _ = reply.send(retry_answer(responses.as_ref()));
+            }
+            return self.drive(run, channel).await;
+        }
+
+        let (tx, questions) = mpsc::channel::<Ask>(1);
+        let ask: Option<Arc<AskFn>> = match channel {
+            Channel::None => None,
+            _ => Some(Arc::new(move |q: Question| {
+                let (reply, answer) = std_mpsc::sync_channel(1);
+                if tx.blocking_send((q, reply)).is_err() {
+                    return Answer::unavailable();
+                }
+                answer.recv_timeout(ANSWER_TIMEOUT).unwrap_or(Answer { action: "cancel".into(), content: None })
+            })),
+        };
+        let (name, allowed) = script.unzip();
+        let who = principal(&ctx);
+        let may_approve = who.as_ref().is_some_and(|p| p.can("approve"));
+        let client = who.map(|p| p.name);
+        let (snippet, bridge) = (code.clone(), self.bridge(ask, allowed, may_approve, client.clone()));
+        let launcher = self.launcher.clone();
+        let handle = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge));
+        self.drive(
+            Run { handle, questions, waiting: None, code, script: name, client, started: Instant::now() },
+            channel,
+        )
+        .await
+    }
+
+    /// The snippet that runs saved script `name` and the tools it may call, after checking its
+    /// arguments and that the upstreams it was written against are what is connected now.
+    fn script_call(&self, name: &str, args: &Value) -> Result<(String, scripts::Allowed), String> {
+        let (all, _) = scripts::load(&self.scripts_dir);
+        let script = all.iter().find(|s| s.name == name).ok_or_else(|| {
+            let names: Vec<&str> = all.iter().filter(|s| s.enabled).map(|s| s.name.as_str()).collect();
+            format!(
+                "no script {name:?}; saved scripts: {}",
+                if names.is_empty() { "none".into() } else { names.join(", ") }
+            )
+        })?;
+        if !script.enabled {
+            return Err(format!("script {name} is disabled"));
+        }
+        script.check_args(args)?;
+        let allowed = script.preflight(&self.registry, &all).map_err(|e| e.join("; "))?;
+        Ok((script.invocation(args), allowed))
+    }
+
+    /// Stubs for every connected upstream; whether a call may proceed is decided per call by the gate.
+    /// `allowed` limits a script run to the tools its `uses` declares.
+    /// Writes are offered for approval in chat only when the caller holds the approve scope.
+    fn bridge(
+        &self,
+        ask: Option<Arc<AskFn>>,
+        allowed: Option<scripts::Allowed>,
+        may_approve: bool,
+        client: Option<String>,
+    ) -> runtime::Bridge {
+        let namespaces = self
+            .registry
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let tools = e.snapshot().ok()?;
+                Some((
+                    e.namespace.clone(),
+                    tools.iter().map(|t| (registry::js_name(&t.name), t.name.to_string())).collect(),
+                ))
+            })
+            .collect();
+        let (registry, handle) = (self.registry.clone(), tokio::runtime::Handle::current());
+        let (call_ask, host_approvals, run_log) =
+            (ask.clone(), self.host_approvals && may_approve, self.run_log.clone());
+        runtime::Bridge {
+            namespaces,
+            // The executor runs on a blocking thread, so it may block on the async call.
+            call: Arc::new(move |ns, tool, args| {
+                let started = Instant::now();
+                let out = (|| {
+                    if allowed.as_ref().is_some_and(|a| !a.contains(&(ns.to_string(), tool.to_string()))) {
+                        return Err(format!("denied: {ns}.{} is not in this script's uses", registry::js_name(tool)));
+                    }
+                    let out = handle.block_on(registry.call(ns, tool, args.clone(), call_ask.clone()))?;
+                    match (&call_ask, out.get("status").and_then(Value::as_str)) {
+                        (Some(ask), Some("pending")) if host_approvals => {
+                            approve_in_chat(&registry, &handle, ask, ns, tool, &args, out)
+                        }
+                        _ => Ok(out),
+                    }
+                })();
+                let outcome = match &out {
+                    Ok(v)
+                        if v.get("status").and_then(Value::as_str) == Some("pending")
+                            && v.get("proposalId").is_some() =>
+                    {
+                        "pending"
+                    }
+                    Ok(_) => "ok",
+                    Err(e) if e.starts_with("denied") || e.ends_with("rejected by the user") => "denied",
+                    Err(_) => "error",
+                };
+                let bytes = out.as_ref().map_or(0, |v| v.to_string().len());
+                run_log.record_call(&format!("{ns}.{tool}"), client.as_deref(), outcome, started.elapsed(), bytes);
+                out
+            }),
+            ask,
+            scripts: scripts::load(&self.scripts_dir)
+                .0
+                .into_iter()
+                .filter(|s| s.enabled)
+                .map(|s| (s.name, s.code))
+                .collect(),
+        }
+    }
+
+    /// Runs `run` until it finishes or asks a question that must be answered by a retry.
+    async fn drive(&self, mut run: Run, channel: Channel) -> CallToolResponse {
+        loop {
+            tokio::select! {
+                out = &mut run.handle => {
+                    let out = out.unwrap_or_else(|e| runtime::RunResult {
+                        result: None, error: Some(format!("executor crashed: {e}")), logs: vec![], calls: vec![],
+                    });
+                    let (mut result, mut error) = (out.result, out.error);
+                    if let Some(r) = result.take() {
+                        match shape(r) {
+                            Ok(r) => result = Some(r),
+                            Err(e) => error = Some(e),
+                        }
+                    }
+                    // Size of what reaches the model, after shaping.
+                    let bytes = result.as_ref().map_or(0, |v| v.to_string().len());
+                    self.run_log.record(&run.code, run.script.as_deref(), run.client.as_deref(), run.started.elapsed(), error.is_none(), bytes, out.logs.len(), &out.calls);
+                    // An approvals view gets the live queue, so the human decides on current data.
+                    if let Some(view) = result.as_mut().and_then(|r| r.get_mut("$view")).filter(|v| v["type"] == "approvals") {
+                        let queue: Vec<Value> = self.registry.approvals.list(Some("pending")).into_iter()
+                            .map(|p| json!({"id": p.id, "tool": format!("{}.{}", p.namespace, registry::js_name(&p.tool)), "args": p.args, "reason": p.reason}))
+                            .collect();
+                        view["proposals"] = json!(queue);
+                    }
+                    let body = json!({"result": result, "error": error, "logs": out.logs});
+                    return CallToolResponse::Complete(CallToolResult::structured(body));
+                }
+                Some((question, reply)) = run.questions.recv() => match &channel {
+                    Channel::Request(peer) => {
+                        let _ = reply.send(elicit(peer, question).await);
+                    }
+                    Channel::Retry => {
+                        let request = input_request(&question);
+                        run.waiting = Some(reply);
+                        let id = self.paused.park(run);
+                        let requests = [(INPUT_KEY.to_string(), request)].into_iter().collect();
+                        return CallToolResponse::InputRequired(InputRequiredResult::new(Some(requests), Some(id)));
+                    }
+                    Channel::None => {
+                        let _ = reply.send(Answer::unavailable());
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// A write is pending: ask the human right here, then run or reject it.
+fn approve_in_chat(
+    registry: &Arc<Registry>,
+    handle: &tokio::runtime::Handle,
+    ask: &Arc<AskFn>,
+    ns: &str,
+    tool: &str,
+    args: &Value,
+    pending: Value,
+) -> Result<Value, String> {
+    let id = pending["proposalId"].as_str().unwrap_or_default().to_string();
+    let reason = pending["reason"].as_str().unwrap_or_default();
+    let args_text = serde_json::to_string_pretty(args).unwrap_or_default();
+    let question = Question {
+        message: format!("Composer approval: run {ns}.{tool} with these arguments?\n\n{args_text}\n\n({reason})"),
+        schema: json!({
+            "type": "object",
+            "properties": {"decision": {"type": "string", "title": "Decision", "enum": ["approve", "reject"]}},
+            "required": ["decision"]
+        }),
+    };
+    let answer = ask(question);
+    match (answer.action.as_str(), answer.content.as_ref().and_then(|c| c["decision"].as_str())) {
+        ("accept", Some("approve")) => handle.block_on(registry.approve(&id)),
+        ("accept", Some("reject")) => {
+            registry.approvals.reject(&id)?;
+            Err(format!("{ns}.{tool} was rejected by the user"))
+        }
+        // Dismissed: the proposal stays pending for `composer approve`.
+        _ => Ok(pending),
+    }
+}
+
+/// Most array items returned to the model; the rest are counted, not sent.
+const MAX_ITEMS: usize = 50;
+/// Largest result returned to the model.
+const MAX_RESULT_BYTES: usize = 256 * 1024;
+
+/// Keeps results small: a long top-level array becomes `{count, items, truncated}`, and an
+/// oversized result is refused with advice, so one careless snippet cannot flood the context.
+/// Views keep their data, since the human sees them, not the model.
+fn shape(result: Value) -> Result<Value, String> {
+    let shaped = match result {
+        Value::Array(items) if items.len() > MAX_ITEMS => {
+            let count = items.len();
+            json!({"count": count, "items": items.into_iter().take(MAX_ITEMS).collect::<Vec<_>>(), "truncated": true})
+        }
+        other => other,
+    };
+    let size = shaped.to_string().len();
+    if size > MAX_RESULT_BYTES && shaped.get("$view").is_none() {
+        return Err(format!(
+            "result is {} KB, over the {} KB limit; return less: filter, count, or pick the fields you need",
+            size / 1024,
+            MAX_RESULT_BYTES / 1024
+        ));
+    }
+    Ok(shaped)
+}
+
+/// The authenticated caller, set by the front door's middleware.
+fn principal(ctx: &RequestContext<RoleServer>) -> Option<Principal> {
+    ctx.extensions.get::<http::request::Parts>().and_then(|p| p.extensions.get::<Principal>()).cloned()
+}
+
+fn require(ctx: &RequestContext<RoleServer>, scope: &str) -> Result<Principal, String> {
+    match principal(ctx) {
+        Some(p) if p.can(scope) => Ok(p),
+        Some(p) => Err(format!("{} lacks the {scope} scope", p.name)),
+        None => Err("not authenticated".into()),
+    }
+}
+
+fn channel(ctx: &RequestContext<RoleServer>) -> Channel {
+    if let Some(caps) = ctx.meta.get("io.modelcontextprotocol/clientCapabilities") {
+        return if caps.get("elicitation").is_some() { Channel::Retry } else { Channel::None };
+    }
+    if ctx.peer.supported_elicitation_modes().contains(&ElicitationMode::Form) {
+        Channel::Request(ctx.peer.clone())
+    } else {
+        Channel::None
+    }
+}
+
+/// Whether the client renders MCP Apps views, from its per-request (2026-07-28) or session capabilities.
+fn supports_views(ctx: &RequestContext<RoleServer>) -> bool {
+    if let Some(caps) = ctx.meta.get("io.modelcontextprotocol/clientCapabilities") {
+        return caps.pointer(&format!("/extensions/{}", UI_EXTENSION.replace('/', "~1"))).is_some();
+    }
+    ctx.peer
+        .peer_info()
+        .and_then(|i| i.capabilities.extensions.as_ref().map(|e| e.contains_key(UI_EXTENSION)))
+        .unwrap_or(false)
+}
+
+fn ui_meta(app_only: bool) -> MetaObject {
+    let mut ui = json!({"resourceUri": VIEW_URI});
+    if app_only {
+        ui["visibility"] = json!(["app"]);
+    }
+    MetaObject(json!({"ui": ui}).as_object().cloned().unwrap_or_default())
+}
+
+fn form_params(q: &Question) -> Value {
+    json!({"mode": "form", "message": q.message, "requestedSchema": q.schema})
+}
+
+fn input_request(q: &Question) -> InputRequest {
+    serde_json::from_value(json!({"method": "elicitation/create", "params": form_params(q)}))
+        .expect("valid elicitation request")
+}
+
+async fn elicit(peer: &Peer<RoleServer>, q: Question) -> Answer {
+    let Ok(params) = serde_json::from_value::<ElicitRequestParams>(form_params(&q)) else {
+        return Answer::unavailable();
+    };
+    match peer.create_elicitation_with_timeout(params, Some(ANSWER_TIMEOUT)).await {
+        Ok(r) => Answer {
+            action: serde_json::to_value(&r.action)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default(),
+            content: r.content,
+        },
+        Err(_) => Answer { action: "cancel".into(), content: None },
+    }
+}
+
+/// The human's reply in a retried call: an `ElicitResult` under our input key.
+fn retry_answer(responses: Option<&rmcp::model::InputResponses>) -> Answer {
+    let r = responses.and_then(|r| r.get(INPUT_KEY));
+    Answer {
+        action: r.and_then(|r| r["action"].as_str()).unwrap_or("cancel").to_string(),
+        content: r.and_then(|r| r.get("content")).cloned(),
+    }
+}
+
+fn random_id() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)).expect("read /dev/urandom");
+    hex::encode(buf)
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SearchArgs {
+    /// A GraphQL query against the catalog schema in the tool description.
+    pub query: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct DecideArgs {
+    pub id: String,
+    /// approve or reject
+    pub decision: String,
+}
+
+/// Give either `code` or `script`.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ExecuteArgs {
+    /// A JavaScript function expression, e.g. `async () => { return 1 }`. Its return value must be JSON-serializable.
+    pub code: Option<String>,
+    /// Name of a saved script to run instead of code (see `{ scripts { name signature } }` in search).
+    pub script: Option<String>,
+    /// Arguments for the saved script.
+    pub args: Option<Value>,
+}
+
+fn failed(error: String) -> CallToolResponse {
+    CallToolResponse::Complete(CallToolResult::structured(json!({"result": null, "error": error, "logs": []})))
+}
+
+#[tool_handler]
+impl ServerHandler for Composer {
+    fn get_info(&self) -> ServerConfig {
+        let caps: ServerCapabilities = serde_json::from_value(json!({
+            "tools": {},
+            "resources": {},
+            "extensions": {UI_EXTENSION: {"mimeTypes": [VIEW_MIME]}}
+        }))
+        .expect("valid capabilities");
+        ServerConfig::new(caps).with_server_info(Implementation::new("composer", env!("CARGO_PKG_VERSION")))
+    }
+
+    /// `search` and `execute` for everyone; the view's own tool only for clients that render
+    /// views; and each saved script marked `tool: true`.
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let can = |scope: &str| principal(&ctx).is_some_and(|p| p.can(scope));
+        let views = supports_views(&ctx);
+        let mut tools = Self::tool_router().list_all();
+        // Each caller sees only what it may use.
+        tools.retain(|t| match t.name.as_ref() {
+            "search" => can("search"),
+            "execute" => can("execute"),
+            "decide_proposal" => views && can("approve"),
+            _ => true,
+        });
+        let scripts = if can("execute") { scripts::load(&self.scripts_dir).0 } else { vec![] };
+        for s in scripts.into_iter().filter(|s| s.tool && s.enabled) {
+            let schema = s.input_schema().as_object().cloned().unwrap_or_default();
+            let description = format!("{} (saved script)", s.description.trim());
+            tools.push(Tool::new(s.name, description, Arc::new(schema)).with_meta(ui_meta(false)));
+        }
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let exposed = !Self::tool_router().has_route(&request.name)
+            && scripts::load(&self.scripts_dir).0.iter().any(|s| s.tool && s.enabled && s.name == request.name);
+        if !exposed {
+            return Self::tool_router().call(ToolCallContext::new(self, request, ctx)).await;
+        }
+        if let Err(e) = require(&ctx, "execute") {
+            return Ok(failed(e));
+        }
+        let name = request.name.to_string();
+        let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
+        Ok(match self.script_call(&name, &args) {
+            Ok((code, allowed)) => {
+                self.run_code(ctx, code, Some((name, allowed)), request.request_state, request.input_responses).await
+            }
+            Err(e) => failed(e),
+        })
+    }
+
+    async fn list_resources(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult::default())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        if request.uri != VIEW_URI {
+            return Err(ErrorData::resource_not_found(format!("no resource {}", request.uri), None));
+        }
+        let result: ReadResourceResult = serde_json::from_value(json!({
+            "contents": [{"uri": VIEW_URI, "mimeType": VIEW_MIME, "text": VIEW_HTML, "_meta": {"ui": {"prefersBorder": true}}}]
+        }))
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(result.into())
+    }
+}
+
+#[tool_router]
+impl Composer {
+    #[tool(description = catalog::SEARCH_DESCRIPTION)]
+    async fn search(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(SearchArgs { query }): Parameters<SearchArgs>,
+    ) -> String {
+        if let Err(e) = require(&ctx, "search") {
+            return json!({"data": null, "errors": [{"message": e}]}).to_string();
+        }
+        // GraphQL response: {data, errors?}. Errors are returned to the agent, not raised.
+        serde_json::to_string(&self.catalog.execute(query).await).unwrap_or_else(|e| e.to_string())
+    }
+
+    /// Called by the approvals view only (visibility: app). It is the same approval path as
+    /// `composer approve`, so it exists only when chat approvals are switched on.
+    #[tool(description = "Approve or reject a pending write from the approvals view.", meta = ui_meta(true))]
+    async fn decide_proposal(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(DecideArgs { id, decision }): Parameters<DecideArgs>,
+    ) -> CallToolResponse {
+        let body = if let Err(e) = require(&ctx, "approve") {
+            json!({"status": "failed", "error": e})
+        } else if !self.host_approvals {
+            json!({"status": "failed", "error": "approvals in the chat client are off; use `composer approve`"})
+        } else {
+            match decision.as_str() {
+                "approve" => match self.registry.approve(&id).await {
+                    Ok(v) => json!({"status": "done", "result": v}),
+                    Err(e) => json!({"status": "failed", "error": e}),
+                },
+                "reject" => match self.registry.approvals.reject(&id) {
+                    Ok(()) => json!({"status": "rejected"}),
+                    Err(e) => json!({"status": "failed", "error": e}),
+                },
+                _ => json!({"status": "failed", "error": "decision must be approve or reject"}),
+            }
+        };
+        CallToolResponse::Complete(CallToolResult::structured(body))
+    }
+
+    #[tool(meta = ui_meta(false), description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. To show a view instead of text, return `ui.table(rows, {title, columns})`, `ui.list(items, {title})`, `ui.choices(question, options)` (the human clicks one; it arrives as their next message) or `ui.approvals()`. Returns {result, error, logs}.")]
+    async fn execute(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(ExecuteArgs { code, script, args }): Parameters<ExecuteArgs>,
+        RequestState(state): RequestState,
+        InputResponses(responses): InputResponses,
+    ) -> CallToolResponse {
+        if let Err(e) = require(&ctx, "execute") {
+            return failed(e);
+        }
+        let (code, script) = match (code, script) {
+            (Some(code), None) => (code, None),
+            (None, Some(name)) => match self.script_call(&name, args.as_ref().unwrap_or(&Value::Null)) {
+                Ok((code, allowed)) => (code, Some((name, allowed))),
+                Err(e) => return failed(e),
+            },
+            // A retried call resumes by its state; its arguments are not run again.
+            _ if state.is_some() => (String::new(), None),
+            _ => return failed("give either `code` or `script`".into()),
+        };
+        self.run_code(ctx, code, script, state, responses).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Question, input_request, retry_answer, shape};
+
+    #[test]
+    fn results_are_shaped_before_the_model_sees_them() {
+        let many: Vec<_> = (0..120).map(|i| json!({"id": i})).collect();
+        let out = shape(json!(many)).unwrap();
+        assert_eq!(
+            (out["count"].clone(), out["truncated"].clone(), out["items"].as_array().unwrap().len()),
+            (json!(120), json!(true), 50)
+        );
+        assert_eq!(shape(json!([1, 2, 3])).unwrap(), json!([1, 2, 3]));
+        let huge = json!({"body": "x".repeat(300 * 1024)});
+        assert!(shape(huge).unwrap_err().contains("over the 256 KB limit"));
+        // Views go to the human, not the model.
+        let view = json!({"$view": {"type": "table", "rows": vec![json!({"body": "x".repeat(1024)}); 300]}});
+        assert!(shape(view).is_ok());
+    }
+
+    #[test]
+    fn input_requests_are_form_elicitations() {
+        let q = Question {
+            message: "Archive?".into(),
+            schema: json!({"type": "object", "properties": {"confirm": {"type": "boolean"}}}),
+        };
+        let wire = serde_json::to_value(input_request(&q)).unwrap();
+        assert_eq!(wire["method"], "elicitation/create");
+        assert_eq!(wire["params"]["mode"], "form");
+        assert_eq!(wire["params"]["requestedSchema"]["properties"]["confirm"]["type"], "boolean");
+    }
+
+    #[test]
+    fn retry_answers_default_to_cancel() {
+        let responses =
+            [("question".to_string(), json!({"action": "accept", "content": {"confirm": true}}))].into_iter().collect();
+        let a = retry_answer(Some(&responses));
+        assert_eq!((a.action.as_str(), a.content), ("accept", Some(json!({"confirm": true}))));
+        assert_eq!(retry_answer(None).action, "cancel");
+    }
+}
+
+/// The whole path over the wire: snippet question, write proposal, approval in chat, for both
+/// ways a client can answer (a server request, or a retried call).
+#[cfg(test)]
+mod wire {
+    use std::sync::Arc;
+
+    use rmcp::{
+        ClientHandler, ErrorData, RoleClient,
+        model::{
+            CallToolRequestParams, ClientConfig, ElicitRequestParams, ElicitResult, ElicitationAction, ProtocolVersion,
+        },
+        service::{ClientLifecycleMode, ClientServiceExt, RequestContext, ServiceExt},
+        transport::{
+            StreamableHttpClientTransport, StreamableHttpService,
+            streamable_http_server::{StreamableHttpServerConfig, session::local::LocalSessionManager},
+        },
+    };
+    use serde_json::{Value, json};
+
+    use super::{Composer, PausedRuns, catalog};
+    use crate::{registry::Registry, telemetry::RunLog};
+
+    #[derive(Clone)]
+    struct Human {
+        protocol: ProtocolVersion,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+        views: bool,
+        answers: bool,
+    }
+
+    impl ClientHandler for Human {
+        fn get_info(&self) -> ClientConfig {
+            let mut info = ClientConfig::default();
+            info.protocol_version = self.protocol.clone();
+            if self.answers {
+                info.capabilities.elicitation = Some(Default::default());
+            }
+            if self.views {
+                info.capabilities.extensions = serde_json::from_value(
+                    json!({"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}),
+                )
+                .unwrap();
+            }
+            info
+        }
+
+        async fn create_elicitation(
+            &self,
+            request: ElicitRequestParams,
+            _: RequestContext<RoleClient>,
+        ) -> Result<ElicitResult, ErrorData> {
+            let ElicitRequestParams::FormElicitationParams { message, .. } = request else { unreachable!() };
+            self.asked.lock().unwrap().push(message.lines().next().unwrap_or("").to_string());
+            let content = if message.starts_with("Composer approval") {
+                json!({"decision": "approve"})
+            } else {
+                json!({"choice": "b"})
+            };
+            let mut r = ElicitResult::new(ElicitationAction::Accept);
+            r.content = Some(content);
+            Ok(r)
+        }
+    }
+
+    async fn server() -> String {
+        server_with_log().await.0
+    }
+
+    async fn server_with_log() -> (String, std::path::PathBuf) {
+        server_as(&["search", "execute", "approve"]).await
+    }
+
+    /// A Composer whose every request is authenticated as a caller holding `scopes`.
+    async fn server_as(scopes: &[&str]) -> (String, std::path::PathBuf) {
+        let principal = crate::auth::Principal {
+            name: "token:test".into(),
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+        };
+        let dir = std::env::temp_dir().join(format!("composer-wire-{}-{}", std::process::id(), rand_suffix()));
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(
+            dir.join("notes/manifest.yaml"),
+            "name: notes\nupstream:\n  cli:\n    - name: add_note\n      argv: [/bin/echo, '{\"added\": \"{text}\"}']\n      params: { text: {} }\nrisk: { add_note: write-soft }\n",
+        )
+        .unwrap();
+        let unpinned = Registry::read(&dir).unwrap();
+        let tools = unpinned.entries[0].discover().await.unwrap();
+        crate::registry::write_pins(&unpinned.entries[0], &tools).unwrap();
+
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(
+            dir.join("scripts/shout.yaml"),
+            "name: shout\ndescription: Adds a note in capitals.\ntool: true\nparams:\n  text: {}\ncode: |\n  async ({ text }) => ({ shouted: text.toUpperCase() })\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/count.yaml"),
+            "name: count\ndescription: Counts to n.\nparams:\n  n: { type: integer }\ncode: |\n  async ({ n }) => Array.from({ length: n }, (_, i) => i + 1)\n",
+        )
+        .unwrap();
+
+        for (file, text) in [
+            (
+                "addnote.yaml",
+                "name: addnote\ndescription: Adds a note.\nuses:\n  notes: { tools: [add_note] }\nparams:\n  text: {}\ncode: |\n  async ({ text }) => await notes.add_note({ text })\n",
+            ),
+            (
+                "sneaky.yaml",
+                "name: sneaky\ndescription: Writes without declaring it.\ncode: |\n  async () => await notes.add_note({ text: 'x' })\n",
+            ),
+            (
+                "pinned.yaml",
+                "name: pinned\ndescription: Needs notes 1.x.\nuses:\n  notes: { version: '1', tools: [add_note] }\ncode: |\n  async () => 1\n",
+            ),
+            ("off.yaml", "name: off\ndescription: Switched off.\nenabled: false\ncode: |\n  async () => 1\n"),
+        ] {
+            std::fs::write(dir.join("scripts").join(file), text).unwrap();
+        }
+
+        let registry = Arc::new(Registry::load(&dir).await.unwrap());
+        let catalog = catalog::schema(registry.clone(), dir.join("scripts"), dir.join("runs.jsonl"));
+        let run_log = Arc::new(RunLog::new(dir.join("runs.jsonl")));
+        let paused = Arc::new(PausedRuns::default());
+        let scripts_dir = dir.join("scripts");
+        let mcp = StreamableHttpService::new(
+            move || {
+                let launcher = Arc::new(crate::sandbox::Launcher::for_tests());
+                Ok(Composer::new(
+                    run_log.clone(),
+                    catalog.clone(),
+                    registry.clone(),
+                    paused.clone(),
+                    true,
+                    scripts_dir.clone(),
+                    launcher,
+                ))
+            },
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().nest_service("/mcp", mcp).layer(axum::middleware::from_fn(
+            move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                req.extensions_mut().insert(principal.clone());
+                next.run(req)
+            },
+        ));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/mcp"), dir.join("runs.jsonl"))
+    }
+
+    fn rand_suffix() -> u128 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    }
+
+    type Client = rmcp::service::RunningService<RoleClient, Human>;
+    type Asked = Arc<std::sync::Mutex<Vec<String>>>;
+
+    async fn connect(url: String, protocol: ProtocolVersion, views: bool) -> (Client, Asked) {
+        connect_with(url, protocol, views, true).await
+    }
+
+    async fn connect_with(url: String, protocol: ProtocolVersion, views: bool, answers: bool) -> (Client, Asked) {
+        let human = Human { protocol: protocol.clone(), asked: Default::default(), views, answers };
+        let asked = human.asked.clone();
+        let transport = StreamableHttpClientTransport::from_uri(url);
+        let client = if protocol.has_initialize() {
+            human.serve(transport).await.unwrap()
+        } else {
+            let lifecycle = ClientLifecycleMode::Discover { preferred_versions: vec![protocol] };
+            human.serve_with_lifecycle(transport, lifecycle).await.unwrap()
+        };
+        (client, asked)
+    }
+
+    async fn execute(client: &Client, code: &str) -> Value {
+        let res = client
+            .call_tool(
+                CallToolRequestParams::new("execute")
+                    .with_arguments(json!({"code": code}).as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        res.structured_content.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn views_are_offered_only_to_clients_that_render_them() {
+        for protocol in [ProtocolVersion::LATEST, ProtocolVersion::V_2025_11_25] {
+            let url = server().await;
+            let (plain, _) = connect(url.clone(), protocol.clone(), false).await;
+            let mut names: Vec<String> =
+                plain.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
+            names.sort();
+            // `shout` opted in with `tool: true`; `count` did not.
+            assert_eq!(names, ["execute", "search", "shout"], "{protocol:?}");
+
+            let (apps, _) = connect(url, protocol.clone(), true).await;
+            let tools = apps.list_all_tools().await.unwrap();
+            assert!(tools.iter().any(|t| t.name == "shout"));
+            let decide = tools.iter().find(|t| t.name == "decide_proposal").expect("app tool listed");
+            let meta = serde_json::to_value(&decide.meta).unwrap();
+            assert_eq!(meta["ui"]["visibility"], json!(["app"]));
+            let exec = tools.iter().find(|t| t.name == "execute").unwrap();
+            assert_eq!(serde_json::to_value(&exec.meta).unwrap()["ui"]["resourceUri"], super::VIEW_URI);
+
+            let page = apps.read_resource(rmcp::model::ReadResourceRequestParams::new(super::VIEW_URI)).await.unwrap();
+            let page = serde_json::to_value(&page).unwrap();
+            assert_eq!(page["contents"][0]["mimeType"], "text/html;profile=mcp-app");
+            assert!(page["contents"][0]["text"].as_str().unwrap().contains("ui/initialize"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approvals_view_shows_the_live_queue_and_its_button_approves() {
+        let url = server().await;
+        let (apps, _) = connect(url.clone(), ProtocolVersion::LATEST, true).await;
+        // A client that cannot be asked leaves the write pending.
+        let (quiet, _) = connect_with(url, ProtocolVersion::LATEST, false, false).await;
+        let pending = execute(&quiet, r#"async () => (await notes.add_note({ text: "hi" }))"#).await;
+        let id = pending["result"]["proposalId"].as_str().unwrap().to_string();
+
+        let view = execute(&apps, "() => ui.approvals()").await;
+        let queue = &view["result"]["$view"]["proposals"];
+        assert_eq!(queue[0]["id"], json!(id));
+        assert_eq!(queue[0]["tool"], "notes.add_note");
+
+        let res = apps
+            .call_tool(
+                CallToolRequestParams::new("decide_proposal")
+                    .with_arguments(json!({"id": id, "decision": "approve"}).as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.structured_content.unwrap(), json!({"status": "done", "result": {"added": "hi"}}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_scripts_run_by_name_with_checked_arguments() {
+        let url = server().await;
+        let (client, _) = connect(url, ProtocolVersion::LATEST, false).await;
+        let call =
+            |args: Value| CallToolRequestParams::new("execute").with_arguments(args.as_object().unwrap().clone());
+
+        let out = client.call_tool(call(json!({"script": "count", "args": {"n": 3}}))).await.unwrap();
+        assert_eq!(out.structured_content.unwrap()["result"], json!([1, 2, 3]));
+
+        let out = client.call_tool(call(json!({"script": "count", "args": {"n": "3"}}))).await.unwrap();
+        assert_eq!(out.structured_content.unwrap()["error"], "count: n must be a integer");
+        let out = client.call_tool(call(json!({"script": "nope"}))).await.unwrap();
+        let err = out.structured_content.unwrap()["error"].as_str().unwrap().to_string();
+        assert!(err.contains("saved scripts: ") && err.contains("count") && !err.contains("off"), "{err}");
+        let out = client.call_tool(call(json!({}))).await.unwrap();
+        assert_eq!(out.structured_content.unwrap()["error"], "give either `code` or `script`");
+
+        // Snippets compose scripts, and an opted-in script is its own tool.
+        let out = execute(&client, r#"async () => (await scripts.count({ n: 4 })).length"#).await;
+        assert_eq!(out["result"], json!(4));
+        let res = client
+            .call_tool(
+                CallToolRequestParams::new("shout").with_arguments(json!({"text": "hi"}).as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.structured_content.unwrap()["result"], json!({"shouted": "HI"}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn table_views_carry_their_rows() {
+        let url = server().await;
+        let (apps, _) = connect(url, ProtocolVersion::LATEST, true).await;
+        let out = execute(&apps, r#"() => ui.table([{ subject: "Grades", from: "dean" }, { subject: "Lunch", extra: 1 }], { title: "Inbox" })"#).await;
+        assert_eq!(out["result"]["$view"]["columns"], json!(["subject", "from", "extra"]));
+        assert_eq!(out["result"]["$view"]["title"], "Inbox");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scopes_decide_what_a_caller_sees_and_may_do() {
+        let (url, _) = server_as(&["search"]).await;
+        let (client, _) = connect(url, ProtocolVersion::LATEST, true).await;
+        let names: Vec<String> = client.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names, ["search"]);
+        assert_eq!(execute(&client, "() => 1").await["error"], "token:test lacks the execute scope");
+
+        // Without approve, a write is never offered for approval in chat, though this client would answer.
+        let (url, log) = server_as(&["search", "execute"]).await;
+        let (client, asked) = connect(url, ProtocolVersion::LATEST, false).await;
+        let out = execute(&client, r#"async () => await notes.add_note({ text: "x" })"#).await;
+        assert_eq!(out["result"]["status"], "pending", "{out}");
+        assert!(asked.lock().unwrap().is_empty());
+        assert_eq!(crate::telemetry::stats(&log, 1)["clients"]["token:test"]["count"], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scripts_call_only_what_they_declare_and_can_be_switched_off() {
+        let (url, log) = server_with_log().await;
+        // Cannot be asked, so writes stay pending instead of being approved in chat.
+        let (client, _) = connect_with(url, ProtocolVersion::LATEST, false, false).await;
+        let run = |name: &str, args: Value| {
+            let req = CallToolRequestParams::new("execute")
+                .with_arguments(json!({"script": name, "args": args}).as_object().unwrap().clone());
+            let c = &client;
+            async move { c.call_tool(req).await.unwrap().structured_content.unwrap() }
+        };
+        // Declared: the write is allowed to reach the gate (and waits, since this client cannot be asked).
+        let out = run("addnote", json!({"text": "hi"})).await;
+        assert_eq!(out["result"]["status"], "pending", "{out}");
+        // Undeclared: refused before the gate.
+        assert_eq!(run("sneaky", json!({})).await["error"], "denied: notes.add_note is not in this script's uses");
+        // The CLI upstream reports no version, so a version pin cannot be satisfied.
+        assert_eq!(run("pinned", json!({})).await["error"], "pinned: needs notes 1, but notes reports no version");
+        assert_eq!(run("off", json!({})).await["error"], "script off is disabled");
+
+        let s = crate::telemetry::stats(&log, 1);
+        assert_eq!(s["tools"]["notes.add_note"]["outcomes"], json!({"denied": 1, "pending": 1}));
+        assert_eq!(s["scripts"]["addnote"]["count"], 1);
+    }
+
+    async fn run_as(protocol: ProtocolVersion) -> (Value, Vec<String>) {
+        let url = server().await;
+        let (client, asked) = connect(url, protocol, false).await;
+        let code = r#"async () => { const c = await ui.choose("Pick one", ["a", "b"]); const r = await notes.add_note({ text: c }); return { c, r }; }"#;
+        let res = client
+            .call_tool(
+                CallToolRequestParams::new("execute")
+                    .with_arguments(json!({"code": code}).as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        let asked = asked.lock().unwrap().clone();
+        (res.structured_content.unwrap(), asked)
+    }
+
+    /// An upstream that asks its own question before answering, like Gmail before a sensitive action.
+    #[derive(Clone)]
+    struct AskingUpstream;
+
+    #[rmcp::tool_router(server_handler)]
+    impl AskingUpstream {
+        #[rmcp::tool(description = "Asks the human before answering")]
+        async fn guarded(&self, peer: rmcp::Peer<rmcp::RoleServer>) -> String {
+            let params = serde_json::from_value(json!({
+                "mode": "form", "message": "Really read the vault?",
+                "requestedSchema": {"type": "object", "properties": {"choice": {"type": "string", "enum": ["a", "b"]}}}
+            }))
+            .unwrap();
+            match peer.create_elicitation(params).await {
+                Ok(r) => format!("{:?}:{}", r.action, r.content.unwrap_or_default()),
+                Err(e) => format!("error:{e}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upstream_questions_reach_the_human_labelled_with_their_source() {
+        let up = StreamableHttpService::new(
+            || Ok(AskingUpstream),
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, axum::Router::new().nest_service("/mcp", up)).await.unwrap() });
+
+        let dir = std::env::temp_dir().join(format!("composer-upq-{}", rand_suffix()));
+        std::fs::create_dir_all(dir.join("vault")).unwrap();
+        std::fs::write(
+            dir.join("vault/manifest.yaml"),
+            format!("name: vault\nupstream: {{ url: \"http://{up_addr}/mcp\" }}\nrisk: {{ guarded: read }}\n"),
+        )
+        .unwrap();
+        let unpinned = Registry::read(&dir).unwrap();
+        let tools = unpinned.entries[0].discover().await.unwrap();
+        crate::registry::write_pins(&unpinned.entries[0], &tools).unwrap();
+        let registry = Arc::new(Registry::load(&dir).await.unwrap());
+
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let ask: Arc<crate::runtime::AskFn> = Arc::new(move |q: crate::runtime::Question| {
+            seen.lock().unwrap().push(q.message);
+            crate::runtime::Answer { action: "accept".into(), content: Some(json!({"choice": "b"})) }
+        });
+        let out = registry.call("vault", "guarded", json!({}), Some(ask)).await.unwrap();
+        assert_eq!(out, json!("Accept:{\"choice\":\"b\"}"));
+        assert_eq!(*asked.lock().unwrap(), ["vault asks: Really read the vault?"]);
+
+        // With nobody to ask, the upstream gets a decline instead of hanging.
+        let out = registry.call("vault", "guarded", json!({}), None).await.unwrap();
+        assert_eq!(out, json!("Decline:null"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retry_style_client_answers_and_approves() {
+        let (out, asked) = run_as(ProtocolVersion::LATEST).await;
+        assert_eq!(out["result"], json!({"c": "b", "r": {"added": "b"}}), "{out}");
+        assert_eq!(asked, ["The agent asks: Pick one", "Composer approval: run notes.add_note with these arguments?"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn request_style_client_answers_and_approves() {
+        let (out, asked) = run_as(ProtocolVersion::V_2025_11_25).await;
+        assert_eq!(out["result"], json!({"c": "b", "r": {"added": "b"}}), "{out}");
+        assert_eq!(asked.len(), 2);
+    }
+}

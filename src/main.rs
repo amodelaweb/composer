@@ -1,0 +1,423 @@
+mod auth;
+mod dts;
+mod lint;
+mod policy;
+mod registry;
+mod runtime;
+mod sandbox;
+mod scripts;
+mod server;
+mod telemetry;
+
+use std::{path::PathBuf, sync::Arc};
+
+use anyhow::{Context as _, bail};
+use axum::{
+    extract::{Request, State},
+    http::{
+        StatusCode,
+        header::{AUTHORIZATION, WWW_AUTHENTICATE},
+    },
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
+
+const USAGE: &str = "usage:
+  composer                              serve MCP on COMPOSER_ADDR (needs COMPOSER_DEV_TOKEN, COMPOSER_APPROVER_TOKEN)
+  composer proposals                    list writes waiting for approval
+  composer approve <id>                 show a proposal, confirm, and run it
+  composer reject <id>                  reject a proposal
+  composer add [name | path | git-url[#subdir]]   install a plugin (no argument lists official ones)
+  composer lint [script...] [--no-typecheck]      check saved scripts against what is connected, and typecheck them
+  composer scripts [list | enable <name>|--all | disable <name>|--all]
+  composer stats [--days N]                       usage of tools and scripts from the run log (default 7 days)
+  composer token create <name> --scopes a,b      mint a static token (search, execute, approve) for auth.yaml
+  composer pin [plugin...]              record current tool definitions in plugins/<name>/pins.json
+  composer login <plugin> <client.json> run the OAuth login for a plugin and store its refresh token";
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // The executor child: no logging setup, no config, just the job on stdin.
+    if std::env::args().nth(1).as_deref() == Some("sandbox") {
+        sandbox::child_main();
+        return Ok(());
+    }
+    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
+    let plugins = PathBuf::from(std::env::var("COMPOSER_PLUGINS").unwrap_or_else(|_| "plugins".into()));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => serve(&plugins).await,
+        Some("add") if args.len() == 1 => {
+            registry::install::list_official();
+            Ok(())
+        }
+        Some("add") if args.len() == 2 => registry::install::add(&plugins, &args[1]).await,
+        Some("pin") => pin(&plugins, &args[1..]).await,
+        Some("token") => match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["token", "create", name, "--scopes", list] => {
+                let scopes: Vec<String> = list.split(',').map(|s| s.trim().to_string()).collect();
+                let (token, entry) = auth::new_token(name, &scopes)?;
+                println!("Token (shown once; give it to the client):\n\n  {token}\n");
+                println!("Add under `tokens:` in {}:\n\n{entry}", auth_path(&plugins).display());
+                Ok(())
+            }
+            _ => bail!("{USAGE}"),
+        },
+        Some("lint") => lint_scripts(&plugins, &args[1..]).await,
+        Some("stats") => {
+            let days = match args.get(1).map(String::as_str) {
+                Some("--days") => args.get(2).and_then(|d| d.parse().ok()).context("--days takes a number")?,
+                None => 7,
+                Some(_) => bail!("{USAGE}"),
+            };
+            let log = std::env::var("COMPOSER_RUN_LOG").unwrap_or_else(|_| "runs.jsonl".into());
+            println!("{}", serde_json::to_string_pretty(&telemetry::stats(log.as_ref(), days))?);
+            Ok(())
+        }
+        Some("scripts") => manage_scripts(&plugins, &args[1..]),
+        Some("login") if args.len() == 3 => login(&plugins, &args[1], &args[2]).await,
+        Some("proposals") if args.len() == 1 => proposals().await,
+        Some("approve") if args.len() == 2 => decide_proposal(&args[1], true).await,
+        Some("reject") if args.len() == 2 => decide_proposal(&args[1], false).await,
+        _ => bail!("{USAGE}"),
+    }
+}
+
+async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
+    // Static tokens and OIDC providers from auth.yaml; the two env tokens still work as the
+    // `dev` (search, execute) and `approver` (approve) entries.
+    let auth = Arc::new(auth::Auth::load(
+        &auth_path(plugins),
+        std::env::var("COMPOSER_DEV_TOKEN").ok(),
+        std::env::var("COMPOSER_APPROVER_TOKEN").ok(),
+    )?);
+    let addr = std::env::var("COMPOSER_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
+    let log_path = std::env::var("COMPOSER_RUN_LOG").unwrap_or_else(|_| "runs.jsonl".into());
+
+    let registry = Arc::new(registry::Registry::load(plugins).await?);
+    let scripts_dir = scripts_dir(plugins);
+    let catalog = server::catalog::schema(registry.clone(), scripts_dir.clone(), PathBuf::from(&log_path));
+    let approvals = axum::Router::new()
+        .route("/approvals", axum::routing::get(list_pending))
+        .route("/approvals/{id}", axum::routing::get(show_proposal))
+        .route("/approvals/{id}/approve", axum::routing::post(approve))
+        .route("/approvals/{id}/reject", axum::routing::post(reject))
+        .with_state(registry.clone())
+        .layer(middleware::from_fn_with_state((auth.clone(), &["approve"][..]), authenticate));
+    let run_log = Arc::new(telemetry::RunLog::new(log_path.into()));
+    let mcp_catalog = catalog.clone();
+    let paused = Arc::new(server::PausedRuns::default());
+    // Opt-in, and only for callers with the approve scope: approval prompts in the chat client
+    // trust that host to show them to a human.
+    let host_approvals = std::env::var("COMPOSER_HOST_APPROVALS").is_ok_and(|v| v == "1");
+    let mcp_registry = registry.clone();
+    let launcher = Arc::new(sandbox::Launcher::current()?);
+    let mcp = StreamableHttpService::new(
+        move || {
+            Ok(server::Composer::new(
+                run_log.clone(),
+                mcp_catalog.clone(),
+                mcp_registry.clone(),
+                paused.clone(),
+                host_approvals,
+                scripts_dir.clone(),
+                launcher.clone(),
+            ))
+        },
+        LocalSessionManager::default().into(),
+        // Behind a reverse proxy, requests carry the public host named by `resource`.
+        StreamableHttpServerConfig::default().with_allowed_hosts(auth.allowed_hosts()),
+    );
+    let mcp = axum::Router::new()
+        .nest_service("/mcp", mcp)
+        // Every scope may connect; each tool checks the one it needs.
+        .layer(middleware::from_fn_with_state((auth.clone(), &["search", "execute", "approve"][..]), authenticate));
+    let graphql = axum::Router::new()
+        // Same catalog for the dashboard and humans: POST {"query": "..."}.
+        .route("/graphql", axum::routing::post(graphql))
+        .with_state(catalog)
+        .layer(middleware::from_fn_with_state((auth.clone(), &["search"][..]), authenticate));
+    let metadata = auth.metadata();
+    let well_known = axum::Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            axum::routing::get({
+                let m = metadata.clone();
+                move || async move { axum::Json(m) }
+            }),
+        )
+        // RFC 9728 path-suffixed form for the `/mcp` resource.
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            axum::routing::get(move || async move { axum::Json(metadata) }),
+        );
+    let app = mcp.merge(graphql).merge(approvals).merge(well_known);
+
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!("composer listening on http://{addr}/mcp");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// Saved scripts live beside the plugins, in the same private repo.
+fn scripts_dir(plugins: &std::path::Path) -> PathBuf {
+    std::env::var("COMPOSER_SCRIPTS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("scripts"))
+}
+
+async fn lint_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
+    let typecheck = !args.iter().any(|a| a == "--no-typecheck");
+    let only: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
+    let registry = registry::Registry::load(plugins).await?;
+    let report = lint::lint(&registry, &scripts_dir(plugins), &only, typecheck);
+    if report.is_empty() {
+        println!("no scripts in {}", scripts_dir(plugins).display());
+    }
+    let mut errors = 0;
+    for (name, problems) in &report {
+        if problems.is_empty() {
+            println!("ok    {name}");
+            continue;
+        }
+        for p in problems {
+            let tag = if p.level == lint::Level::Error { "error" } else { "warn " };
+            errors += usize::from(p.level == lint::Level::Error);
+            println!("{tag} {name}: {}", p.message);
+        }
+    }
+    if errors > 0 {
+        bail!("{errors} error(s)");
+    }
+    Ok(())
+}
+
+fn manage_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
+    let dir = scripts_dir(plugins);
+    let (all, errors) = scripts::load(&dir);
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] | ["list"] => {
+            for s in &all {
+                let state = if s.enabled { "enabled " } else { "disabled" };
+                let tool = if s.tool { " (also an MCP tool)" } else { "" };
+                let uses: Vec<String> =
+                    s.uses.iter().map(|(p, u)| format!("{p} {}", u.version.as_deref().unwrap_or("*"))).collect();
+                println!(
+                    "{state} {:16} {}{tool}  uses: {}",
+                    s.name,
+                    s.description.trim(),
+                    if uses.is_empty() { "-".into() } else { uses.join(", ") }
+                );
+            }
+            errors.iter().for_each(|e| println!("broken   {e}"));
+            Ok(())
+        }
+        [verb @ ("enable" | "disable"), target] => {
+            let on = *verb == "enable";
+            let names: Vec<&str> =
+                if *target == "--all" { all.iter().map(|s| s.name.as_str()).collect() } else { vec![*target] };
+            for name in names {
+                set_enabled(&dir, name, on)?;
+                println!("{name}: {verb}d");
+            }
+            Ok(())
+        }
+        _ => bail!("{USAGE}"),
+    }
+}
+
+/// Rewrites only the top-level `enabled:` line of the script's file, keeping the rest as written.
+fn set_enabled(dir: &std::path::Path, name: &str, on: bool) -> anyhow::Result<()> {
+    for item in std::fs::read_dir(dir)? {
+        let path = item?.path();
+        if path.extension().is_none_or(|e| e != "yaml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let Ok(script) = serde_norway::from_str::<scripts::Script>(&text) else { continue };
+        if script.name != name {
+            continue;
+        }
+        let line = format!("enabled: {on}");
+        let mut found = false;
+        let mut out: Vec<String> = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("enabled:") {
+                    found = true;
+                    line.clone()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        if !found {
+            out.insert(1, line);
+        }
+        std::fs::write(&path, out.join("\n") + "\n")?;
+        return Ok(());
+    }
+    bail!("no script {name} in {}", dir.display())
+}
+
+/// Pinning is the review step: the diff of pins.json in git is what gets approved.
+async fn pin(plugins: &std::path::Path, only: &[String]) -> anyhow::Result<()> {
+    let registry = registry::Registry::load(plugins).await?;
+    for e in registry.entries.iter().filter(|e| only.is_empty() || only.contains(&e.name)) {
+        let tools = match e.snapshot() {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("{}: not pinned, upstream unavailable: {err}", e.name);
+                continue;
+            }
+        };
+        registry::write_pins(e, &tools)?;
+    }
+    Ok(())
+}
+
+async fn login(plugins: &std::path::Path, name: &str, client_file: &str) -> anyhow::Result<()> {
+    let manifests = registry::Registry::read(plugins)?;
+    let entry = manifests.entries.iter().find(|e| e.name == name).with_context(|| format!("no plugin {name}"))?;
+    let spec = entry.oauth_spec().with_context(|| format!("{name} has no oauth section"))?;
+    let path = registry::oauth::login(spec, client_file.as_ref()).await?;
+    println!("{name}: refresh token stored at {}", path.display());
+    Ok(())
+}
+
+type Reg = State<Arc<registry::Registry>>;
+type Reply = (StatusCode, axum::Json<serde_json::Value>);
+
+async fn list_pending(State(r): Reg) -> axum::Json<Vec<policy::approvals::Proposal>> {
+    axum::Json(r.approvals.list(Some("pending")))
+}
+
+async fn show_proposal(State(r): Reg, axum::extract::Path(id): axum::extract::Path<String>) -> Reply {
+    match r.approvals.get(&id) {
+        Some(p) => (StatusCode::OK, axum::Json(serde_json::to_value(p).unwrap_or_default())),
+        None => (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": format!("no proposal {id}")}))),
+    }
+}
+
+async fn approve(State(r): Reg, axum::extract::Path(id): axum::extract::Path<String>) -> Reply {
+    match r.approve(&id).await {
+        Ok(v) => (StatusCode::OK, axum::Json(serde_json::json!({"status": "done", "result": v}))),
+        Err(e) => (StatusCode::CONFLICT, axum::Json(serde_json::json!({"status": "failed", "error": e}))),
+    }
+}
+
+async fn reject(State(r): Reg, axum::extract::Path(id): axum::extract::Path<String>) -> Reply {
+    match r.approvals.reject(&id) {
+        Ok(()) => (StatusCode::OK, axum::Json(serde_json::json!({"status": "rejected"}))),
+        Err(e) => (StatusCode::CONFLICT, axum::Json(serde_json::json!({"error": e}))),
+    }
+}
+
+/// CLI side of the approval endpoints, talking to the running server.
+fn approver_client() -> anyhow::Result<(reqwest::Client, String, String)> {
+    let token = std::env::var("COMPOSER_APPROVER_TOKEN").context("set COMPOSER_APPROVER_TOKEN")?;
+    let addr = std::env::var("COMPOSER_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
+    Ok((reqwest::Client::new(), format!("http://{addr}/approvals"), format!("Bearer {token}")))
+}
+
+async fn proposals() -> anyhow::Result<()> {
+    let (http, base, auth) = approver_client()?;
+    let list: Vec<serde_json::Value> =
+        http.get(&base).header("authorization", auth).send().await?.error_for_status()?.json().await?;
+    if list.is_empty() {
+        println!("no pending proposals");
+    }
+    for p in list {
+        println!(
+            "{}  {}.{}  {}\n    {}",
+            p["id"].as_str().unwrap_or(""),
+            p["namespace"].as_str().unwrap_or(""),
+            p["tool"].as_str().unwrap_or(""),
+            p["reason"].as_str().unwrap_or(""),
+            p["args"]
+        );
+    }
+    Ok(())
+}
+
+async fn decide_proposal(id: &str, run: bool) -> anyhow::Result<()> {
+    let (http, base, auth) = approver_client()?;
+    let p: serde_json::Value = http
+        .get(format!("{base}/{id}"))
+        .header("authorization", &auth)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    println!(
+        "{}.{}  ({})",
+        p["namespace"].as_str().unwrap_or(""),
+        p["tool"].as_str().unwrap_or(""),
+        p["status"].as_str().unwrap_or("")
+    );
+    println!("{}", serde_json::to_string_pretty(&p["args"])?);
+    if p["status"] != "pending" {
+        bail!("proposal {id} is {}, not pending", p["status"].as_str().unwrap_or("unknown"));
+    }
+    if run {
+        eprint!("Run this exactly as shown? [y/N] ");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            println!("not approved");
+            return Ok(());
+        }
+    }
+    let verb = if run { "approve" } else { "reject" };
+    let res: serde_json::Value =
+        http.post(format!("{base}/{id}/{verb}")).header("authorization", &auth).send().await?.json().await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+async fn graphql(
+    State(catalog): State<server::catalog::CatalogSchema>,
+    axum::Json(req): axum::Json<async_graphql::Request>,
+) -> axum::Json<async_graphql::Response> {
+    axum::Json(catalog.execute(req).await)
+}
+
+/// Authenticates the bearer token, requires one of `scopes`, and hands the principal to the
+/// handler (rmcp passes request extensions through to tools).
+async fn authenticate(
+    State((auth, scopes)): State<(Arc<auth::Auth>, &'static [&'static str])>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let bearer = req.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    let principal = match bearer {
+        Some(b) => auth.authenticate(b.trim()).await,
+        None => Err("missing bearer token".into()),
+    };
+    match principal {
+        Ok(p) if scopes.iter().any(|s| p.can(s)) => {
+            req.extensions_mut().insert(p);
+            next.run(req).await
+        }
+        Ok(p) => {
+            let msg = format!("{} lacks scope {}", p.name, scopes.join(" or "));
+            (
+                StatusCode::FORBIDDEN,
+                [(WWW_AUTHENTICATE, format!(r#"Bearer error="insufficient_scope", scope="{}""#, scopes.join(" ")))],
+                msg,
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::info!("rejected request: {e}");
+            (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, auth.challenge())], "unauthorized").into_response()
+        }
+    }
+}
+
+/// Inbound auth config, in the private repo beside the plugins.
+fn auth_path(plugins: &std::path::Path) -> PathBuf {
+    std::env::var("COMPOSER_AUTH").map(PathBuf::from).unwrap_or_else(|_| plugins.join("auth.yaml"))
+}

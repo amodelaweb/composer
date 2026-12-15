@@ -1,0 +1,254 @@
+//! Run log: one JSON line per execute and per upstream call. Never stores code, arguments,
+//! results or logs, only their shape. `stats` turns it into usage numbers.
+
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// Rough tokens per byte of JSON or code, for estimates only.
+const BYTES_PER_TOKEN: f64 = 4.0;
+
+pub struct RunLog {
+    path: PathBuf,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+impl RunLog {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn append(&self, line: Value) {
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .and_then(|mut f| writeln!(f, "{line}"));
+        if let Err(e) = written {
+            tracing::error!("run log write failed: {e}");
+        }
+    }
+
+    /// One execute. `code` is what the agent sent: the snippet, or the script invocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        code: &str,
+        script: Option<&str>,
+        client: Option<&str>,
+        took: Duration,
+        ok: bool,
+        result_bytes: usize,
+        log_lines: usize,
+        calls: &[String],
+    ) {
+        self.append(json!({
+            "ts": now_ms(),
+            "tool": "execute",
+            "script": script,
+            "client": client,
+            "code_sha256": hex::encode(Sha256::digest(code.trim().as_bytes())),
+            "code_bytes": code.trim().len(),
+            "duration_ms": took.as_millis() as u64,
+            "ok": ok,
+            "result_bytes": result_bytes,
+            "log_lines": log_lines,
+            "calls": calls,
+        }));
+    }
+
+    /// One upstream call. Outcome: ok, pending (proposal made), denied or error.
+    pub fn record_call(&self, tool: &str, client: Option<&str>, outcome: &str, took: Duration, result_bytes: usize) {
+        self.append(json!({
+            "ts": now_ms(),
+            "type": "call",
+            "tool": tool,
+            "client": client,
+            "outcome": outcome,
+            "duration_ms": took.as_millis() as u64,
+            "result_bytes": result_bytes,
+        }));
+    }
+}
+
+#[derive(Default)]
+struct Agg {
+    count: u64,
+    ok: u64,
+    ms: Vec<u64>,
+    bytes: u64,
+    outcomes: BTreeMap<String, u64>,
+}
+
+impl Agg {
+    fn add(&mut self, ok: bool, ms: u64, bytes: u64) {
+        self.count += 1;
+        self.ok += u64::from(ok);
+        self.ms.push(ms);
+        self.bytes += bytes;
+    }
+
+    fn summary(&mut self) -> Value {
+        self.ms.sort_unstable();
+        let p = |q: f64| self.ms.get(((self.ms.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(0);
+        let mut v = json!({
+            "count": self.count,
+            "okRate": if self.count == 0 { 0.0 } else { round(self.ok as f64 / self.count as f64) },
+            "p50Ms": p(0.5),
+            "p95Ms": p(0.95),
+            "avgResultBytes": self.bytes.checked_div(self.count).unwrap_or(0),
+        });
+        if !self.outcomes.is_empty() {
+            v["outcomes"] = json!(self.outcomes);
+        }
+        v
+    }
+}
+
+fn round(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+/// Usage over the last `days`: runs, scripts versus raw code, per-tool calls, estimated tokens,
+/// and raw snippets that keep coming back (candidates to save as scripts).
+pub fn stats(path: &Path, days: u32) -> Value {
+    let since = now_ms().saturating_sub(u64::from(days) * 86_400_000);
+    let (mut runs, mut named, mut raw) = (Agg::default(), Agg::default(), Agg::default());
+    let mut scripts: BTreeMap<String, Agg> = BTreeMap::new();
+    let mut tools: BTreeMap<String, Agg> = BTreeMap::new();
+    let mut clients: BTreeMap<String, Agg> = BTreeMap::new();
+    let mut repeats: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let (mut in_bytes_named, mut in_bytes_raw) = (0u64, 0u64);
+
+    let lines = std::fs::File::open(path)
+        .map(|f| std::io::BufReader::new(f).lines().map_while(Result::ok).collect::<Vec<_>>())
+        .unwrap_or_default();
+    for line in lines {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if v["ts"].as_u64().unwrap_or(0) < since {
+            continue;
+        }
+        let (ms, bytes) = (v["duration_ms"].as_u64().unwrap_or(0), v["result_bytes"].as_u64().unwrap_or(0));
+        if v["type"] == "call" {
+            let outcome = v["outcome"].as_str().unwrap_or("error").to_string();
+            let agg = tools.entry(v["tool"].as_str().unwrap_or("?").to_string()).or_default();
+            agg.add(outcome == "ok", ms, bytes);
+            *agg.outcomes.entry(outcome).or_default() += 1;
+            continue;
+        }
+        let ok = v["ok"].as_bool().unwrap_or(false);
+        let code_bytes = v["code_bytes"].as_u64().unwrap_or(0);
+        runs.add(ok, ms, bytes);
+        clients.entry(v["client"].as_str().unwrap_or("unknown").to_string()).or_default().add(ok, ms, bytes);
+        match v["script"].as_str() {
+            Some(name) => {
+                named.add(ok, ms, bytes);
+                in_bytes_named += code_bytes;
+                scripts.entry(name.to_string()).or_default().add(ok, ms, bytes);
+            }
+            None => {
+                raw.add(ok, ms, bytes);
+                in_bytes_raw += code_bytes;
+                let r = repeats.entry(v["code_sha256"].as_str().unwrap_or("").to_string()).or_default();
+                r.0 += 1;
+                r.1 = code_bytes;
+            }
+        }
+    }
+
+    let tokens = |bytes: u64| (bytes as f64 / BYTES_PER_TOKEN).round() as u64;
+    let per_run = |total: u64, n: u64| tokens(total).checked_div(n).unwrap_or(0);
+    let mut candidates: Vec<(String, u64, u64)> =
+        repeats.into_iter().filter(|(_, (n, _))| *n >= 3).map(|(h, (n, b))| (h, n, b)).collect();
+    // Most tokens spent re-sending the same code first.
+    candidates.sort_by_key(|(_, n, b)| std::cmp::Reverse(n * b));
+    candidates.truncate(5);
+
+    json!({
+        "days": days,
+        "runs": runs.summary(),
+        "namedShare": if runs.count == 0 { 0.0 } else { round(named.count as f64 / runs.count as f64) },
+        "estimatedTokens": {
+            "note": "bytes / 4; code sent in, results sent back",
+            "codePerRawRun": per_run(in_bytes_raw, raw.count),
+            "codePerScriptRun": per_run(in_bytes_named, named.count),
+            "resultPerRun": per_run(runs.bytes, runs.count),
+            "total": tokens(in_bytes_raw + in_bytes_named + runs.bytes),
+        },
+        "scripts": scripts.iter_mut().map(|(k, a)| (k.clone(), a.summary())).collect::<serde_json::Map<_, _>>(),
+        "clients": clients.iter_mut().map(|(k, a)| (k.clone(), a.summary())).collect::<serde_json::Map<_, _>>(),
+        "tools": tools.iter_mut().map(|(k, a)| (k.clone(), a.summary())).collect::<serde_json::Map<_, _>>(),
+        "saveAsScript": candidates.iter().map(|(h, n, b)| json!({"codeSha256": &h[..12], "runs": n, "tokensPerRun": tokens(*b)})).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{RunLog, stats};
+
+    #[test]
+    fn stats_split_scripts_raw_code_and_tools() {
+        let path = std::env::temp_dir().join(format!("composer-stats-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let log = RunLog::new(path.clone());
+        let snippet = "async () => (await todoist.findTasks({ searchText: 'grades' })).tasks.map(t => t.content)";
+        for _ in 0..3 {
+            log.record(
+                snippet,
+                None,
+                Some("token:dev"),
+                Duration::from_millis(100),
+                true,
+                400,
+                0,
+                &["todoist.find-tasks".into()],
+            );
+        }
+        log.record(
+            r#"async () => await scripts["today"]({})"#,
+            Some("today"),
+            Some("keycloak:santi"),
+            Duration::from_millis(50),
+            true,
+            200,
+            0,
+            &[],
+        );
+        log.record("async () => { throw 1 }", None, None, Duration::from_millis(5), false, 0, 0, &[]);
+        log.record_call("todoist.find-tasks", None, "ok", Duration::from_millis(80), 300);
+        log.record_call("todoist.find-tasks", None, "ok", Duration::from_millis(120), 300);
+        log.record_call("todoist.add-tasks", None, "pending", Duration::from_millis(3), 60);
+        log.record_call("todoist.delete-object", None, "denied", Duration::from_millis(1), 0);
+
+        let s = stats(&path, 7);
+        assert_eq!(s["runs"]["count"], 5);
+        assert_eq!(s["runs"]["okRate"], 0.8);
+        assert_eq!(s["namedShare"], 0.2);
+        assert_eq!(s["scripts"]["today"]["count"], 1);
+        assert_eq!(s["clients"]["token:dev"]["count"], 3);
+        assert_eq!(s["clients"]["keycloak:santi"]["count"], 1);
+        assert_eq!(s["tools"]["todoist.find-tasks"]["count"], 2);
+        assert_eq!(s["tools"]["todoist.find-tasks"]["p95Ms"], 120);
+        assert_eq!(s["tools"]["todoist.add-tasks"]["outcomes"]["pending"], 1);
+        assert_eq!(s["tools"]["todoist.delete-object"]["okRate"], 0.0);
+        // The repeated raw snippet is the one worth saving as a script.
+        assert_eq!(s["saveAsScript"].as_array().unwrap().len(), 1);
+        assert_eq!(s["saveAsScript"][0]["runs"], 3);
+        assert!(
+            s["estimatedTokens"]["codePerRawRun"].as_u64().unwrap()
+                > s["estimatedTokens"]["codePerScriptRun"].as_u64().unwrap()
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+}

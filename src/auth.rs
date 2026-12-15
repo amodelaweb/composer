@@ -1,0 +1,450 @@
+//! Front door authentication: named static tokens and any number of OIDC providers
+//! (Authentik, Keycloak, any OpenID issuer). Every caller becomes a `Principal` with Composer
+//! scopes; tools and routes check them.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, bail};
+use base64::Engine as _;
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// What a caller may do. `search`: the catalog. `execute`: run code and scripts.
+/// `approve`: decide pending writes.
+pub const SCOPES: [&str; 3] = ["search", "execute", "approve"];
+
+const JWKS_TTL: Duration = Duration::from_secs(600);
+/// A token naming an unknown key refetches the key set, at most this often.
+const JWKS_REFETCH: Duration = Duration::from_secs(60);
+const LEEWAY_SECS: u64 = 60;
+
+#[derive(Debug, Clone)]
+pub struct Principal {
+    /// `token:<name>` or `<provider>:<user>`.
+    pub name: String,
+    pub scopes: BTreeSet<String>,
+}
+
+impl Principal {
+    pub fn can(&self, scope: &str) -> bool {
+        self.scopes.contains(scope)
+    }
+}
+
+/// `auth.yaml` in the private repo.
+#[derive(Debug, Default, Deserialize)]
+pub struct AuthConfig {
+    /// Public base URL of this Composer, e.g. `https://composer.example.com`. Used for the
+    /// protected-resource metadata and as the default token audience (`<resource>/mcp`).
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub tokens: Vec<TokenEntry>,
+    #[serde(default)]
+    pub oidc: Vec<OidcConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TokenEntry {
+    pub name: String,
+    /// `sha256:<hex>` of the token; the token itself is never stored.
+    pub hash: String,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OidcConfig {
+    pub name: String,
+    /// Exactly as the provider's discovery document states it.
+    pub issuer: String,
+    /// Accepted `aud` values. Defaults to `<resource>/mcp`.
+    #[serde(default)]
+    pub audience: Vec<String>,
+    /// Claim holding scopes or groups: a space-separated string or an array.
+    #[serde(default = "default_scopes_claim")]
+    pub scopes_claim: String,
+    /// Claim value -> Composer scopes, e.g. `composer-admins: [search, execute, approve]`.
+    /// Values `composer:<scope>` map to that scope without an entry.
+    #[serde(default)]
+    pub grants: BTreeMap<String, Vec<String>>,
+    /// Scopes every valid token from this provider gets.
+    #[serde(default)]
+    pub default_scopes: Vec<String>,
+}
+
+fn default_scopes_claim() -> String {
+    "scope".into()
+}
+
+struct Provider {
+    cfg: OidcConfig,
+    audience: Vec<String>,
+    keys: tokio::sync::RwLock<Option<(JwkSet, Instant)>>,
+}
+
+pub struct Auth {
+    resource: Option<String>,
+    tokens: Vec<(String, [u8; 32], BTreeSet<String>)>,
+    providers: Vec<Provider>,
+    http: reqwest::Client,
+}
+
+fn scopes(list: &[String], context: &str) -> anyhow::Result<BTreeSet<String>> {
+    for s in list {
+        if !SCOPES.contains(&s.as_str()) {
+            bail!("{context}: unknown scope {s:?}; scopes are {}", SCOPES.join(", "));
+        }
+    }
+    Ok(list.iter().cloned().collect())
+}
+
+pub fn hash_token(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+impl Auth {
+    /// Reads `auth.yaml` if present. The legacy env tokens become the entries `dev`
+    /// (search, execute) and `approver` (approve).
+    pub fn load(path: &Path, dev: Option<String>, approver: Option<String>) -> anyhow::Result<Self> {
+        let config: AuthConfig = match std::fs::read_to_string(path) {
+            Ok(text) => serde_norway::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+            Err(_) => AuthConfig::default(),
+        };
+        Self::from_config(config, dev, approver)
+    }
+
+    pub fn from_config(config: AuthConfig, dev: Option<String>, approver: Option<String>) -> anyhow::Result<Self> {
+        if let (Some(d), Some(a)) = (&dev, &approver)
+            && d == a
+        {
+            bail!("COMPOSER_APPROVER_TOKEN must differ from COMPOSER_DEV_TOKEN");
+        }
+        let mut tokens = Vec::new();
+        for t in &config.tokens {
+            let hex = t
+                .hash
+                .strip_prefix("sha256:")
+                .with_context(|| format!("token {}: hash must start with sha256:", t.name))?;
+            let bytes: [u8; 32] = hex::decode(hex)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .with_context(|| format!("token {}: bad hash", t.name))?;
+            tokens.push((t.name.clone(), bytes, scopes(&t.scopes, &format!("token {}", t.name))?));
+        }
+        let legacy = [(dev, "dev", vec!["search", "execute"]), (approver, "approver", vec!["approve"])];
+        for (secret, name, granted) in legacy {
+            if let Some(secret) = secret {
+                tokens.push((name.to_string(), hash_token(&secret), granted.into_iter().map(String::from).collect()));
+            }
+        }
+        let resource = config.resource.map(|r| r.trim_end_matches('/').to_string());
+        let mut providers = Vec::new();
+        for p in config.oidc {
+            for s in p.grants.values().chain(std::iter::once(&p.default_scopes)) {
+                scopes(s, &format!("oidc {}", p.name))?;
+            }
+            let audience = if p.audience.is_empty() {
+                vec![format!(
+                    "{}/mcp",
+                    resource
+                        .as_deref()
+                        .with_context(|| format!("oidc {}: set `audience`, or `resource` to default it", p.name))?
+                )]
+            } else {
+                p.audience.clone()
+            };
+            providers.push(Provider { audience, cfg: p, keys: tokio::sync::RwLock::new(None) });
+        }
+        if tokens.is_empty() && providers.is_empty() {
+            bail!("no authentication configured: add tokens or oidc providers to auth.yaml, or set COMPOSER_DEV_TOKEN");
+        }
+        Ok(Self { resource, tokens, providers, http: reqwest::Client::new() })
+    }
+
+    pub async fn authenticate(&self, bearer: &str) -> Result<Principal, String> {
+        // A JWT whose issuer is a configured provider is verified by that provider only.
+        if let Some(iss) = unverified_issuer(bearer)
+            && let Some(p) = self.providers.iter().find(|p| p.cfg.issuer == iss)
+        {
+            return p.verify(bearer, &self.http).await;
+        }
+        let hash = hash_token(bearer);
+        // Compare every entry in full so timing does not reveal which one matched.
+        let mut found = None;
+        for (name, h, scopes) in &self.tokens {
+            let same = h.iter().zip(hash.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+            if same {
+                found = Some(Principal { name: format!("token:{name}"), scopes: scopes.clone() });
+            }
+        }
+        found.ok_or_else(|| "invalid token".into())
+    }
+
+    /// RFC 9728 protected resource metadata, so MCP clients can find the authorization servers.
+    pub fn metadata(&self) -> Value {
+        json!({
+            "resource": self.resource.as_ref().map(|r| format!("{r}/mcp")),
+            "authorization_servers": self.providers.iter().map(|p| &p.cfg.issuer).collect::<Vec<_>>(),
+            "scopes_supported": SCOPES.iter().map(|s| format!("composer:{s}")).collect::<Vec<_>>(),
+            "bearer_methods_supported": ["header"],
+            "resource_name": "Composer",
+        })
+    }
+
+    /// Hosts the MCP endpoint answers to: loopback, plus the public host of `resource`.
+    pub fn allowed_hosts(&self) -> Vec<String> {
+        let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()];
+        if let Some(host) = self
+            .resource
+            .as_deref()
+            .and_then(|r| reqwest::Url::parse(r).ok())
+            .and_then(|u| u.host_str().map(str::to_string))
+        {
+            hosts.push(host);
+        }
+        hosts
+    }
+
+    /// `WWW-Authenticate` value for a 401.
+    pub fn challenge(&self) -> String {
+        match &self.resource {
+            Some(r) => {
+                format!(r#"Bearer error="invalid_token", resource_metadata="{r}/.well-known/oauth-protected-resource""#)
+            }
+            None => r#"Bearer error="invalid_token""#.into(),
+        }
+    }
+}
+
+/// The `iss` of a JWT, read without verifying it, only to pick the provider that will verify.
+fn unverified_issuer(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()?.get("iss")?.as_str().map(str::to_string)
+}
+
+impl Provider {
+    async fn verify(&self, token: &str, http: &reqwest::Client) -> Result<Principal, String> {
+        let header = jsonwebtoken::decode_header(token).map_err(|e| format!("bad token header: {e}"))?;
+        // Asymmetric signatures only: no `none`, no HMAC (a public key must never act as a secret).
+        let asymmetric = [
+            Algorithm::RS256,
+            Algorithm::RS384,
+            Algorithm::RS512,
+            Algorithm::PS256,
+            Algorithm::PS384,
+            Algorithm::PS512,
+            Algorithm::ES256,
+            Algorithm::ES384,
+            Algorithm::EdDSA,
+        ];
+        if !asymmetric.contains(&header.alg) {
+            return Err(format!("{}: algorithm {:?} not accepted", self.cfg.name, header.alg));
+        }
+        let key = self.key(header.kid.as_deref(), http).await?;
+        let mut v = Validation::new(header.alg);
+        v.set_issuer(&[&self.cfg.issuer]);
+        v.set_audience(&self.audience);
+        v.leeway = LEEWAY_SECS;
+        v.set_required_spec_claims(&["exp", "iss", "aud"]);
+        let claims =
+            jsonwebtoken::decode::<Value>(token, &key, &v).map_err(|e| format!("{}: {e}", self.cfg.name))?.claims;
+
+        let mut granted: BTreeSet<String> = self.cfg.default_scopes.iter().cloned().collect();
+        let values: Vec<String> = match claims.get(&self.cfg.scopes_claim) {
+            Some(Value::String(s)) => s.split_whitespace().map(str::to_string).collect(),
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            _ => vec![],
+        };
+        for v in values {
+            if let Some(mapped) = self.cfg.grants.get(&v) {
+                granted.extend(mapped.iter().cloned());
+            } else if let Some(s) = v.strip_prefix("composer:").filter(|s| SCOPES.contains(s)) {
+                granted.insert(s.to_string());
+            }
+        }
+        if granted.is_empty() {
+            return Err(format!("{}: token grants no Composer scopes", self.cfg.name));
+        }
+        let who = ["preferred_username", "email", "sub"]
+            .iter()
+            .find_map(|c| claims.get(*c).and_then(Value::as_str))
+            .unwrap_or("unknown");
+        Ok(Principal { name: format!("{}:{who}", self.cfg.name), scopes: granted })
+    }
+
+    /// The signing key, from a cached key set refreshed on expiry or on an unknown `kid`.
+    async fn key(&self, kid: Option<&str>, http: &reqwest::Client) -> Result<DecodingKey, String> {
+        let pick = |set: &JwkSet| match kid {
+            Some(k) => set.find(k).cloned(),
+            None if set.keys.len() == 1 => set.keys.first().cloned(),
+            None => None,
+        };
+        if let Some((set, at)) = self.keys.read().await.as_ref() {
+            if let Some(jwk) = pick(set).filter(|_| at.elapsed() < JWKS_TTL) {
+                return DecodingKey::from_jwk(&jwk).map_err(|e| e.to_string());
+            }
+            if at.elapsed() < JWKS_REFETCH {
+                return Err(format!("{}: unknown signing key", self.cfg.name));
+            }
+        }
+        let set = self.fetch(http).await.map_err(|e| format!("{}: {e:#}", self.cfg.name))?;
+        let jwk = pick(&set).ok_or_else(|| format!("{}: unknown signing key", self.cfg.name));
+        *self.keys.write().await = Some((set, Instant::now()));
+        DecodingKey::from_jwk(&jwk?).map_err(|e| e.to_string())
+    }
+
+    async fn fetch(&self, http: &reqwest::Client) -> anyhow::Result<JwkSet> {
+        let url = format!("{}/.well-known/openid-configuration", self.cfg.issuer.trim_end_matches('/'));
+        let doc: Value = http.get(&url).send().await?.error_for_status()?.json().await?;
+        // The discovery document must name the same issuer we were configured with.
+        if doc["issuer"].as_str() != Some(self.cfg.issuer.as_str()) {
+            bail!("discovery at {url} names issuer {}, not {}", doc["issuer"], self.cfg.issuer);
+        }
+        let jwks_uri = doc["jwks_uri"].as_str().context("discovery has no jwks_uri")?;
+        Ok(http.get(jwks_uri).send().await?.error_for_status()?.json().await?)
+    }
+}
+
+/// A new random token and the line that registers it in `auth.yaml`.
+pub fn new_token(name: &str, scope_list: &[String]) -> anyhow::Result<(String, String)> {
+    scopes(scope_list, "token")?;
+    let mut buf = [0u8; 32];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut buf)?;
+    let token = format!("cmp_{}", hex::encode(buf));
+    let entry = format!(
+        "  - {{ name: {name}, hash: \"sha256:{}\", scopes: [{}] }}",
+        hex::encode(hash_token(&token)),
+        scope_list.join(", ")
+    );
+    Ok((token, entry))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use axum::{Json, Router, routing::get};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+    use serde_json::{Value, json};
+
+    use super::{Auth, AuthConfig, new_token};
+
+    /// Test-only Ed25519 key; its public half is in `jwks` below.
+    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIL8T06Am2DqGYmKklQ6BnLygc7yKDmD9NvUGWlWD0pU8\n-----END PRIVATE KEY-----\n";
+    const X: &str = "LtW9plhYy-FtSrzG4r9w9NKh65NgaiZPyHjuapvrEpg";
+
+    /// A stand-in IdP: discovery document plus key set, like Authentik or Keycloak serve.
+    async fn idp() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let issuer = format!("{base}/realms/home");
+        let (doc_issuer, jwks_uri) = (issuer.clone(), format!("{base}/certs"));
+        let app = Router::new()
+            .route("/realms/home/.well-known/openid-configuration", get(move || async move { Json(json!({"issuer": doc_issuer, "jwks_uri": jwks_uri})) }))
+            .route("/certs", get(|| async { Json(json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "x": X, "kid": "k1", "alg": "EdDSA", "use": "sig"}]})) }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        issuer
+    }
+
+    fn sign(claims: Value, kid: &str) -> String {
+        let mut h = Header::new(Algorithm::EdDSA);
+        h.kid = Some(kid.into());
+        jsonwebtoken::encode(&h, &claims, &EncodingKey::from_ed_pem(KEY.as_bytes()).unwrap()).unwrap()
+    }
+
+    fn now() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    async fn auth(issuer: &str) -> Auth {
+        let config: AuthConfig = serde_norway::from_str(&format!(
+            "resource: https://composer.test\noidc:\n  - name: keycloak\n    issuer: {issuer}\n    scopes_claim: groups\n    grants:\n      composer-admins: [search, execute, approve]\n    default_scopes: [search]\n"
+        ))
+        .unwrap();
+        Auth::from_config(config, Some("devtok".into()), None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn oidc_tokens_map_claims_to_scopes() {
+        let issuer = idp().await;
+        let a = auth(&issuer).await;
+        let base = json!({"iss": issuer, "aud": "https://composer.test/mcp", "exp": now() + 300, "preferred_username": "santi"});
+
+        let mut admin = base.clone();
+        admin["groups"] = json!(["composer-admins"]);
+        let p = a.authenticate(&sign(admin, "k1")).await.unwrap();
+        assert_eq!(p.name, "keycloak:santi");
+        assert!(p.can("approve") && p.can("execute"));
+
+        let mut user = base.clone();
+        user["groups"] = json!(["staff"]);
+        let p = a.authenticate(&sign(user, "k1")).await.unwrap();
+        assert!(p.can("search") && !p.can("execute"));
+    }
+
+    #[tokio::test]
+    async fn bad_oidc_tokens_are_refused() {
+        let issuer = idp().await;
+        let a = auth(&issuer).await;
+        let ok = json!({"iss": issuer, "aud": "https://composer.test/mcp", "exp": now() + 300, "sub": "u"});
+
+        let mut other_aud = ok.clone();
+        other_aud["aud"] = json!("https://elsewhere/mcp");
+        assert!(a.authenticate(&sign(other_aud, "k1")).await.unwrap_err().contains("InvalidAudience"));
+
+        let mut expired = ok.clone();
+        expired["exp"] = json!(now() - 600);
+        assert!(a.authenticate(&sign(expired, "k1")).await.unwrap_err().contains("ExpiredSignature"));
+
+        assert!(a.authenticate(&sign(ok.clone(), "unknown-kid")).await.unwrap_err().contains("unknown signing key"));
+
+        // Same claims, HMAC-signed with the public key as secret: the classic key-confusion attack.
+        let forged = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &ok,
+            &EncodingKey::from_secret(X.as_bytes()),
+        )
+        .unwrap();
+        assert!(a.authenticate(&forged).await.unwrap_err().contains("not accepted"));
+
+        // A token from an issuer nobody configured falls through to static tokens and fails.
+        let mut stranger = ok.clone();
+        stranger["iss"] = json!("https://evil.example");
+        assert_eq!(a.authenticate(&sign(stranger, "k1")).await.unwrap_err(), "invalid token");
+    }
+
+    #[tokio::test]
+    async fn static_tokens_and_metadata() {
+        let issuer = idp().await;
+        let a = auth(&issuer).await;
+        let p = a.authenticate("devtok").await.unwrap();
+        assert_eq!(p.name, "token:dev");
+        assert!(p.can("execute") && !p.can("approve"));
+        assert!(a.authenticate("wrong").await.is_err());
+
+        let (token, entry) = new_token("ci", &["search".into()]).unwrap();
+        let cfg: AuthConfig = serde_norway::from_str(&format!("tokens:\n{entry}\n")).unwrap();
+        let b = Auth::from_config(cfg, None, None).unwrap();
+        assert_eq!(b.authenticate(&token).await.unwrap().name, "token:ci");
+        assert!(new_token("x", &["root".into()]).is_err());
+
+        let m = a.metadata();
+        assert_eq!(m["resource"], "https://composer.test/mcp");
+        assert_eq!(m["authorization_servers"], json!([issuer]));
+        assert!(
+            a.challenge().contains("resource_metadata=\"https://composer.test/.well-known/oauth-protected-resource\"")
+        );
+    }
+
+    #[test]
+    fn nothing_configured_means_no_server() {
+        assert!(Auth::from_config(AuthConfig::default(), None, None).is_err());
+        assert!(Auth::from_config(AuthConfig::default(), Some("a".into()), Some("a".into())).is_err());
+    }
+}
