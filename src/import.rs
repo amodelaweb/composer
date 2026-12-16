@@ -29,7 +29,12 @@ pub fn run(paths: &Paths, store: Arc<dyn MemoryStore>, dry_run: bool) -> anyhow:
     let moved = |from: &Path, what: String, report: &mut Vec<String>| -> anyhow::Result<()> {
         if !dry_run {
             let rel = from.strip_prefix(paths.plugins.parent().unwrap_or(Path::new("."))).unwrap_or(from);
-            let to = backup.join(rel);
+            let mut to = backup.join(rel);
+            // An earlier import kept a copy of the same name: keep both.
+            if to.exists() {
+                let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                to.set_file_name(format!("{name}.{}", crate::memory::now_ms()));
+            }
             std::fs::create_dir_all(to.parent().context("no parent")?)?;
             std::fs::rename(from, &to).with_context(|| format!("moving {}", from.display()))?;
         }
@@ -245,7 +250,25 @@ mod tests {
         assert_eq!(lib.shelf("default").load().0[0].name, "today", "read from the store now");
         assert!(!plugins.join("notes").exists() && root.join("plugins.imported/plugins/notes/api.yaml").exists());
         assert!(plugins.join("broken").exists(), "left in place");
-        assert!(run(&paths, store, false).unwrap().iter().all(|l| l.starts_with("left")), "nothing twice");
+        assert!(run(&paths, store.clone(), false).unwrap().iter().all(|l| l.starts_with("left")), "nothing twice");
+
+        // A plugin removed from the store and written again imports again, beside the old copy.
+        store.delete(crate::registry::PLUGINS, "notes").unwrap();
+        std::fs::create_dir_all(plugins.join("notes")).unwrap();
+        w(
+            "notes/manifest.yaml",
+            "name: notes\nupstream:\n  openapi: { spec: api.yaml, base_url: https://notes.test }\n",
+        );
+        w("notes/api.yaml", "openapi: 3.0.0\n");
+        let again = run(&paths, store.clone(), false).unwrap();
+        assert!(again.iter().any(|l| l == "imported plugin notes"), "{again:?}");
+        assert!(!plugins.join("notes").exists(), "moved, not left behind");
+        let kept: Vec<String> = std::fs::read_dir(root.join("plugins.imported/plugins"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.starts_with("notes"))
+            .collect();
+        assert_eq!(kept.len(), 2, "both copies of notes are kept: {kept:?}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }
