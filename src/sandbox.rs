@@ -27,11 +27,9 @@ use crate::runtime::{self, Answer, Bridge, Question, RunResult};
 
 /// Protocol lines carry this prefix; anything else on the child's stdout is ignored.
 const TAG: &str = "\u{1}composer ";
-/// Longest line the parent reads from a child; a bigger result is refused, not buffered.
-const MAX_LINE: usize = 4 * 1024 * 1024;
-/// How long a child may compute without a message before it is killed. JavaScript time is
-/// capped at 30 s inside the child; this is the outside backstop.
-const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 35 });
+/// How much longer than its JavaScript timeout a child may compute without a message before it
+/// is killed: the outside backstop for the limit the child enforces itself.
+const GRACE: Duration = Duration::from_secs(5);
 
 /// What the child sees on Linux besides itself and /dev: programs and libraries, nothing with
 /// data in it. Missing ones are skipped.
@@ -56,6 +54,7 @@ struct Job {
     scripts: Vec<(String, String)>,
     prelude: String,
     can_ask: bool,
+    limits: runtime::Limits,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -186,7 +185,11 @@ fn run_inner(launcher: &Launcher, code: &str, bridge: &Bridge) -> Result<RunResu
         scripts: bridge.scripts.clone(),
         prelude: bridge.prelude.clone(),
         can_ask: bridge.ask.is_some(),
+        limits: bridge.limits,
     };
+    // The longest line the parent reads; a bigger result is refused, not buffered.
+    let max_line = bridge.limits.result_mb * 1024 * 1024;
+    let silence = Duration::from_secs(bridge.limits.timeout) + GRACE;
     if send(&stdin, &job).is_err() {
         return Err(kill(child, "the sandbox exited before it started"));
     }
@@ -197,11 +200,11 @@ fn run_inner(launcher: &Launcher, code: &str, bridge: &Bridge) -> Result<RunResu
         let mut reader = BufReader::new(stdout);
         loop {
             let mut buf = Vec::new();
-            // Read at most MAX_LINE + 1 bytes so a flood cannot exhaust the parent.
-            match (&mut reader).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf) {
+            // Read at most max_line + 1 bytes so a flood cannot exhaust the parent.
+            match (&mut reader).take(max_line as u64 + 1).read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(n) if n > MAX_LINE => {
-                    let _ = lines.send(Event::Broken(format!("result larger than {} MB", MAX_LINE / 1024 / 1024)));
+                Ok(n) if n > max_line => {
+                    let _ = lines.send(Event::Broken(format!("result larger than {} MB", max_line / 1024 / 1024)));
                     return;
                 }
                 Ok(_) => {
@@ -221,9 +224,9 @@ fn run_inner(launcher: &Launcher, code: &str, bridge: &Bridge) -> Result<RunResu
     let mut serving = 0usize;
     loop {
         let event = if serving == 0 {
-            match rx.recv_timeout(SILENCE) {
+            match rx.recv_timeout(silence) {
                 Ok(e) => e,
-                Err(_) => return Err(kill(child, &format!("killed: no progress for {}s", SILENCE.as_secs()))),
+                Err(_) => return Err(kill(child, &format!("killed: no progress for {}s", silence.as_secs()))),
             }
         } else {
             rx.recv().unwrap_or(Event::Closed)
@@ -334,7 +337,14 @@ pub fn child_main() {
             }
         }) as Arc<runtime::AskFn>
     });
-    let bridge = Bridge { namespaces: job.namespaces, call, ask, scripts: job.scripts, prelude: job.prelude };
+    let bridge = Bridge {
+        namespaces: job.namespaces,
+        call,
+        ask,
+        scripts: job.scripts,
+        prelude: job.prelude,
+        limits: job.limits,
+    };
     let out = runtime::run(&job.code, &bridge);
     emit(&ToParent::Done { result: out.result, error: out.error, logs: out.logs, calls: out.calls });
 }
@@ -441,6 +451,11 @@ mod tests {
         let r = go("() => { const f = (n) => f(n + 1) + 1; return f(0); }");
         assert!(r.error.as_deref().unwrap_or("").contains("stack"), "{:?}", r.error);
         let r = go(r#"() => "x".repeat(10 * 1024 * 1024)"#);
+        assert_eq!(r.error, None, "10 MB fits the default limit");
+        // The result limit is the deployment's, carried to the child with the run.
+        let mut small = Bridge::none();
+        small.limits.result_mb = 4;
+        let r = run(&Launcher::for_tests(), r#"() => "x".repeat(10 * 1024 * 1024)"#, &small);
         assert!(r.error.as_deref().unwrap_or("").contains("larger than 4 MB"), "{:?}", r.error);
     }
 

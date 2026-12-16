@@ -272,6 +272,13 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_DEV_TOKEN`, `COMPOSER_APPROVER_TOKEN` | none | static tokens: search + execute, and approve |
 | `COMPOSER_HOST_APPROVALS` | off | `1` lets approvers approve writes in the chat client |
 | `COMPOSER_MODELS` | `$COMPOSER_PLUGINS/models.yaml` | models for `judge` (keys through `key_env`, also settable in the admin page) |
+| `COMPOSER_RUN_MEMORY_MB`, `COMPOSER_RUN_STACK_KB` | `256`, `4096` | memory and stack of one run |
+| `COMPOSER_RUN_TIMEOUT`, `COMPOSER_RUN_MAX_TIMEOUT` | `60`, `1800` | seconds of JavaScript a run gets, and the most it may ask for with `timeout` (waits on calls, sleep and the human do not count) |
+| `COMPOSER_RUN_PARALLEL` | `16` | upstream calls one run keeps in flight |
+| `COMPOSER_RUN_QUESTIONS` | `20` | questions one run may ask the human |
+| `COMPOSER_RUN_SLEEP`, `COMPOSER_RUN_SLEEP_TOTAL` | `300`, `3600` | seconds of one `sleep`, and of all a run's waits |
+| `COMPOSER_RUN_LOG_LINES`, `COMPOSER_RUN_LOG_LINE_CHARS` | `500`, `4000` | console lines kept per run, and their length |
+| `COMPOSER_RUN_RESULT_MB` | `16` | largest result a run may hand back |
 | `COMPOSER_UNSAFE_NO_SANDBOX` | unset | `1` runs snippets without an OS sandbox (development only) |
 | `COMPOSER_TRIGGERS` | `$COMPOSER_PLUGINS/triggers` | trigger files in git (reloaded when they or their scripts change) |
 | `COMPOSER_WORKSPACE` | `default` | the workspace CLI commands act in |
@@ -400,9 +407,11 @@ Membership is checked on every request, so a change applies at once.
   under `sandbox-exec` (macOS) or bubblewrap (Linux): no network, no file writes, no
   secrets, and nothing to read but system programs and libraries (not the data
   directory, not your home). Without either the Composer refuses to start (`COMPOSER_UNSAFE_NO_SANDBOX=1`
-  overrides that, for development only). QuickJS caps it at 64 MB, 30 s of JavaScript and
-  10 questions; a run makes as many upstream calls as it needs (writes stay under each tool's
-  hourly cap), up to 8 at once, so `Promise.all` really overlaps.
+  overrides that, for development only). Memory, JavaScript time, questions, parallel calls,
+  waits and result size are capped by the deployment (`COMPOSER_RUN_*`, below); a run may ask
+  for a longer `timeout` up to the deployment's maximum, and a saved script may carry its own.
+  A run makes as many upstream calls as it needs (writes stay under each tool's hourly cap),
+  several at once, so `Promise.all` really overlaps.
   Large arrays come back as `{count, items, truncated}`.
 - **Pins.** A tool runs only if its definition matches `pins.json`; a changed definition
   is denied until it is pinned again (`composer pin` or the admin page).

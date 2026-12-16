@@ -809,6 +809,7 @@ mod end_to_end {
             admin_url: "https://composer.test/admin".into(),
             judge: Arc::new(crate::judge::Judge::new(Default::default()).unwrap()),
             bus: bus.clone(),
+            limits: crate::runtime::Limits::default(),
         };
         (Triggers::new(dir.join("triggers"), composer, bus.clone(), store), bus)
     }
