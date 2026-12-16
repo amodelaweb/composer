@@ -60,6 +60,8 @@ struct Run {
     script: Option<String>,
     client: Option<String>,
     started: Instant,
+    /// Called through `show`: the result goes to the view, not only to the model.
+    view: bool,
 }
 
 /// Runs paused on a question for a client that answers by retrying (protocol 2026-07-28).
@@ -238,6 +240,7 @@ impl Composer {
         script: Option<(String, scripts::Allowed)>,
         state: Option<String>,
         responses: Option<rmcp::model::InputResponses>,
+        view: bool,
     ) -> CallToolResponse {
         let channel = channel(&ctx);
         if let Some(id) = state {
@@ -271,7 +274,7 @@ impl Composer {
         let launcher = self.launcher.clone();
         let handle = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge));
         self.drive(
-            Run { handle, questions, waiting: None, code, script: name, client, started: Instant::now() },
+            Run { handle, questions, waiting: None, code, script: name, client, started: Instant::now(), view },
             channel,
         )
         .await
@@ -450,7 +453,7 @@ impl Composer {
                     });
                     let (mut result, mut error) = (out.result, out.error);
                     if let Some(r) = result.take() {
-                        match shape(r) {
+                        match shape(r, run.view) {
                             Ok(r) => result = Some(r),
                             Err(e) => error = Some(e),
                         }
@@ -527,11 +530,24 @@ const MEMORY_VERBS: [&str; 5] = ["get", "put", "delete", "list", "search"];
 const MAX_ITEMS: usize = 50;
 /// Largest result returned to the model.
 const MAX_RESULT_BYTES: usize = 256 * 1024;
+/// Largest result shown in a view. Claude never renders a result over about 150,000 characters,
+/// and the result travels twice (as `structuredContent` and as its text in `content`).
+const MAX_VIEW_BYTES: usize = 64 * 1024;
 
 /// Keeps results small: a long top-level array becomes `{count, items, truncated}`, and an
 /// oversized result is refused with advice, so one careless snippet cannot flood the context.
-/// Views keep their data, since the human sees them, not the model.
-fn shape(result: Value) -> Result<Value, String> {
+/// Outside a view (`view` false), a `$view` becomes plain data, or a pointer to `show` when only
+/// a human can act on it.
+fn shape(result: Value, view: bool) -> Result<Value, String> {
+    let result = match (view, result.get("$view").and_then(|v| v["type"].as_str())) {
+        (false, Some("table")) => result["$view"]["rows"].clone(),
+        (false, Some("list")) => result["$view"]["items"].clone(),
+        (false, Some(kind)) => json!({"note": format!(
+            "ui.{kind}() needs a human to click in a view, which this tool does not show; call `show` with the same arguments"
+        )}),
+        _ => result,
+    };
+    let limit = if view { MAX_VIEW_BYTES } else { MAX_RESULT_BYTES };
     let shaped = match result {
         Value::Array(items) if items.len() > MAX_ITEMS => {
             let count = items.len();
@@ -540,11 +556,11 @@ fn shape(result: Value) -> Result<Value, String> {
         other => other,
     };
     let size = shaped.to_string().len();
-    if size > MAX_RESULT_BYTES && shaped.get("$view").is_none() {
+    if size > limit {
         return Err(format!(
             "result is {} KB, over the {} KB limit; return less: filter, count, or pick the fields you need",
             size / 1024,
-            MAX_RESULT_BYTES / 1024
+            limit / 1024
         ));
     }
     Ok(shaped)
@@ -585,12 +601,14 @@ fn supports_views(ctx: &RequestContext<RoleServer>) -> bool {
         .unwrap_or(false)
 }
 
+/// Binds a tool to the view. The flat `ui/resourceUri` key is the spec's deprecated form, which
+/// Claude's own server helper still writes next to `ui.resourceUri`.
 fn ui_meta(app_only: bool) -> MetaObject {
     let mut ui = json!({"resourceUri": VIEW_URI});
     if app_only {
         ui["visibility"] = json!(["app"]);
     }
-    MetaObject(json!({"ui": ui}).as_object().cloned().unwrap_or_default())
+    MetaObject(json!({"ui": ui, "ui/resourceUri": VIEW_URI}).as_object().cloned().unwrap_or_default())
 }
 
 fn form_params(q: &Question) -> Value {
@@ -762,8 +780,8 @@ impl ServerHandler for Composer {
         }
     }
 
-    /// `search` and `execute` for everyone; the view's own tool only for clients that render
-    /// views; and each saved script marked `tool: true`.
+    /// `search` and `execute` for everyone; `show` and the view's own tool only for clients that
+    /// render views; and each saved script marked `tool: true`.
     async fn list_tools(
         &self,
         _: Option<PaginatedRequestParams>,
@@ -776,6 +794,7 @@ impl ServerHandler for Composer {
         tools.retain(|t| match t.name.as_ref() {
             "search" => can("search"),
             "execute" => can("execute"),
+            "show" => views && can("execute"),
             "decide_proposal" => views && can("approve"),
             "connect" => can("search") || can("execute") || can("approve"),
             _ => true,
@@ -784,7 +803,7 @@ impl ServerHandler for Composer {
         for s in scripts.into_iter().filter(|s| s.tool && s.enabled) {
             let schema = s.input_schema().as_object().cloned().unwrap_or_default();
             let description = format!("{} (saved script)", s.description.trim());
-            tools.push(Tool::new(s.name, description, Arc::new(schema)).with_meta(ui_meta(false)));
+            tools.push(Tool::new(s.name, description, Arc::new(schema)));
         }
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -806,7 +825,8 @@ impl ServerHandler for Composer {
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
         Ok(match self.script_call(&name, &args) {
             Ok((code, allowed)) => {
-                self.run_code(ctx, code, Some((name, allowed)), request.request_state, request.input_responses).await
+                self.run_code(ctx, code, Some((name, allowed)), request.request_state, request.input_responses, false)
+                    .await
             }
             Err(e) => failed(e),
         })
@@ -892,13 +912,42 @@ impl Composer {
         CallToolResponse::Complete(CallToolResult::structured(body))
     }
 
-    #[tool(meta = ui_meta(false), description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. To show a view instead of text, return `ui.table(rows, {title, columns})`, `ui.list(items, {title})`, `ui.choices(question, options)` (the human clicks one; it arrives as their next message) or `ui.approvals()`. Returns {result, error, logs}.")]
+    #[tool(
+        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text. When the human wants to see, browse or pick from results, call `show` instead, if it is listed. Returns {result, error, logs}."
+    )]
     async fn execute(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(ExecuteArgs { code, script, args }): Parameters<ExecuteArgs>,
+        Parameters(args): Parameters<ExecuteArgs>,
         RequestState(state): RequestState,
         InputResponses(responses): InputResponses,
+    ) -> CallToolResponse {
+        self.execute_as(ctx, args, state, responses, false).await
+    }
+
+    #[tool(
+        meta = ui_meta(false),
+        description = "Like execute (same arguments, same sandbox and `ui.confirm`/`ui.choose`/`ui.ask`/`ui.form`), but the human sees the result in a view in the chat. Use it when the human wants to see, browse or pick from results, or when the code returns a view: `ui.table(rows, {title, columns})`, `ui.list(items, {title})`, `ui.choices(question, options)` (the human clicks one; it arrives as their next message) or `ui.approvals()` (pending writes with Approve and Reject buttons). Any other result is shown as a table or as JSON. Keep it under 64 KB. Returns {result, error, logs}."
+    )]
+    async fn show(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<ExecuteArgs>,
+        RequestState(state): RequestState,
+        InputResponses(responses): InputResponses,
+    ) -> CallToolResponse {
+        self.execute_as(ctx, args, state, responses, true).await
+    }
+}
+
+impl Composer {
+    async fn execute_as(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        ExecuteArgs { code, script, args }: ExecuteArgs,
+        state: Option<String>,
+        responses: Option<rmcp::model::InputResponses>,
+        view: bool,
     ) -> CallToolResponse {
         if let Err(e) = require(&ctx, "execute") {
             return failed(e);
@@ -913,7 +962,7 @@ impl Composer {
             _ if state.is_some() => (String::new(), None),
             _ => return failed("give either `code` or `script`".into()),
         };
-        self.run_code(ctx, code, script, state, responses).await
+        self.run_code(ctx, code, script, state, responses, view).await
     }
 }
 
@@ -926,17 +975,20 @@ mod tests {
     #[test]
     fn results_are_shaped_before_the_model_sees_them() {
         let many: Vec<_> = (0..120).map(|i| json!({"id": i})).collect();
-        let out = shape(json!(many)).unwrap();
+        let out = shape(json!(many), false).unwrap();
         assert_eq!(
             (out["count"].clone(), out["truncated"].clone(), out["items"].as_array().unwrap().len()),
             (json!(120), json!(true), 50)
         );
-        assert_eq!(shape(json!([1, 2, 3])).unwrap(), json!([1, 2, 3]));
+        assert_eq!(shape(json!([1, 2, 3]), false).unwrap(), json!([1, 2, 3]));
         let huge = json!({"body": "x".repeat(300 * 1024)});
-        assert!(shape(huge).unwrap_err().contains("over the 256 KB limit"));
-        // Views go to the human, not the model.
-        let view = json!({"$view": {"type": "table", "rows": vec![json!({"body": "x".repeat(1024)}); 300]}});
-        assert!(shape(view).is_ok());
+        assert!(shape(huge, false).unwrap_err().contains("over the 256 KB limit"));
+        // A view must stay small enough for the host to render it.
+        let view = json!({"$view": {"type": "table", "rows": vec![json!({"body": "x".repeat(1024)}); 100]}});
+        assert!(shape(view.clone(), true).unwrap_err().contains("over the 64 KB limit"));
+        // Without a view, the model gets the rows, shaped like any other array.
+        let rows = shape(view, false).unwrap();
+        assert_eq!((rows["count"].clone(), rows["truncated"].clone()), (json!(100), json!(true)));
     }
 
     #[test]
@@ -1234,10 +1286,13 @@ mod wire {
     }
 
     async fn execute(client: &Client, code: &str) -> Value {
+        call(client, "execute", code).await
+    }
+
+    async fn call(client: &Client, tool: &'static str, code: &str) -> Value {
         let res = client
             .call_tool(
-                CallToolRequestParams::new("execute")
-                    .with_arguments(json!({"code": code}).as_object().unwrap().clone()),
+                CallToolRequestParams::new(tool).with_arguments(json!({"code": code}).as_object().unwrap().clone()),
             )
             .await
             .unwrap();
@@ -1257,12 +1312,16 @@ mod wire {
 
             let (apps, _) = connect(url, protocol.clone(), true).await;
             let tools = apps.list_all_tools().await.unwrap();
-            assert!(tools.iter().any(|t| t.name == "shout"));
-            let decide = tools.iter().find(|t| t.name == "decide_proposal").expect("app tool listed");
-            let meta = serde_json::to_value(&decide.meta).unwrap();
-            assert_eq!(meta["ui"]["visibility"], json!(["app"]));
-            let exec = tools.iter().find(|t| t.name == "execute").unwrap();
-            assert_eq!(serde_json::to_value(&exec.meta).unwrap()["ui"]["resourceUri"], super::VIEW_URI);
+            let meta = |name: &str| serde_json::to_value(&tools.iter().find(|t| t.name == name).unwrap().meta).unwrap();
+            assert_eq!(meta("decide_proposal")["ui"]["visibility"], json!(["app"]));
+            // Only `show` renders the view; `execute` and script tools answer in text.
+            let show = meta("show");
+            assert_eq!(
+                (show["ui"]["resourceUri"].clone(), show["ui/resourceUri"].clone()),
+                (json!(super::VIEW_URI), json!(super::VIEW_URI))
+            );
+            assert!(show["ui"].get("visibility").is_none(), "the model calls show");
+            assert_eq!((meta("execute"), meta("shout")), (Value::Null, Value::Null));
 
             let page = apps.read_resource(rmcp::model::ReadResourceRequestParams::new(super::VIEW_URI)).await.unwrap();
             let page = serde_json::to_value(&page).unwrap();
@@ -1280,7 +1339,7 @@ mod wire {
         let pending = execute(&quiet, r#"async () => (await notes.add_note({ text: "hi" }))"#).await;
         let id = pending["result"]["proposalId"].as_str().unwrap().to_string();
 
-        let view = execute(&apps, "() => ui.approvals()").await;
+        let view = call(&apps, "show", "() => ui.approvals()").await;
         let queue = &view["result"]["$view"]["proposals"];
         assert_eq!(queue[0]["id"], json!(id));
         assert_eq!(queue[0]["tool"], "notes.add_note");
@@ -1545,9 +1604,26 @@ mod wire {
     async fn table_views_carry_their_rows() {
         let url = server().await;
         let (apps, _) = connect(url, ProtocolVersion::LATEST, true).await;
-        let out = execute(&apps, r#"() => ui.table([{ subject: "Grades", from: "dean" }, { subject: "Lunch", extra: 1 }], { title: "Inbox" })"#).await;
+        let code = r#"() => ui.table([{ subject: "Grades", from: "dean" }, { subject: "Lunch", extra: 1 }], { title: "Inbox" })"#;
+        let out = call(&apps, "show", code).await;
         assert_eq!(out["result"]["$view"]["columns"], json!(["subject", "from", "extra"]));
         assert_eq!(out["result"]["$view"]["title"], "Inbox");
+        // Through execute the model gets the rows as data.
+        let out = execute(&apps, code).await;
+        assert_eq!(out["result"], json!([{"subject": "Grades", "from": "dean"}, {"subject": "Lunch", "extra": 1}]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn views_that_need_a_click_point_execute_to_show() {
+        let url = server().await;
+        let (apps, _) = connect(url, ProtocolVersion::LATEST, true).await;
+        for code in [r#"() => ui.choices("Which?", ["a", "b"])"#, "() => ui.approvals()"] {
+            let out = execute(&apps, code).await;
+            assert!(out["result"]["note"].as_str().unwrap().contains("call `show`"), "{out}");
+            assert!(out["result"].get("$view").is_none());
+        }
+        let out = execute(&apps, r#"() => ui.list(["x", "y"], { title: "T" })"#).await;
+        assert_eq!(out["result"], json!(["x", "y"]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

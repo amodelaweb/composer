@@ -44,7 +44,9 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (m.method === "ui/notifications/tool-result") render(m.params || {});
-  if (m.method === "ui/resource-teardown" && m.id !== undefined) window.parent.postMessage({ jsonrpc: "2.0", id: m.id, result: {} }, "*");
+  if (m.method === "ui/notifications/tool-cancelled") document.getElementById("root").replaceChildren(el("p", { class: "muted" }, "Cancelled."));
+  // Host requests: teardown (nothing to save) and ping both answer with an empty result.
+  if ((m.method === "ui/resource-teardown" || m.method === "ping") && m.id !== undefined) window.parent.postMessage({ jsonrpc: "2.0", id: m.id, result: {} }, "*");
 });
 function request(method, params) {
   const id = nextId++;
@@ -77,7 +79,7 @@ function list(items) {
 function choices(view) {
   const buttons = view.options.map((o) => el("button", { type: "button", class: "primary", on: { click: async () => {
     buttons.forEach((b) => (b.disabled = true));
-    await request("ui/message", { role: "user", content: { type: "text", text: o } }).catch(() => {});
+    await request("ui/message", { role: "user", content: [{ type: "text", text: o }] }).catch(() => {});
   } } }, o));
   return [el("p", {}, text(view.question)), el("div", { class: "row" }, buttons)];
 }
@@ -126,18 +128,19 @@ function body(result) {
   return el("pre", {}, JSON.stringify(result, null, 2));
 }
 function render(params) {
-  const out = params.structuredContent || {};
+  // Errors raised before the snippet ran (scope, bad arguments) may carry only text content.
+  const out = params.structuredContent || { error: (params.content || []).map((c) => c.text).filter(Boolean).join("\n") || "No result." };
   const root = document.getElementById("root");
   root.replaceChildren(
     out.error ? el("p", { class: "error" }, text(out.error)) : body(out.result),
     out.logs && out.logs.length ? el("details", {}, el("summary", { class: "muted" }, `${out.logs.length} log lines`), el("pre", {}, out.logs.join("\n"))) : null,
   );
-  resize();
 }
 (async () => {
   try {
-    await request("ui/initialize", { appCapabilities: {}, clientInfo: { name: "composer-view", version: "1" }, protocolVersion: "2026-01-26" });
+    await request("ui/initialize", { appCapabilities: {}, appInfo: { name: "composer-view", version: "1" }, protocolVersion: "2026-01-26" });
     notify("ui/notifications/initialized", {});
+    new ResizeObserver(resize).observe(document.body);
   } catch (e) {
     document.getElementById("root").replaceChildren(el("p", { class: "error" }, "Host did not initialize the view: " + e.message));
   }
