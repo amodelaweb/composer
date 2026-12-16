@@ -41,3 +41,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -f Containerfile -t composer .
+      - run: docker build -f adapters/browser/Containerfile -t composer-browser adapters/browser
+
+  # The browser sign-in adapter, against the runner's Chrome.
+  browser-adapter:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: adapters/browser
+    env:
+      COMPOSER_CHROME: /usr/bin/google-chrome
+      # Ubuntu's AppArmor keeps Chrome's sandbox from starting on runners.
+      COMPOSER_CHROME_NO_SANDBOX: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: adapters/browser
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
