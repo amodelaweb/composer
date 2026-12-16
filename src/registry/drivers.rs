@@ -33,8 +33,19 @@ pub fn for_config(config: &Config) -> anyhow::Result<Arc<dyn Driver>> {
 }
 
 /// What `input` (a URL or a command) is, asking each driver in turn.
+/// A command it starts to find out runs jailed, under the name `_probe`, in learn mode.
 pub async fn detect(input: &str) -> Detected {
-    composer_extensions::probe::detect(input, &all()).await
+    let net = match crate::egress::net_for("_probe", None, None, None) {
+        Ok(net) => net,
+        Err(e) => {
+            return Detected {
+                kind: "unknown".into(),
+                detail: format!("cannot set up its network: {e}"),
+                ..Default::default()
+            };
+        }
+    };
+    composer_extensions::probe::detect(input, &all(), &net).await
 }
 
 #[cfg(test)]

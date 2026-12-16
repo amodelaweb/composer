@@ -9,7 +9,7 @@ pub mod oauth;
 use serde::Serialize;
 use serde_json::Value;
 
-pub use driver::{Asker, ChildEnv, Config, Connected, Driver, Failure, Files, Session, Setup};
+pub use driver::{Asker, ChildEnv, Config, Connected, Driver, Failure, Files, Net, Session, Setup};
 
 /// The MCP events extension (`events/poll`, `events/stream`).
 pub const EVENTS_EXTENSION: &str = "io.modelcontextprotocol/events";

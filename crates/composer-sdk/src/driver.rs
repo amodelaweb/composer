@@ -2,7 +2,11 @@
 //! connects, and lists tools; the session it returns runs them. The registry knows no protocol:
 //! it picks the one driver that accepts an upstream and talks to the session.
 
-use std::{ffi::OsString, sync::Arc};
+use std::{
+    ffi::{OsStr, OsString},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use futures::future::BoxFuture;
 use rmcp::model::Tool;
@@ -15,6 +19,44 @@ pub type Config = Map<String, Value>;
 
 /// Child processes get only this: PATH, HOME, TMPDIR and the variables the manifest names.
 pub type ChildEnv = Arc<dyn Fn() -> Vec<(String, OsString)> + Send + Sync>;
+
+/// How a plugin reaches the network. Its child processes start behind `prefix`, an OS jail in
+/// which the only way out is the Composer's egress proxy, named in `env`; in-process HTTP goes
+/// through `http`, which uses the same proxy. The proxy lets through only the hosts the plugin
+/// may reach, and records them.
+#[derive(Clone, Debug)]
+pub struct Net {
+    pub prefix: Vec<OsString>,
+    pub env: Vec<(String, OsString)>,
+    pub http: reqwest::Client,
+    /// Where its children start: the Composer's own folder is hidden from them.
+    pub cwd: Option<PathBuf>,
+}
+
+impl Net {
+    /// No jail and no proxy: for tests and for tools run by hand.
+    pub fn open() -> Self {
+        Self { prefix: vec![], env: vec![], http: reqwest::Client::new(), cwd: None }
+    }
+
+    /// `program` as a child of this plugin: inside the jail, with an empty environment but for
+    /// the proxy settings. Add the plugin's own variables with `envs`.
+    pub fn command(&self, program: impl AsRef<OsStr>) -> tokio::process::Command {
+        let mut c = match self.prefix.split_first() {
+            Some((jail, rest)) => {
+                let mut c = tokio::process::Command::new(jail);
+                c.args(rest).arg(program.as_ref());
+                c
+            }
+            None => tokio::process::Command::new(program.as_ref()),
+        };
+        c.env_clear().envs(self.env.iter().map(|(k, v)| (k, v)));
+        if let Some(dir) = &self.cwd {
+            c.current_dir(dir);
+        }
+        c
+    }
+}
 
 /// The files a plugin carries (adapters, OpenAPI documents), by path inside the plugin.
 pub trait Files: Send + Sync {
@@ -39,6 +81,8 @@ pub struct Setup<'a> {
     pub asker: Arc<dyn Asker>,
     /// How long one call may take.
     pub call_timeout: std::time::Duration,
+    /// Its way to the network: child processes and HTTP clients.
+    pub net: Net,
 }
 
 pub struct Connected {
@@ -65,8 +109,9 @@ pub trait Driver: Send + Sync {
     /// One line for a human reviewing a plugin before it is installed.
     fn describe(&self, config: &Config) -> String;
     fn connect<'a>(&'a self, config: &'a Config, setup: Setup<'a>) -> BoxFuture<'a, anyhow::Result<Connected>>;
-    /// What `input` (a URL or a command) is, if this driver can tell.
-    fn probe<'a>(&'a self, input: &'a str) -> BoxFuture<'a, Option<Detected>>;
+    /// What `input` (a URL or a command) is, if this driver can tell. A command it runs to find
+    /// out starts through `net`, like any plugin's.
+    fn probe<'a>(&'a self, input: &'a str, net: &'a Net) -> BoxFuture<'a, Option<Detected>>;
 }
 
 pub trait Session: Send + Sync {

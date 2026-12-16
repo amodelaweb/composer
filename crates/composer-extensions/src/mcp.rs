@@ -98,7 +98,7 @@ impl Driver for Mcp {
                             if let Some(t) = &setup.token {
                                 config = config.auth_header(t.clone());
                             }
-                            StreamableHttpClientTransport::from_config(config)
+                            StreamableHttpClientTransport::with_client(setup.net.http.clone(), config)
                         };
                         // `server/discover` first: servers on protocol 2026-07-28 may refuse
                         // `initialize` (Google's do). Older ones answer it with an error, and
@@ -124,15 +124,15 @@ impl Driver for Mcp {
                     Some("sse") => {
                         serve(
                             Forwarder::new(setup.plugin, setup.asker.clone()),
-                            sse::SseTransport::connect(url, setup.token).await?,
+                            sse::SseTransport::connect(url, setup.token, setup.net.http.clone()).await?,
                         )
                         .await?
                     }
                     Some(other) => bail!("unknown transport {other:?}; use streamable-http or sse"),
                 },
                 (None, Some(cmd)) => {
-                    let mut command = tokio::process::Command::new(cmd);
-                    command.args(&c.args).env_clear().envs((setup.env)());
+                    let mut command = setup.net.command(cmd);
+                    command.args(&c.args).envs((setup.env)());
                     serve(Forwarder::new(setup.plugin, setup.asker.clone()), TokioChildProcess::new(command)?).await?
                 }
                 (None, None) => bail!("an MCP upstream needs url or command"),
@@ -145,12 +145,12 @@ impl Driver for Mcp {
         })
     }
 
-    fn probe<'a>(&'a self, input: &'a str) -> BoxFuture<'a, Option<Detected>> {
+    fn probe<'a>(&'a self, input: &'a str, net: &'a composer_sdk::Net) -> BoxFuture<'a, Option<Detected>> {
         Box::pin(async move {
             if detect::is_url(input) {
                 detect::mcp_url(reqwest::Url::parse(input).ok()?).await
             } else {
-                Some(detect::mcp_command(input).await)
+                Some(detect::mcp_command(input, net).await)
             }
         })
     }
@@ -359,6 +359,7 @@ mod tests {
             env: std::sync::Arc::new(Vec::new),
             asker: std::sync::Arc::new(super::NoAsker),
             call_timeout: std::time::Duration::from_secs(5),
+            net: composer_sdk::Net::open(),
         };
         let c = Mcp.connect(&config, setup).await.unwrap_or_else(|e| panic!("{e:#}"));
         assert!(c.tools.iter().any(|t| t.name == "ping"));
@@ -385,6 +386,7 @@ mod tests {
                 env: std::sync::Arc::new(Vec::new),
                 asker: std::sync::Arc::new(super::NoAsker),
                 call_timeout: std::time::Duration::from_secs(5),
+                net: composer_sdk::Net::open(),
             };
             let c = Mcp.connect(&config, setup).await.unwrap_or_else(|e| panic!("modern_only={modern_only}: {e:#}"));
             assert_eq!(c.tools.iter().map(|t| t.name.to_string()).collect::<Vec<_>>(), ["ping", "slow"]);
@@ -404,6 +406,7 @@ mod tests {
             env: std::sync::Arc::new(Vec::new),
             asker: std::sync::Arc::new(super::NoAsker),
             call_timeout: std::time::Duration::from_secs(1),
+            net: composer_sdk::Net::open(),
         };
         let c = Mcp.connect(&config, setup).await.unwrap();
         match c.session.invoke("slow", json!({})).await {

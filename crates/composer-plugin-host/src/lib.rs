@@ -293,7 +293,7 @@ impl Driver for Proxy {
         })
     }
 
-    fn probe<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Option<Detected>> {
+    fn probe<'a>(&'a self, _: &'a str, _: &'a composer_sdk::Net) -> BoxFuture<'a, Option<Detected>> {
         Box::pin(async { None })
     }
 }

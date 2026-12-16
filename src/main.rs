@@ -2,6 +2,7 @@ mod admin;
 mod auth;
 mod capabilities;
 mod dts;
+mod egress;
 mod events;
 mod import;
 mod issuer;
@@ -58,6 +59,10 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("sandbox") {
         sandbox::child_main();
         return Ok(());
+    }
+    // Inside a plugin's jail: forward its proxy socket to a local port and run the plugin.
+    if std::env::args().nth(1).as_deref() == Some("egress-shim") {
+        egress::jail::shim_main(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     tracing_subscriber::fmt().with_writer(std::io::stderr).init();
     let plugins = PathBuf::from(std::env::var("COMPOSER_PLUGINS").unwrap_or_else(|_| "plugins".into()));
@@ -137,6 +142,10 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     }
     secrets::install(secrets.clone());
     let store_for_issuer = store.clone();
+    // Plugins reach the network only through the egress proxy, their processes from a jail.
+    let jail = egress::jail::Jail::choose()?;
+    egress::Egress::start(Some(store.clone()), jail.clone(), hidden_from_plugins()).await?;
+    tracing::info!("plugin processes run in jail: {}", jail.name());
     // Extensions first: plugins may use their drivers.
     let extensions =
         std::env::var("COMPOSER_EXTENSIONS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("extensions"));
@@ -309,6 +318,25 @@ async fn shutdown() {
 /// Saved scripts live beside the plugins, in the same private repo.
 fn scripts_dir(plugins: &std::path::Path) -> PathBuf {
     std::env::var("COMPOSER_SCRIPTS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("scripts"))
+}
+
+/// What plugin processes must not see: the store's folder (and the plugins and homes in it),
+/// the homes, the orchestrator's secrets folder and `COMPOSER_JAIL_HIDE` (paths, `:`-separated).
+fn hidden_from_plugins() -> Vec<PathBuf> {
+    let store = std::env::var("COMPOSER_STORE").unwrap_or_else(|_| "sqlite:composer.db".into());
+    let store_dir = store.strip_prefix("sqlite:").map(|p| {
+        let dir = std::path::Path::new(p).parent().filter(|d| !d.as_os_str().is_empty());
+        dir.map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
+    });
+    let homes = std::env::var("COMPOSER_HOMES").unwrap_or_else(|_| "homes".into());
+    let extra = std::env::var_os("COMPOSER_JAIL_HIDE").map(|v| std::env::split_paths(&v).collect::<Vec<_>>());
+    let secrets = std::env::var("NOMAD_SECRETS_DIR").unwrap_or_else(|_| "/secrets".into());
+    store_dir
+        .into_iter()
+        .chain([PathBuf::from(homes), PathBuf::from(secrets)])
+        .chain(extra.into_iter().flatten())
+        .filter_map(|p| std::path::absolute(p).ok())
+        .collect()
 }
 
 /// The workspace CLI commands act in: `COMPOSER_WORKSPACE`, else `default`.

@@ -20,6 +20,20 @@ RUN useradd -m tester && chown -R tester /src /usr/local/cargo
 USER tester
 CMD ["cargo", "test", "--release", "--locked"]
 
+# gVisor (runsc): the jail plugin processes run in. Pinned and checked against its digest.
+FROM docker.io/library/debian:bookworm-slim AS gvisor
+ARG TARGETARCH
+ARG GVISOR=20261207.4
+RUN apt-get update && apt-get install -y --no-install-recommends bzip2 ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN set -eu; arch=$(case "${TARGETARCH:-$(dpkg --print-architecture)}" in amd64) echo x86_64;; arm64) echo aarch64;; esac); \
+    case "$arch" in \
+      x86_64) sum=acef18193eb7922ce0b3eb04c8b958779a34eec4f198ad00e16774930c80ce9ddd999fa3e2f34bbe8323c51c9688a98ba063baa835b75e95ec56e7f6302332c9;; \
+      aarch64) sum=388797ad67ba4960fec2a233d491232b7296b52eb9d1e8f4c6e79e78cd9382ac6728e97b16af4328187ab64b9637a35687e9f7e2eaa401ad1b98565e0ce21e42;; \
+    esac; \
+    curl -fsSLo /tmp/gvisor.tar.bz2 "https://storage.googleapis.com/gvisor/releases/release/${GVISOR}/${arch}/gvisor.tar.bz2"; \
+    echo "$sum  /tmp/gvisor.tar.bz2" | sha512sum -c -; \
+    mkdir /gvisor && tar -xjf /tmp/gvisor.tar.bz2 -C /gvisor runsc gvisor-bin
+
 FROM docker.io/library/debian:bookworm-slim
 # bubblewrap: the executor sandbox. git: `composer add <git url>`.
 RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap ca-certificates git && rm -rf /var/lib/apt/lists/*
@@ -33,6 +47,7 @@ COPY --from=docker.io/oven/bun:1-debian /usr/local/bin/bun /usr/local/bin/bun
 RUN ln -s bun /usr/local/bin/bunx
 # Fixed uid, so a host data directory can be owned by it: chown 10001 <dir>.
 RUN useradd --system --uid 10001 --home /var/lib/composer --create-home composer
+COPY --from=gvisor /gvisor/ /usr/local/bin/
 COPY --from=build /src/target/release/composer /usr/local/bin/composer
 USER composer
 WORKDIR /var/lib/composer

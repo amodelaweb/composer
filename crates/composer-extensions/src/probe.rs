@@ -14,7 +14,8 @@ const OPENAPI_PATHS: [&str; 6] =
     ["/openapi.json", "/openapi.yaml", "/swagger.json", "/v3/api-docs", "/api/openapi.json", "/docs/openapi.json"];
 
 /// Asks each driver, in order, what `input` (a URL or a command) is.
-pub async fn detect(input: &str, drivers: &[std::sync::Arc<dyn Driver>]) -> Detected {
+/// A command it has to start to find out runs through `net`, jailed like any plugin.
+pub async fn detect(input: &str, drivers: &[std::sync::Arc<dyn Driver>], net: &composer_sdk::Net) -> Detected {
     let input = input.trim();
     if is_url(input)
         && let Err(e) = Url::parse(input)
@@ -22,7 +23,7 @@ pub async fn detect(input: &str, drivers: &[std::sync::Arc<dyn Driver>]) -> Dete
         return Detected { kind: "unknown".into(), detail: format!("not a URL: {e}"), ..Default::default() };
     }
     for driver in drivers {
-        if let Some(found) = driver.probe(input).await {
+        if let Some(found) = driver.probe(input, net).await {
             return found;
         }
     }
@@ -242,14 +243,14 @@ async fn first_chunk(mut res: reqwest::Response) -> String {
 }
 
 /// A command line: started once, no secrets, to see whether it speaks MCP over stdio.
-pub(crate) async fn mcp_command(input: &str) -> Detected {
+pub(crate) async fn mcp_command(input: &str, net: &composer_sdk::Net) -> Detected {
     let words = split(input);
     let Some((cmd, args)) = words.split_first() else {
         return Detected { kind: "unknown".into(), detail: "empty command".into(), ..Default::default() };
     };
     let upstream = json!({"command": cmd, "args": args});
-    let mut command = tokio::process::Command::new(cmd);
-    command.args(args).env_clear().stderr(std::process::Stdio::null());
+    let mut command = net.command(cmd);
+    command.args(args).stderr(std::process::Stdio::null());
     for k in ["PATH", "HOME", "TMPDIR"] {
         if let Some(v) = std::env::var_os(k) {
             command.env(k, v);
@@ -328,7 +329,7 @@ mod tests {
     use super::{param, split};
 
     async fn detect(input: &str) -> composer_sdk::Detected {
-        super::detect(input, &crate::builtin()).await
+        super::detect(input, &crate::builtin(), &composer_sdk::Net::open()).await
     }
 
     async fn serve(app: Router) -> String {

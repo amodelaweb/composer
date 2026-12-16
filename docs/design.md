@@ -35,6 +35,7 @@ Each row was checked against the source.
 | Upstream calls | Each upstream held its connection lock for the whole call | Lock held only to connect; calls overlap unless a different human would answer an upstream question |
 | Auto-write cap | Checked before the call and recorded after it, so overlapping writes could all pass | Reserved before the call, released if the write does not happen |
 | Protocols | Closed `Backend` enum (`registry/mod.rs`): MCP, OpenAPI, CLI | `Driver` and `Session` traits (`registry/driver.rs`); MCP, OpenAPI and CLI are drivers, and detection asks each in turn |
+| Plugin network | Plugin processes and HTTP clients reached any host, and read the data directory | One egress proxy: per-plugin `network:` lists, learn mode records hosts and suggests the list, private addresses refused; processes jailed (gVisor, bubblewrap or Seatbelt) with the store, other homes and `/secrets` hidden |
 | Sandbox filesystem | bubblewrap bound `/` read-only and Seatbelt allowed every read | The child sees only system programs and libraries, `/dev` and itself; the data directory and home are unreadable |
 | Principals | Scopes `search`, `execute`, `approve`; one registry, one store | Workspaces and roles resolved per request; connections granted per workspace |
 | Memory and approvals | Split by namespace, not by owner | Memory, proposals, events, scripts, triggers and run log kept per workspace |

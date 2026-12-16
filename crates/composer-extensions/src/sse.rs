@@ -25,8 +25,7 @@ pub struct SseTransport {
 }
 
 impl SseTransport {
-    pub async fn connect(url: &str, auth: Option<String>) -> anyhow::Result<Self> {
-        let http = reqwest::Client::new();
+    pub async fn connect(url: &str, auth: Option<String>, http: reqwest::Client) -> anyhow::Result<Self> {
         let sse_url = Url::parse(url)?;
         let mut req = http.get(sse_url.clone()).header("accept", "text/event-stream");
         if let Some(token) = &auth {
@@ -161,7 +160,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let transport = SseTransport::connect(&format!("http://{addr}/sse"), None).await.unwrap();
+        let transport =
+            SseTransport::connect(&format!("http://{addr}/sse"), None, reqwest::Client::new()).await.unwrap();
         assert_eq!(transport.post_url.as_str(), format!("http://{addr}/messages?session=1"));
         let client = serve(crate::mcp::Forwarder::new("test", Arc::new(crate::mcp::NoAsker)), transport).await.unwrap();
         let tools = client.list_all_tools().await.unwrap();
@@ -192,7 +192,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let err = SseTransport::connect(&format!("http://{addr}/sse"), None).await.err().unwrap().to_string();
+        let err = SseTransport::connect(&format!("http://{addr}/sse"), None, reqwest::Client::new())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("another origin"), "{err}");
     }
 }

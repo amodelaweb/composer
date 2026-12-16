@@ -87,6 +87,7 @@
     <table><thead><tr><th>Tool</th><th>Risk</th><th>Pin</th></tr></thead><tbody id="review-rows"></tbody></table>
     <div class="row" style="margin-top:.8rem"><button class="primary" id="pin">Save and pin</button><button id="review-close">Close</button></div>
     <div class="err" id="review-err"></div>
+    <div id="review-net"></div>
   </section>
 
   <section>
@@ -396,7 +397,34 @@ function renderReview(s) {
       h("td", {}, sel, t.risk === "unclassified" ? h("div", { class: "muted" }, "suggested") : ""),
       h("td", { class: t.pin === "ok" ? "ok" : "bad" }, t.pin));
   }));
+  if (s.network) renderNetwork(s);
   $("review").scrollIntoView({ behavior: "smooth" });
+}
+
+// Where its processes went, and the list that would allow just that.
+function renderNetwork(s) {
+  const n = s.network, seen = Object.entries(n.seen || {});
+  const mode = { learn: "Learning: any public host is allowed and recorded.", none: "No network.", list: "Only the hosts listed." }[n.mode];
+  const set = (network) => (ev) => busy(ev.target, $("net-err"), async () => {
+    renderReview(await api("PUT", `/servers/${encodeURIComponent(s.name)}/network`, { network }));
+  });
+  $("review-net").replaceChildren(
+    h("h3", {}, "Network"),
+    h("p", { class: "muted" }, mode, Array.isArray(n.network) ? " " + n.network.join(", ") : ""),
+    seen.length
+      ? h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Host"), h("th", {}, "Connections"), h("th", {}, "Refused"))),
+          h("tbody", {}, ...seen.map(([host, v]) => h("tr", {},
+            h("td", {}, h("code", {}, host)), h("td", {}, String(v.count)),
+            h("td", { class: v.denied ? "bad" : "muted" }, v.denied ? `${v.denied}: ${v.reason || ""}` : "—")))))
+      : h("p", { class: "muted" }, "No connections seen yet."),
+    n.suggested.length ? h("p", {}, "Suggested list: ", h("code", {}, n.suggested.join(", "))) : "",
+    s.inGit
+      ? h("p", { class: "muted" }, "Kept in git: set ", h("code", {}, "network:"), " under ", h("code", {}, "upstream:"), " in its manifest.")
+      : h("div", { class: "row" },
+          n.suggested.length ? h("button", { class: "primary", onclick: set(n.suggested) }, "Allow only these") : "",
+          h("button", { onclick: set("learn") }, "Learn"),
+          h("button", { onclick: set("none") }, "No network")),
+    h("div", { class: "err", id: "net-err" }));
 }
 $("pin").onclick = () => busy($("pin"), $("review-err"), async () => {
   const risk = {};

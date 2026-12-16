@@ -298,7 +298,10 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_TRIGGERS` | `$COMPOSER_PLUGINS/triggers` | trigger files in git (reloaded when they or their scripts change) |
 | `COMPOSER_WORKSPACE` | `default` | the workspace CLI commands act in |
 | `COMPOSER_ADAPTER_<NAME>` | none | URL of a sign-in adapter, e.g. `COMPOSER_ADAPTER_RELAY=http://127.0.0.1:8791` (see [docs/adapters.md](docs/adapters.md)) |
-| `COMPOSER_HOMES` | `homes` | where upstreams with `files:` get their private homes |
+| `COMPOSER_HOMES` | `homes` | where each plugin gets its private home (its `files:`, its caches) |
+| `COMPOSER_PLUGIN_JAIL` | auto | jail for plugin processes: `gvisor`, `bwrap`, `seatbelt` or `off`; auto picks the strongest that works and refuses to start without one (unless `COMPOSER_UNSAFE_NO_SANDBOX=1`) |
+| `COMPOSER_NETWORK_DEFAULT` | `learn` | what a plugin without a `network:` list may reach: `learn` (public hosts, recorded) or `deny` |
+| `COMPOSER_JAIL_HIDE` | none | more paths plugin processes must not see, `:`-separated (the store's folder, the homes and `/secrets` are always hidden) |
 | `COMPOSER_EXTENSIONS` | `$COMPOSER_PLUGINS/extensions` | extension programs to start (`<name>.yaml`) |
 | `COMPOSER_SCRIPTS` | `$COMPOSER_PLUGINS/scripts` | script files in git |
 | `COMPOSER_RUN_LOG` | `runs.jsonl` | an older run log, read once by `composer import` |
@@ -428,6 +431,26 @@ Membership is checked on every request, so a change applies at once.
   A run makes as many upstream calls as it needs (writes stay under each tool's hourly cap),
   several at once, so `Promise.all` really overlaps.
   Large arrays come back as `{count, items, truncated}`.
+- **Plugin network.** Plugins reach the network only through the Composer's egress
+  proxy. Their processes (`npx`, `uvx`, CLI tools, stdio servers, and commands probed when
+  you add one) run in a jail: gVisor in the container image, bubblewrap on Linux without
+  it, Seatbelt on macOS (`COMPOSER_PLUGIN_JAIL` picks one). The jail lets them reach only
+  the proxy and hides the store, the other plugins' homes and the orchestrator's secrets
+  (`/secrets`); each plugin keeps a home of its own under `COMPOSER_HOMES`. Their HTTP
+  clients (OpenAPI, remote MCP) use the same proxy. `network:` under `upstream:` lists
+  what a plugin may reach:
+
+  ```yaml
+  upstream:
+    network: [api.rappi.com, "*.pythonhosted.org", pypi.org, git.example.com:9418]
+  ```
+
+  A name without a port allows 80 and 443; `*.` covers subdomains; `none` blocks
+  everything. Without a list a plugin learns: any public host goes through and is
+  recorded, and the server's Review panel in the admin page shows what it reached with a
+  suggested list and an *Allow only these* button. Private addresses (loopback, LAN,
+  link-local, CGNAT) are refused unless a list names them. `COMPOSER_NETWORK_DEFAULT=deny`
+  gives plugins without a list no network.
 - **Pins.** A tool runs only if its definition matches `pins.json`; a changed definition
   is denied until it is pinned again (`composer pin` or the admin page).
 - **Risk and autonomy.** Every tool has a class (`read`, `write-soft`, `write-hard`).

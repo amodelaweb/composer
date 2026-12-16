@@ -145,6 +145,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/tags", get(list_tags))
         .route("/admin/api/tags/{name}", put(put_tag).delete(delete_tag))
         .route("/admin/api/servers/{name}/tags", put(server_tags))
+        .route("/admin/api/servers/{name}/network", put(server_network))
         .route("/admin/api/logout", post(logout))
         .layer(middleware::from_fn_with_state(admin.clone(), guard))
         // The adapter's view: what the human signs in through, behind this page's sign-in.
@@ -350,7 +351,51 @@ fn entry(a: &Admin, name: &str) -> Result<Arc<Entry>, (StatusCode, Json<Value>)>
 }
 
 async fn server(State(a): Adm, Path(name): Path<String>) -> Reply {
-    Ok(Json(detail(&*entry(&a, &name)?)))
+    Ok(Json(with_network(&a, &*entry(&a, &name)?)))
+}
+
+/// `detail` plus where the server's processes went: its policy, the hosts seen, the list that
+/// would allow them.
+fn with_network(a: &Admin, e: &Entry) -> Value {
+    let mut v = detail(e);
+    if let Ok(store) = a.registry.store() {
+        v["network"] = crate::egress::report(store.as_ref(), &e.name, e.network());
+    }
+    v
+}
+
+#[derive(Deserialize)]
+struct ServerNetwork {
+    /// A list of hosts, `none` or `learn`; null for the deployment's default.
+    network: Option<crate::egress::NetworkSpec>,
+}
+
+async fn server_network(State(a): Adm, Path(name): Path<String>, Json(n): Json<ServerNetwork>) -> Reply {
+    let e = entry(&a, &name)?;
+    let bad = |err: String| fail(StatusCode::BAD_REQUEST, err);
+    if let Some(spec) = &n.network {
+        spec.check().map_err(bad)?;
+    }
+    if e.source.in_git() {
+        let yaml = serde_norway::to_string(&json!({"network": n.network})).unwrap_or_default();
+        return Err(fail(
+            StatusCode::CONFLICT,
+            format!("{name} is kept in git: add under `upstream:` in its manifest:\n{yaml}"),
+        ));
+    }
+    let io = |err: anyhow::Error| bad(format!("{err:#}"));
+    let mut plugin =
+        a.registry.stored(&name).map_err(io)?.ok_or_else(|| io(anyhow::anyhow!("{name} is not stored")))?;
+    match &n.network {
+        Some(spec) => plugin.manifest["upstream"]["network"] = json!(spec),
+        None => {
+            if let Some(u) = plugin.manifest["upstream"].as_object_mut() {
+                u.remove("network");
+            }
+        }
+    }
+    let e = a.registry.save(plugin).await.map_err(io)?;
+    Ok(Json(with_network(&a, &e)))
 }
 
 #[derive(Deserialize)]
@@ -1088,6 +1133,29 @@ mod tests {
             json!({"name": "NOTES_TOKEN", "updatedAt": secrets["secrets"][0]["updatedAt"], "usedBy": ["notes"]})
         );
         assert!(!secrets.to_string().contains("k-123"));
+
+        // Network: learn mode until a list is set; the list is kept with its manifest and
+        // the server reconnects under it.
+        let (_, server) = call(Method::GET, format!("{base}/admin/api/servers/notes"), None).await;
+        assert_eq!(server["network"]["mode"], "learn", "{server}");
+        let list = json!({"network": ["notes.example.com", "*.example.org:8443"]});
+        let (status, server) = call(Method::PUT, format!("{base}/admin/api/servers/notes/network"), Some(list)).await;
+        assert_eq!((status, server["network"]["mode"].clone()), (StatusCode::OK, json!("list")), "{server}");
+        assert_eq!(
+            admin.registry.stored("notes").unwrap().unwrap().manifest["upstream"]["network"],
+            json!(["notes.example.com", "*.example.org:8443"])
+        );
+        let (status, err) = call(
+            Method::PUT,
+            format!("{base}/admin/api/servers/notes/network"),
+            Some(json!({"network": ["http://x"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+        let (_, server) =
+            call(Method::PUT, format!("{base}/admin/api/servers/notes/network"), Some(json!({"network": null}))).await;
+        assert_eq!(server["network"]["mode"], "learn");
+        assert!(admin.registry.stored("notes").unwrap().unwrap().manifest["upstream"].get("network").is_none());
 
         // Tags: the server's own, kept with its manifest, and custom ones per workspace.
         let (status, server) =

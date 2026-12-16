@@ -123,18 +123,20 @@ pub fn argv(cmd: &CliCommand, args: &Value) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Runs `cmd` with `args`; it is killed after `timeout` (the upstream's `timeout`).
+/// Runs `cmd` with `args` through `net`'s jail; it is killed after `timeout` (the upstream's
+/// `timeout`).
 pub async fn run(
     cmd: &CliCommand,
     args: &Value,
+    net: &composer_sdk::Net,
     env: &[(String, std::ffi::OsString)],
     timeout: Duration,
 ) -> Result<Value, String> {
     let argv = argv(cmd, args)?;
     let (program, rest) = argv.split_first().ok_or_else(|| format!("{}: empty argv", cmd.name))?;
-    let mut child = tokio::process::Command::new(program)
+    let mut child = net
+        .command(program)
         .args(rest)
-        .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -201,14 +203,18 @@ impl composer_sdk::Driver for Cli {
             let commands = commands_of(config)?;
             let tools = tools(&commands);
             Ok(composer_sdk::Connected {
-                session: Box::new(CliSession { commands, env: setup.env, timeout: setup.call_timeout }),
+                session: Box::new(CliSession { commands, env: setup.env, net: setup.net, timeout: setup.call_timeout }),
                 tools,
                 version: None,
             })
         })
     }
 
-    fn probe<'a>(&'a self, _: &'a str) -> futures::future::BoxFuture<'a, Option<composer_sdk::Detected>> {
+    fn probe<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a composer_sdk::Net,
+    ) -> futures::future::BoxFuture<'a, Option<composer_sdk::Detected>> {
         // Command templates are written by hand, not detected.
         Box::pin(async { None })
     }
@@ -217,6 +223,7 @@ impl composer_sdk::Driver for Cli {
 struct CliSession {
     commands: Vec<CliCommand>,
     env: composer_sdk::ChildEnv,
+    net: composer_sdk::Net,
     timeout: Duration,
 }
 
@@ -230,7 +237,7 @@ impl composer_sdk::Session for CliSession {
             let Some(cmd) = self.commands.iter().find(|c| c.name == tool) else {
                 return Err(composer_sdk::Failure::Upstream(format!("{tool} does not exist")));
             };
-            run(cmd, &args, &(self.env)(), self.timeout).await.map_err(composer_sdk::Failure::Upstream)
+            run(cmd, &args, &self.net, &(self.env)(), self.timeout).await.map_err(composer_sdk::Failure::Upstream)
         })
     }
 }
@@ -240,6 +247,8 @@ mod tests {
     use serde_json::json;
 
     use std::time::Duration;
+
+    use composer_sdk::Net;
 
     use super::{CliCommand, argv, run, tools};
 
@@ -296,12 +305,12 @@ params:
                 .unwrap();
         let path = std::env::var_os("PATH").unwrap();
         let second = Duration::from_secs(1);
-        let out = run(&c, &json!({"word": "$(id)"}), &[("PATH".into(), path)], second).await.unwrap();
+        let out = run(&c, &json!({"word": "$(id)"}), &Net::open(), &[("PATH".into(), path)], second).await.unwrap();
         assert_eq!(out, json!({"said": "$(id)"}));
         let fail: CliCommand = serde_norway::from_str("name: f\nargv: [/bin/sh, -c, 'echo nope >&2; exit 3']").unwrap();
-        assert!(run(&fail, &json!({}), &[], second).await.unwrap_err().contains("nope"));
+        assert!(run(&fail, &json!({}), &Net::open(), &[], second).await.unwrap_err().contains("nope"));
         // The upstream's `timeout` bounds each run.
         let slow: CliCommand = serde_norway::from_str("name: slow\nargv: [/bin/sleep, '5']").unwrap();
-        assert_eq!(run(&slow, &json!({}), &[], second).await.unwrap_err(), "slow: timed out after 1s");
+        assert_eq!(run(&slow, &json!({}), &Net::open(), &[], second).await.unwrap_err(), "slow: timed out after 1s");
     }
 }

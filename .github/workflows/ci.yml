@@ -36,6 +36,15 @@ jobs:
       # The executor sandbox on Linux: bubblewrap; curl for the sandbox network probe.
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y bubblewrap curl
+      # gVisor, the jail plugin processes run in: its test runs only where it is installed.
+      # Ubuntu limits unprivileged user namespaces to programs with an AppArmor profile.
+      - if: runner.os == 'Linux'
+        run: |
+          curl -fsSLo /tmp/gvisor.tar.bz2 "https://storage.googleapis.com/gvisor/releases/release/20261207.4/x86_64/gvisor.tar.bz2"
+          echo "acef18193eb7922ce0b3eb04c8b958779a34eec4f198ad00e16774930c80ce9ddd999fa3e2f34bbe8323c51c9688a98ba063baa835b75e95ec56e7f6302332c9  /tmp/gvisor.tar.bz2" | sha512sum -c -
+          sudo tar -xjf /tmp/gvisor.tar.bz2 -C /usr/local/bin runsc gvisor-bin
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          echo COMPOSER_TEST_GVISOR=1 >> "$GITHUB_ENV"
       # The extension API's acceptance test builds the Go example extension.
       - uses: actions/setup-go@v5
         with:

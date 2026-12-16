@@ -42,11 +42,12 @@ pub async fn load(
     spec: &OpenApiSpec,
     files: &dyn composer_sdk::Files,
     token: Option<String>,
+    http: reqwest::Client,
 ) -> anyhow::Result<(Api, Vec<Tool>)> {
     let base = Url::parse(&spec.base_url)?;
     let text = if spec.spec.starts_with("http://") || spec.spec.starts_with("https://") {
         let url = Url::parse(&spec.spec)?;
-        let mut req = reqwest::Client::new().get(url.clone());
+        let mut req = http.get(url.clone());
         // The API's own token, sent only to the API's own origin.
         if let Some(t) = token.as_ref().filter(|_| url.origin() == base.origin()) {
             req = req.bearer_auth(t);
@@ -58,7 +59,7 @@ pub async fn load(
     let doc: Value = serde_norway::from_str(&text).context("parsing OpenAPI document")?;
     let (ops, tools) = operations(&doc, &spec.operations)?;
     let version = doc.pointer("/info/version").and_then(Value::as_str).map(str::to_string);
-    Ok((Api { version, base, ops, http: reqwest::Client::new(), token }, tools))
+    Ok((Api { version, base, ops, http, token }, tools))
 }
 
 fn operations(doc: &Value, only: &[String]) -> anyhow::Result<(HashMap<String, Op>, Vec<Tool>)> {
@@ -266,13 +267,17 @@ impl composer_sdk::Driver for OpenApi {
         setup: composer_sdk::Setup<'a>,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<composer_sdk::Connected>> {
         Box::pin(async move {
-            let (api, tools) = load(&spec_of(config)?, setup.files, setup.token).await?;
+            let (api, tools) = load(&spec_of(config)?, setup.files, setup.token, setup.net.http).await?;
             let version = api.version.clone();
             Ok(composer_sdk::Connected { session: Box::new(api), tools, version })
         })
     }
 
-    fn probe<'a>(&'a self, input: &'a str) -> futures::future::BoxFuture<'a, Option<composer_sdk::Detected>> {
+    fn probe<'a>(
+        &'a self,
+        input: &'a str,
+        _: &'a composer_sdk::Net,
+    ) -> futures::future::BoxFuture<'a, Option<composer_sdk::Detected>> {
         Box::pin(async move {
             if !crate::probe::is_url(input) {
                 return None;

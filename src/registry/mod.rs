@@ -105,6 +105,9 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source) -> an
         anyhow::bail!("plugin {}: workspace {bad:?} is not a valid name", m.name);
     }
     crate::tags::check(&m.tags).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
+    if let Some(n) = &m.upstream.network {
+        n.check().map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
+    }
     for tags in m.tool_tags.values() {
         crate::tags::check(tags).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
     }
@@ -242,6 +245,10 @@ pub struct UpstreamSpec {
     /// their session from a file, e.g. `.rappi-config.json`.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
+    /// Hosts its processes and HTTP clients may reach (`api.example.com`, `*.example.com`,
+    /// `host:8443`), `none`, or `learn`. Left out: learn mode, where any public host is allowed
+    /// and recorded so the admin page can suggest the list.
+    pub network: Option<crate::egress::NetworkSpec>,
     #[serde(flatten)]
     pub config: driver::Config,
 }
@@ -338,6 +345,11 @@ pub struct Entry {
 
 impl Entry {
     /// Risk class from the manifest; anything outside the known classes is unclassified.
+    /// The hosts its processes and HTTP clients may reach, as its manifest says.
+    pub fn network(&self) -> Option<&crate::egress::NetworkSpec> {
+        self.spec.network.as_ref()
+    }
+
     pub fn granted(&self, workspace: &str) -> bool {
         self.workspaces.iter().any(|w| w == workspace)
     }
@@ -486,6 +498,7 @@ impl Entry {
             env: vec![],
             timeout: None,
             files: BTreeMap::new(),
+            network: None,
             config: Default::default(),
         };
         Entry {
@@ -521,11 +534,20 @@ impl Entry {
     async fn connect(&self) -> anyhow::Result<Conn> {
         let driver = drivers::for_config(&self.spec.config)?;
         let (token, expires) = self.token().await?;
-        // Tools that read their session from a file get it written into a home of their own.
-        let home = (!self.spec.files.is_empty()).then(|| homes_dir().join(&self.name));
+        // A home of its own: the server's is hidden from jailed processes, and tools that read
+        // their session from a file get it written there.
+        let jailed = crate::egress::current().is_some();
+        let home = (jailed || !self.spec.files.is_empty()).then(|| homes_dir().join(&self.name));
         if let Some(h) = &home {
+            std::fs::create_dir_all(h).with_context(|| format!("creating {}", h.display()))?;
             crate::signin::write_files(h, &self.spec.files, crate::secrets::lookup)?;
         }
+        let folder = match &self.source {
+            Source::Git(dir) => Some(dir.as_path()),
+            Source::Store(_) => None,
+        };
+        let net = crate::egress::net_for(&self.name, self.spec.network.as_ref(), home.as_deref(), folder)
+            .context("setting up its network")?;
         let env = {
             let (names, base) = (self.spec.env.clone(), BASE_ENV);
             Arc::new(move || {
@@ -545,6 +567,7 @@ impl Entry {
             env,
             asker: self.asker.clone(),
             call_timeout,
+            net,
         };
         let connected = driver.connect(&self.spec.config, setup).await?;
         *self.tools.write().expect("tools lock") = Ok(connected.tools);
@@ -625,7 +648,7 @@ impl Registry {
         Ok(self)
     }
 
-    fn store(&self) -> anyhow::Result<&Arc<dyn crate::memory::MemoryStore>> {
+    pub fn store(&self) -> anyhow::Result<&Arc<dyn crate::memory::MemoryStore>> {
         self.store.as_ref().context("this registry keeps no plugins of its own")
     }
 
