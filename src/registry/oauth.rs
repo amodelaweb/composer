@@ -12,6 +12,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// Fixed so it can be registered as a redirect URI on a Web application client.
@@ -378,7 +379,14 @@ impl std::error::Error for TokenError {}
 
 async fn token_request(url: &str, form: &[(&str, &str)]) -> Result<TokenResponse, TokenError> {
     let other = |e: reqwest::Error| TokenError::Other(e.into());
-    let res = reqwest::Client::new().post(url).form(form).send().await.map_err(other)?;
+    // GitHub answers in form encoding unless asked for JSON.
+    let res = reqwest::Client::new()
+        .post(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(form)
+        .send()
+        .await
+        .map_err(other)?;
     let status = res.status();
     if !status.is_success() {
         // Provider error bodies carry an error code, never the secret we sent.
@@ -389,7 +397,32 @@ async fn token_request(url: &str, form: &[(&str, &str)]) -> Result<TokenResponse
             TokenError::Other(anyhow::anyhow!(msg))
         });
     }
-    res.json().await.map_err(other)
+    parse_tokens(&res.text().await.map_err(other)?)
+}
+
+/// A token response as JSON or, from providers that ignore `Accept`, form encoding. An `error`
+/// in a 200 answer (GitHub's way of saying the code is bad) is a refusal.
+fn parse_tokens(body: &str) -> Result<TokenResponse, TokenError> {
+    let v: Value = serde_json::from_str(body).unwrap_or_else(|_| {
+        let pairs = reqwest::Url::parse(&format!("http://x/?{}", body.trim()))
+            .map(|u| u.query_pairs().map(|(k, v)| (k.into_owned(), Value::String(v.into_owned()))).collect())
+            .unwrap_or_default();
+        Value::Object(pairs)
+    });
+    if let Some(e) = v.get("error").and_then(Value::as_str) {
+        let why = v.get("error_description").and_then(Value::as_str).unwrap_or("");
+        return Err(TokenError::Refused(format!("token endpoint refused: {e} {why}").trim().to_string()));
+    }
+    let expires_in = v.get("expires_in").and_then(|e| e.as_u64().or_else(|| e.as_str()?.parse().ok()));
+    Ok(TokenResponse {
+        access_token: v
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| TokenError::Other(anyhow::anyhow!("token endpoint answered without an access_token")))?
+            .to_string(),
+        expires_in,
+        refresh_token: v.get("refresh_token").and_then(Value::as_str).map(str::to_string),
+    })
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -430,6 +463,26 @@ mod tests {
             Ok(Json(json!({"access_token": "a1", "expires_in": 120, "token_type": "Bearer"})))
         } else {
             Err((axum::http::StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#.into()))
+        }
+    }
+
+    #[test]
+    fn token_answers_are_read_as_json_or_form_and_errors_refuse() {
+        let json =
+            super::parse_tokens(r#"{"access_token": "a1", "expires_in": 3600, "refresh_token": "r1"}"#).ok().unwrap();
+        assert_eq!(
+            (json.access_token.as_str(), json.expires_in, json.refresh_token.as_deref()),
+            ("a1", Some(3600), Some("r1"))
+        );
+        // GitHub without Accept: application/json.
+        let form = super::parse_tokens("access_token=gho_x&scope=repo&token_type=bearer").ok().unwrap();
+        assert_eq!((form.access_token.as_str(), form.refresh_token), ("gho_x", None));
+        // GitHub's bad code comes back as 200 with an error.
+        match super::parse_tokens(
+            r#"{"error": "bad_verification_code", "error_description": "The code passed is incorrect or expired."}"#,
+        ) {
+            Err(super::TokenError::Refused(m)) => assert!(m.contains("bad_verification_code"), "{m}"),
+            _ => panic!("not refused"),
         }
     }
 

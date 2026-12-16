@@ -170,7 +170,7 @@ fn check(s: &Script, all: &[Script], registry: &Registry, ws: &str) -> Vec<Probl
 }
 
 /// `ns.method(` occurrences for known namespaces and `scripts`, skipping strings and comments.
-fn calls(code: &str, namespaces: &[&str]) -> BTreeSet<(String, String)> {
+pub(crate) fn calls(code: &str, namespaces: &[&str]) -> BTreeSet<(String, String)> {
     let src = strip(code);
     let mut out = BTreeSet::new();
     let bytes: Vec<char> = src.chars().collect();
