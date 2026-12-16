@@ -104,8 +104,14 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source) -> an
     if let Some(bad) = m.workspaces.iter().find(|w| !crate::auth::valid_workspace(w)) {
         anyhow::bail!("plugin {}: workspace {bad:?} is not a valid name", m.name);
     }
+    crate::tags::check(&m.tags).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
+    for tags in m.tool_tags.values() {
+        crate::tags::check(tags).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
+    }
     let (provides, provides_calls) = load_provides(&m, &source)?;
     Ok(Entry {
+        tags: m.tags,
+        tool_tags: m.tool_tags,
         workspaces: m.workspaces,
         signin: m.signin,
         provides,
@@ -193,6 +199,12 @@ pub struct Manifest {
     /// How a human signs in when the service has no API login: a sign-in adapter and its
     /// settings, which only the adapter reads (see `signin.rs`).
     pub signin: Option<crate::signin::SigninSpec>,
+    /// Groups the whole server belongs to, for discovery: `[finance, shared-expenses]`.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// More tags for single tools, by upstream name: `{ expense_create: [money-out] }`.
+    #[serde(default)]
+    pub tool_tags: BTreeMap<String, Vec<String>>,
 }
 
 fn default_grants() -> Vec<String> {
@@ -309,6 +321,9 @@ pub struct Entry {
     pub provides: Vec<capabilities::Provider>,
     /// Per provided capability: verb -> provider tools it calls.
     pub provides_calls: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// The manifest's `tags` (the whole server) and `tool_tags` (by upstream tool name).
+    pub tags: Vec<String>,
+    pub tool_tags: BTreeMap<String, Vec<String>>,
     spec: UpstreamSpec,
     /// Last discovered definitions, or why discovery failed.
     pub tools: RwLock<Result<Vec<Tool>, String>>,
@@ -325,6 +340,26 @@ impl Entry {
     /// Risk class from the manifest; anything outside the known classes is unclassified.
     pub fn granted(&self, workspace: &str) -> bool {
         self.workspaces.iter().any(|w| w == workspace)
+    }
+
+    /// What groups `tool` for discovery, besides custom tags: the manifest's tags for the
+    /// server and for the tool, its risk class, and the capabilities it serves.
+    pub fn tags_of(&self, tool: &str) -> Vec<String> {
+        let js = js_name(tool);
+        let mut tags = self.tags.clone();
+        tags.extend(self.tool_tags.get(tool).or_else(|| self.tool_tags.get(&js)).into_iter().flatten().cloned());
+        let risk = self.risk_of(tool);
+        if risk != "unclassified" {
+            tags.push(risk.to_string());
+        }
+        for (capability, verbs) in &self.provides_calls {
+            if verbs.values().flatten().any(|t| t == tool || *t == js) {
+                tags.push(capability.clone());
+            }
+        }
+        tags.sort();
+        tags.dedup();
+        tags
     }
 
     pub fn risk_of(&self, tool: &str) -> &str {
@@ -465,6 +500,8 @@ impl Entry {
             defaults: BTreeMap::new(),
             provides: vec![],
             provides_calls: BTreeMap::new(),
+            tags: Vec::new(),
+            tool_tags: BTreeMap::new(),
             spec,
             tools: RwLock::new(tools),
             version: RwLock::new(None),
@@ -550,6 +587,8 @@ pub struct Registry {
     entries: RwLock<Vec<Arc<Entry>>>,
     pub approvals: Approvals,
     pub grants: Grants,
+    /// Custom tags people define per workspace.
+    pub tags: crate::tags::Tags,
     /// Where the plugins added at runtime are kept; none in a git-only registry (CLI, tests).
     store: Option<Arc<dyn crate::memory::MemoryStore>>,
 }
@@ -560,6 +599,7 @@ impl Registry {
             entries: RwLock::new(entries.into_iter().map(Arc::new).collect()),
             approvals: Approvals::default(),
             grants: Grants::default(),
+            tags: Default::default(),
             store: None,
         }
     }
@@ -580,6 +620,7 @@ impl Registry {
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         self.entries = RwLock::new(entries);
+        self.tags = crate::tags::Tags::with_store(store.clone());
         self.store = Some(store);
         Ok(self)
     }
@@ -1001,6 +1042,33 @@ mod tests {
         registry.delete("weather").unwrap();
         assert!(registry.stored("weather").unwrap().is_none() && registry.entries().len() == 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tags_come_from_the_manifest_the_risk_class_and_capabilities() {
+        use std::collections::BTreeMap;
+        let mut e = super::Entry::fixture(
+            "notes",
+            BTreeMap::from([("add_note".into(), "write-soft".into()), ("find-notes".into(), "read".into())]),
+            BTreeMap::new(),
+            Ok(vec![]),
+        );
+        e.tags = vec!["personal".into()];
+        e.tool_tags = BTreeMap::from([("add_note".into(), vec!["capture".into()])]);
+        e.provides_calls =
+            BTreeMap::from([("tasks".into(), BTreeMap::from([("find".into(), vec!["findNotes".into()])]))]);
+        assert_eq!(e.tags_of("add_note"), ["capture", "personal", "write-soft"]);
+        assert_eq!(e.tags_of("find-notes"), ["personal", "read", "tasks"], "capabilities name tools by their JS name");
+        assert_eq!(e.tags_of("other"), ["personal"], "unclassified is not a tag");
+
+        let bad = |tags: &str| {
+            let m: super::Manifest =
+                serde_norway::from_str(&format!("name: x\nupstream: {{ command: x }}\n{tags}")).unwrap();
+            super::entry_from(m, BTreeMap::new(), super::Source::Store(BTreeMap::new())).err().map(|e| e.to_string())
+        };
+        assert!(bad("tags: [Finance]").unwrap().contains("lower-case"));
+        assert!(bad("tool_tags: { a: [\"no spaces\"] }").unwrap().contains("lower-case"));
+        assert!(bad("tags: [finance]\ntool_tags: { a: [money-out] }").is_none());
     }
 
     #[test]

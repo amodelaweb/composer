@@ -49,6 +49,9 @@ pub struct Script {
     /// Other saved scripts it calls.
     #[serde(default)]
     pub scripts: Vec<String>,
+    /// Groups it belongs to, for discovery: `[finance]`.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

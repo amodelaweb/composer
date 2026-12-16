@@ -16,6 +16,7 @@ mod scripts;
 mod secrets;
 mod server;
 mod signin;
+mod tags;
 mod telemetry;
 mod triggers;
 

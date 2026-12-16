@@ -900,6 +900,9 @@ pub struct SaveScriptArgs {
     /// Overwrite a script of the same name.
     #[serde(default)]
     pub replace: bool,
+    /// Groups it belongs to, for discovery: lower-case words like `finance`.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// A trigger to save in the caller's workspace: when it fires, the saved script `run` runs.
@@ -1091,6 +1094,15 @@ impl ServerHandler for Composer {
         // it answers in text only.
         if !views {
             tools.iter_mut().filter(|t| t.name == "execute").for_each(|t| t.meta = None);
+        }
+        // The groups an agent can narrow down by, before its first query.
+        let ws = workspace(&ctx);
+        if can("search")
+            && let Some(line) = catalog::tag_line(&self.registry, &self.scripts_in(&ws).load().0, &ws)
+        {
+            for t in tools.iter_mut().filter(|t| t.name == "search") {
+                t.description = Some(format!("{}{line}", t.description.as_deref().unwrap_or_default()).into());
+            }
         }
         let scripts = if can("execute") { self.scripts_in(&workspace(&ctx)).load().0 } else { vec![] };
         for s in scripts.into_iter().filter(|s| s.tool && s.enabled) {
@@ -1316,6 +1328,7 @@ impl Composer {
     /// Writes script `a` into `workspace`'s folder if it passes lint; the old one stays otherwise.
     fn save(&self, workspace: &str, a: SaveScriptArgs) -> Result<Value, Vec<String>> {
         runtime::compiles(&a.code).map_err(|e| vec![format!("code does not compile: {e}")])?;
+        crate::tags::check(&a.tags).map_err(|e| vec![e])?;
         let shelf = self.scripts_in(workspace);
         if shelf.in_git(&a.name) {
             return Err(vec![format!("script {} is kept in git; change it there", a.name)]);
@@ -1330,7 +1343,7 @@ impl Composer {
         };
         let script = json!({
             "name": a.name, "description": a.description, "params": a.params, "code": a.code,
-            "tool": a.tool, "uses": uses, "scripts": scripts,
+            "tool": a.tool, "uses": uses, "scripts": scripts, "tags": a.tags,
         });
         shelf.put(&a.name, Some(script), "agent").map_err(|e| vec![e])?;
         let report = crate::lint::lint(&self.registry, &shelf, std::slice::from_ref(&a.name), false);
@@ -2412,6 +2425,11 @@ mod wire {
         let (client, _) = connect(url, ProtocolVersion::LATEST, true).await;
         let names: Vec<String> = client.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
         assert_eq!(names, ["connect", "search", "wait_for_event"]);
+        // The search description names the groups to narrow down by.
+        let tools = client.list_all_tools().await.unwrap();
+        let search =
+            tools.iter().find(|t| t.name == "search").unwrap().description.as_deref().unwrap_or_default().to_string();
+        assert!(search.contains("Tags here: ") && search.contains("script ("), "{search}");
         assert_eq!(execute(&client, "() => 1").await["error"], "token:test lacks the execute scope");
 
         // Without approve, a write is never offered for approval in chat, though this client would answer.

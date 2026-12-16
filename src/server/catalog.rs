@@ -1,6 +1,6 @@
 //! GraphQL catalog over the registry: the agent selects only the fields it needs.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_graphql::{Context, EmptyMutation, EmptySubscription, Json, Object, SimpleObject};
 use rmcp::model::Tool;
@@ -11,6 +11,7 @@ use crate::{
     policy::{self, Decision, Rule, approvals::Proposal},
     registry::{Entry, Registry, js_name},
     scripts,
+    tags::Custom,
     telemetry::RunLog,
 };
 
@@ -20,13 +21,14 @@ const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
 
 /// The `search` tool description: compact SDL so the agent never needs introspection.
-pub const SEARCH_DESCRIPTION: &str = "Query the catalog of upstream MCP servers, their tools and saved scripts with GraphQL. Start with { find(query: \"what you want to do\") { kind name summary typescript } }: it ranks saved scripts, capability verbs (mail, calendar, tasks) and upstream tools by your words and returns each one's TypeScript interface, ready to call in execute. A saved script costs less than new code. Select only the fields you need; { declarations(upstream: \"todoist\") } gives a whole upstream. Tools with risk unclassified are denied.
-type Query { find(query: String!, limit: Int = 5): [Hit!]!  triggers: JSON!  grants: JSON!  capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, limit: Int = 20): [Tool!]! }
-type Upstream { name: String!  namespace: String!  connected: Boolean!  error: String  toolCount: Int!  tools(match: String, limit: Int = 20): [Tool!]! }
-type Script { name: String!  description: String!  signature: String!  enabled: Boolean!  tool: Boolean!  uses: JSON!  inputSchema: JSON! }
+pub const SEARCH_DESCRIPTION: &str = "Query the catalog of upstream MCP servers, their tools and saved scripts with GraphQL. Start with { find(query: \"what you want to do\") { kind name summary typescript } }: it ranks saved scripts, capability verbs (mail, calendar, tasks) and upstream tools by your words and their tags and returns each one's TypeScript interface, ready to call in execute. To narrow down step by step: { tags { name count description } }, then { tools(tag: \"…\") { name summary } } or find(query, tag), then the typescript of the few you need. A saved script costs less than new code. Select only the fields you need; { declarations(upstream: \"todoist\") } gives a whole upstream. Tools with risk unclassified are denied.
+type Query { find(query: String!, tag: String, limit: Int = 5): [Hit!]!  tags: [Tag!]!  triggers: JSON!  grants: JSON!  capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, tag: String, limit: Int = 20): [Tool!]! }
+type Tag { name: String!  count: Int!  description: String!  source: String! }
+type Upstream { name: String!  namespace: String!  connected: Boolean!  error: String  toolCount: Int!  tags: [String!]!  tools(match: String, tag: String, limit: Int = 20): [Tool!]! }
+type Script { name: String!  description: String!  signature: String!  enabled: Boolean!  tool: Boolean!  tags: [String!]!  uses: JSON!  inputSchema: JSON! }
 type Proposal { id: String!  tool: String!  args: JSON!  reason: String!  status: String!  result: JSON  error: String  createdAt: Int! }
-type Hit { kind: String!  name: String!  summary: String!  typescript: String!  risk: String  mode: String }
-type Tool { typescript: String!  name: String!  upstream: String!  risk: String!  suggestedRisk: String!  pin: String!  mode: String!  summary: String!  description: String!  signature: String!  inputSchema: JSON!  outputSchema: JSON }";
+type Hit { kind: String!  name: String!  summary: String!  typescript: String!  tags: [String!]!  risk: String  mode: String }
+type Tool { typescript: String!  name: String!  upstream: String!  tags: [String!]!  risk: String!  suggestedRisk: String!  pin: String!  mode: String!  summary: String!  description: String!  signature: String!  inputSchema: JSON!  outputSchema: JSON }";
 
 /// Where saved scripts are read from, on every query.
 pub struct ScriptsDir(pub scripts::Shelf);
@@ -57,13 +59,26 @@ pub struct Query;
 impl Query {
     /// Everything callable, ranked by the words of `query`: saved scripts, capability verbs
     /// and upstream tools, each with the TypeScript to call it.
-    async fn find(&self, ctx: &Context<'_>, query: String, #[graphql(default = 5)] limit: i32) -> Vec<Hit> {
+    async fn find(
+        &self,
+        ctx: &Context<'_>,
+        query: String,
+        tag: Option<String>,
+        #[graphql(default = 5)] limit: i32,
+    ) -> Vec<Hit> {
         let words = words(&query);
         let limit = (limit.max(0) as usize).min(MAX_LIMIT);
+        let custom = custom(ctx);
+        let wanted = |tags: &[String]| tag.as_ref().is_none_or(|t| tags.contains(t));
         let mut hits: Vec<(Rank, Hit)> = Vec::new();
         for s in ctx.data_unchecked::<ScriptsDir>().0.load().0.into_iter().filter(|s| s.enabled) {
+            let tags = script_tags(&s, &custom);
+            if !wanted(&tags) {
+                continue;
+            }
             let params: Vec<String> = s.params.keys().cloned().collect();
-            let fields = [(s.name.clone(), 3), (s.description.clone(), 1), (params.join(" "), 1)];
+            let mut fields = vec![(s.name.clone(), 3), (s.description.clone(), 1), (params.join(" "), 1)];
+            fields.extend(tag_fields(&tags, &custom));
             if let Some(mut rank) = rank(&words, &fields) {
                 rank.1 += 1; // a saved script sends no code: prefer it on a tie
                 let doc = s.description.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -76,6 +91,7 @@ impl Query {
                         name: format!("scripts.{}", s.name),
                         summary: doc,
                         typescript,
+                        tags,
                         risk: None,
                         mode: None,
                     },
@@ -92,6 +108,10 @@ impl Query {
                 })
                 .collect();
             if accounts.is_empty() {
+                continue;
+            }
+            let tags = vec![c.name.to_string()];
+            if !wanted(&tags) {
                 continue;
             }
             for (verb, args) in c.verbs {
@@ -113,6 +133,7 @@ impl Query {
                             name: format!("{}.all.{verb}", c.name),
                             summary,
                             typescript,
+                            tags: tags.clone(),
                             risk: None,
                             mode: None,
                         },
@@ -123,8 +144,14 @@ impl Query {
         for e in registry.entries_in(workspace(ctx)) {
             let Ok(tools) = e.snapshot() else { continue };
             for t in &tools {
-                if let Some(rank) = rank(&words, &tool_fields(&e, t)) {
-                    let info = info(&e, t, registry.rule_for(workspace(ctx), &e, &t.name, e.risk_of(&t.name)));
+                let tags = tool_tags(&e, t, &custom);
+                if !wanted(&tags) {
+                    continue;
+                }
+                let fields: Vec<(String, u32)> =
+                    tool_fields(&e, t).into_iter().chain(tag_fields(&tags, &custom)).collect();
+                if let Some(rank) = rank(&words, &fields) {
+                    let info = info(&e, t, registry.rule_for(workspace(ctx), &e, &t.name, e.risk_of(&t.name)), tags);
                     hits.push((
                         rank,
                         Hit {
@@ -132,6 +159,7 @@ impl Query {
                             name: info.name,
                             summary: info.summary,
                             typescript: info.typescript,
+                            tags: info.tags,
                             risk: Some(info.risk),
                             mode: Some(info.mode),
                         },
@@ -141,6 +169,12 @@ impl Query {
         }
         hits.sort_by_key(|h| std::cmp::Reverse(h.0));
         hits.into_iter().take(limit).map(|(_, h)| h).collect()
+    }
+
+    /// The groups of this workspace's tools and scripts, most members first. List them first,
+    /// then `tools(tag:)` or `find(query, tag:)` for one group.
+    async fn tags(&self, ctx: &Context<'_>) -> Vec<TagInfo> {
+        tag_summary(registry(ctx), &ctx.data_unchecked::<ScriptsDir>().0.load().0, workspace(ctx))
     }
 
     /// Triggers (schedules, webhooks, upstream events) with their last runs, the event types
@@ -184,6 +218,7 @@ impl Query {
                     .is_none_or(|n| s.name.to_lowercase().contains(n) || s.description.to_lowercase().contains(n))
             })
             .map(|s| {
+                let tags = script_tags(&s, &custom(ctx));
                 let schema = s.input_schema();
                 let uses: serde_json::Map<String, Value> = s
                     .uses
@@ -196,6 +231,7 @@ impl Query {
                     description: s.description.trim().to_string(),
                     enabled: s.enabled,
                     tool: s.tool,
+                    tags,
                     uses: Json(Value::Object(uses)),
                     input_schema: Json(schema),
                 }
@@ -243,6 +279,7 @@ impl Query {
         ctx: &Context<'_>,
         #[graphql(name = "match")] pattern: Option<String>,
         upstream: Option<String>,
+        tag: Option<String>,
         limit: Option<i32>,
     ) -> Vec<ToolInfo> {
         let entries: Vec<Arc<Entry>> = registry(ctx)
@@ -253,7 +290,7 @@ impl Query {
                 None => true,
             })
             .collect();
-        find(ctx, entries.iter().map(|e| e.as_ref()), pattern.as_deref(), limit)
+        find(ctx, entries.iter().map(|e| e.as_ref()), pattern.as_deref(), tag.as_deref(), limit)
     }
 }
 
@@ -278,13 +315,18 @@ impl Upstream {
     async fn tool_count(&self) -> usize {
         self.entry.snapshot().map_or(0, |t| t.len())
     }
+    /// The manifest's tags for the whole server.
+    async fn tags(&self) -> Vec<String> {
+        self.entry.tags.clone()
+    }
     async fn tools(
         &self,
         ctx: &Context<'_>,
         #[graphql(name = "match")] pattern: Option<String>,
+        tag: Option<String>,
         limit: Option<i32>,
     ) -> Vec<ToolInfo> {
-        find(ctx, std::iter::once(self.entry.as_ref()), pattern.as_deref(), limit)
+        find(ctx, std::iter::once(self.entry.as_ref()), pattern.as_deref(), tag.as_deref(), limit)
     }
 }
 
@@ -297,6 +339,8 @@ pub struct Hit {
     summary: String,
     /// The interface and the call, as TypeScript.
     typescript: String,
+    /// Groups it belongs to: see `tags`.
+    tags: Vec<String>,
     /// For tools: read, write-soft, write-hard or unclassified (denied).
     risk: Option<String>,
     /// For tools: auto, conditional, approve or deny.
@@ -310,6 +354,8 @@ pub struct ToolInfo {
     /// Callable path inside execute, e.g. `gmailWork.search_threads`.
     name: String,
     upstream: String,
+    /// Groups it belongs to: the manifest's, its risk class, its capabilities and custom ones.
+    tags: Vec<String>,
     /// read, write-soft, write-hard or unclassified (denied).
     risk: String,
     /// Class proposed from the upstream's hints, to copy into the risk map.
@@ -337,6 +383,7 @@ pub struct ScriptInfo {
     enabled: bool,
     /// Also listed as its own MCP tool.
     tool: bool,
+    tags: Vec<String>,
     /// Upstream versions and tools it depends on and may call.
     uses: Json<Value>,
     input_schema: Json<Value>,
@@ -379,18 +426,25 @@ fn find<'a>(
     ctx: &Context<'_>,
     entries: impl Iterator<Item = &'a Entry>,
     pattern: Option<&str>,
+    tag: Option<&str>,
     limit: Option<i32>,
 ) -> Vec<ToolInfo> {
     let limit = limit.map_or(DEFAULT_LIMIT, |l| (l.max(0) as usize).min(MAX_LIMIT));
     let query = pattern.map(words).unwrap_or_default();
+    let custom = custom(ctx);
     let mut hits: Vec<(Rank, ToolInfo)> = Vec::new();
     for e in entries {
         let Ok(tools) = e.snapshot() else { continue };
         for t in &tools {
-            let rank = if query.is_empty() { Some(Rank(1, 0)) } else { rank(&query, &tool_fields(e, t)) };
+            let tags = tool_tags(e, t, &custom);
+            if tag.is_some_and(|want| !tags.iter().any(|t| t == want)) {
+                continue;
+            }
+            let fields: Vec<(String, u32)> = tool_fields(e, t).into_iter().chain(tag_fields(&tags, &custom)).collect();
+            let rank = if query.is_empty() { Some(Rank(1, 0)) } else { rank(&query, &fields) };
             if let Some(r) = rank {
                 let rule = registry(ctx).rule_for(workspace(ctx), e, &t.name, e.risk_of(&t.name));
-                hits.push((r, info(e, t, rule)));
+                hits.push((r, info(e, t, rule, tags)));
             }
         }
     }
@@ -417,6 +471,107 @@ fn tool_fields(e: &Entry, t: &Tool) -> [(String, u32); 4] {
         (params.join(" "), 1),
     ]
 }
+
+/// The custom tags of the request's workspace.
+fn custom(ctx: &Context<'_>) -> Vec<Custom> {
+    registry(ctx).tags.list(workspace(ctx))
+}
+
+/// `own` and the custom tags that cover `name`, sorted, each once.
+fn with_custom(mut own: Vec<String>, name: &str, custom: &[Custom]) -> Vec<String> {
+    own.extend(custom.iter().filter(|c| c.covers(name)).map(|c| c.name.clone()));
+    own.sort();
+    own.dedup();
+    own
+}
+
+fn tool_tags(e: &Entry, t: &Tool, custom: &[Custom]) -> Vec<String> {
+    with_custom(e.tags_of(&t.name), &format!("{}.{}", e.namespace, js_name(&t.name)), custom)
+}
+
+fn script_tags(s: &scripts::Script, custom: &[Custom]) -> Vec<String> {
+    let mut own = s.tags.clone();
+    own.push("script".into());
+    with_custom(own, &format!("scripts.{}", s.name), custom)
+}
+
+/// What tags add to a search: the tag names, and the descriptions of the custom ones, so a
+/// use case described in words ranks its tools.
+fn tag_fields(tags: &[String], custom: &[Custom]) -> [(String, u32); 2] {
+    let described: Vec<&str> =
+        custom.iter().filter(|c| tags.contains(&c.name)).map(|c| c.description.as_str()).collect();
+    [(tags.join(" "), 2), (described.join(" "), 1)]
+}
+
+/// Tags Composer gives on its own, and what they mean.
+const AUTO_TAGS: [(&str, &str); 7] = [
+    ("read", "Reads only"),
+    ("write-soft", "Changes that can be undone"),
+    ("write-hard", "Deletes, payments and other changes that are hard to undo"),
+    ("script", "Saved scripts: one call, no code to send"),
+    ("mail", "Mail across accounts"),
+    ("calendar", "Calendars across accounts"),
+    ("tasks", "Tasks across accounts"),
+];
+
+#[derive(SimpleObject)]
+pub struct TagInfo {
+    name: String,
+    /// Tools and scripts with it in this workspace.
+    count: usize,
+    description: String,
+    /// custom (defined in the admin page), manifest, or auto (risk class, capability, script).
+    source: String,
+}
+
+/// Every tag of `workspace` with how many tools and scripts carry it, most first. Custom tags
+/// that cover nothing yet are listed with count 0.
+pub fn tag_summary(registry: &Registry, scripts: &[scripts::Script], workspace: &str) -> Vec<TagInfo> {
+    let custom = registry.tags.list(workspace);
+    let mut counts: BTreeMap<String, usize> = custom.iter().map(|c| (c.name.clone(), 0)).collect();
+    for e in registry.entries_in(workspace) {
+        for t in e.snapshot().unwrap_or_default() {
+            for tag in tool_tags(&e, &t, &custom) {
+                *counts.entry(tag).or_default() += 1;
+            }
+        }
+    }
+    for s in scripts.iter().filter(|s| s.enabled) {
+        for tag in script_tags(s, &custom) {
+            *counts.entry(tag).or_default() += 1;
+        }
+    }
+    let mut out: Vec<TagInfo> = counts
+        .into_iter()
+        .map(|(name, count)| {
+            let mine = custom.iter().find(|c| c.name == name);
+            let auto = AUTO_TAGS.iter().find(|(n, _)| *n == name);
+            let (source, description) = match (mine, auto) {
+                (Some(c), _) => ("custom", c.description.clone()),
+                (None, Some((_, d))) => ("auto", d.to_string()),
+                (None, None) => ("manifest", String::new()),
+            };
+            TagInfo { name, count, description, source: source.into() }
+        })
+        .collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// One line for the `search` description: this workspace's tags and their sizes, so an agent
+/// knows the groups before its first query.
+pub fn tag_line(registry: &Registry, scripts: &[scripts::Script], workspace: &str) -> Option<String> {
+    let tags: Vec<String> = tag_summary(registry, scripts, workspace)
+        .into_iter()
+        .filter(|t| t.count > 0)
+        .take(TAG_LINE_MAX)
+        .map(|t| format!("{} ({})", t.name, t.count))
+        .collect();
+    (!tags.is_empty()).then(|| format!("\nTags here: {}.", tags.join(", ")))
+}
+
+/// At most this many tags in the `search` description; `{ tags }` lists all.
+const TAG_LINE_MAX: usize = 30;
 
 /// (every word matched, score): all-word matches first, then by weight.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
@@ -470,7 +625,7 @@ fn capital(s: &str) -> String {
 }
 
 /// `rule` is the autonomy in force for the caller's workspace (`Registry::rule_for`).
-fn info(e: &Entry, t: &Tool, rule: Option<Rule>) -> ToolInfo {
+fn info(e: &Entry, t: &Tool, rule: Option<Rule>, tags: Vec<String>) -> ToolInfo {
     let name = format!("{}.{}", e.namespace, js_name(&t.name));
     let risk = e.risk_of(&t.name).to_string();
     let pin = e.pin_of(t);
@@ -491,6 +646,7 @@ fn info(e: &Entry, t: &Tool, rule: Option<Rule>) -> ToolInfo {
         pin: pin.as_str().to_string(),
         risk,
         upstream: e.name.clone(),
+        tags,
         description,
         input_schema: Json(schema),
         output_schema: t.output_schema.as_ref().map(|s| Json(Value::Object(s.as_ref().clone()))),
@@ -558,6 +714,10 @@ mod tests {
     }
 
     fn registry() -> Arc<Registry> {
+        Arc::new(Registry::from_entries(entries()))
+    }
+
+    fn entries() -> Vec<Entry> {
         let search = tool(
             "search_threads",
             "Search mail threads.\nLong details here.",
@@ -583,13 +743,64 @@ mod tests {
             ]),
         );
         let down = Entry::fixture("todoist", BTreeMap::new(), BTreeMap::new(), Err("timed out".into()));
-        Arc::new(Registry::from_entries(vec![mail, down]))
+        vec![mail, down]
     }
 
     async fn run(query: &str) -> Value {
         let res = bare(registry()).execute(query).await;
         assert!(res.errors.is_empty(), "{:?}", res.errors);
         res.data.into_json().unwrap()
+    }
+
+    /// gmail-work tagged `mail-ops` in its manifest, `send_message` also `outbound`, and a custom
+    /// `inbox-zero` tag over its search tools described as triaging unread messages.
+    fn tagged() -> Arc<Registry> {
+        let mut entries = entries();
+        entries[0].tags = vec!["mail-ops".into()];
+        entries[0].tool_tags = BTreeMap::from([("send_message".into(), vec!["outbound".into()])]);
+        let registry = Registry::from_entries(entries).with_store(crate::memory::open("memory").unwrap()).unwrap();
+        let custom = crate::tags::Custom {
+            name: "inbox-zero".into(),
+            description: "triage unread messages".into(),
+            tools: vec!["gmailWork.search_*".into()],
+        };
+        registry.tags.put("default", custom, "test").unwrap();
+        Arc::new(registry)
+    }
+
+    async fn run_tagged(query: &str) -> Value {
+        let res = bare(tagged()).execute(query).await;
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+        res.data.into_json().unwrap()
+    }
+
+    #[tokio::test]
+    async fn tags_group_tools_from_manifests_risk_and_custom_definitions() {
+        let data = run_tagged("{ tags { name count source description } }").await;
+        let tag = |name: &str| data["tags"].as_array().unwrap().iter().find(|t| t["name"] == name).cloned();
+        assert_eq!(
+            tag("mail-ops"),
+            Some(json!({"name": "mail-ops", "count": 2, "source": "manifest", "description": ""}))
+        );
+        assert_eq!(tag("inbox-zero").unwrap()["count"], 1);
+        assert_eq!(tag("inbox-zero").unwrap()["source"], "custom");
+        assert_eq!(tag("read").unwrap()["source"], "auto");
+        assert_eq!(data["tags"][0]["name"], "mail-ops", "most members first");
+
+        // One group at a time: only its tools, each with every tag it has.
+        let data = run_tagged(r#"{ tools(tag: "inbox-zero") { name tags } }"#).await;
+        assert_eq!(
+            data["tools"],
+            json!([{"name": "gmailWork.search_threads", "tags": ["inbox-zero", "mail-ops", "read"]}])
+        );
+        let data = run_tagged(r#"{ upstream(name: "gmail-work") { tags tools(tag: "outbound") { name } } }"#).await;
+        assert_eq!(data["upstream"], json!({"tags": ["mail-ops"], "tools": [{"name": "gmailWork.send_message"}]}));
+
+        // A custom tag's description finds its tools by words they do not contain themselves.
+        let data = run_tagged(r#"{ find(query: "triage") { name tags } }"#).await;
+        assert_eq!(data["find"][0]["name"], "gmailWork.search_threads");
+        let data = run_tagged(r#"{ find(query: "send email", tag: "read") { name } }"#).await;
+        assert_eq!(data["find"], json!([]), "a write is not in the read group");
     }
 
     #[tokio::test]
