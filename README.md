@@ -159,8 +159,12 @@ async () => {
 }
 ```
 
-Clients that render MCP Apps also get views: `ui.table(rows)`, `ui.list(items)`,
-`ui.choices(question, options)` and `ui.approvals()`.
+Clients that render MCP Apps also get a `show` tool: it takes the same arguments as `execute`
+and shows the result in a view. Text is the default; the model calls `show` only when the
+human asks to see results or must pick or approve something. Views:
+`ui.table(rows)`, `ui.list(items)`, `ui.choices(question, options)` and `ui.approvals()`.
+Under `execute`, a table or list comes back as its data; choices and approvals point the
+model to `show`.
 
 **Save it as a script** so the next run sends no code at all. Saved scripts live in your
 private repo under `plugins/scripts/`:
