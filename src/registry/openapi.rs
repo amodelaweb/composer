@@ -236,6 +236,58 @@ impl Api {
     }
 }
 
+/// The OpenAPI driver: `openapi: {spec, base_url, operations}`.
+pub struct OpenApi;
+
+fn spec_of(config: &super::driver::Config) -> anyhow::Result<OpenApiSpec> {
+    serde_json::from_value(config.get("openapi").cloned().unwrap_or_default()).context("reading `openapi`")
+}
+
+impl super::driver::Driver for OpenApi {
+    fn accepts(&self, config: &super::driver::Config) -> bool {
+        config.contains_key("openapi")
+    }
+
+    fn kind(&self, _: &super::driver::Config) -> &'static str {
+        "openapi"
+    }
+
+    fn describe(&self, config: &super::driver::Config) -> String {
+        spec_of(config).map_or_else(|_| "upstream: (incomplete)".into(), |s| format!("calls: {} (OpenAPI)", s.base_url))
+    }
+
+    fn connect<'a>(
+        &'a self,
+        config: &'a super::driver::Config,
+        setup: super::driver::Setup<'a>,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<super::driver::Connected>> {
+        Box::pin(async move {
+            let (api, tools) = load(&spec_of(config)?, setup.dir, setup.token).await?;
+            let version = api.version.clone();
+            Ok(super::driver::Connected { session: Box::new(api), tools, version })
+        })
+    }
+
+    fn probe<'a>(&'a self, input: &'a str) -> futures::future::BoxFuture<'a, Option<super::detect::Detected>> {
+        Box::pin(async move {
+            if !super::detect::is_url(input) {
+                return None;
+            }
+            super::detect::openapi_url(Url::parse(input).ok()?).await
+        })
+    }
+}
+
+impl super::driver::Session for Api {
+    fn invoke<'a>(
+        &'a self,
+        tool: &'a str,
+        args: Value,
+    ) -> futures::future::BoxFuture<'a, Result<Value, super::driver::Failure>> {
+        Box::pin(async move { self.call(tool, &args).await.map_err(super::driver::Failure::Upstream) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};

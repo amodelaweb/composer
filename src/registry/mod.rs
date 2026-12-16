@@ -4,7 +4,9 @@
 pub mod args;
 pub mod cli;
 pub mod detect;
+pub mod driver;
 pub mod install;
+pub mod mcp;
 pub mod oauth;
 pub mod openapi;
 pub mod sse;
@@ -20,18 +22,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
-use rmcp::{
-    ClientHandler, ErrorData, RoleClient,
-    model::{
-        CallToolRequestParams, ClientCapabilities, ClientConfig, ElicitRequestParams, ElicitResult, ElicitationAction,
-        ElicitationCapability, Tool,
-    },
-    service::{RequestContext, RunningService, ServiceExt},
-    transport::{
-        IntoTransport, StreamableHttpClientTransport, TokioChildProcess,
-        streamable_http_client::StreamableHttpClientTransportConfig,
-    },
-};
+use rmcp::model::Tool;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -39,7 +30,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     capabilities,
     policy::{self, Decision, Pin, Rule, approvals::Approvals},
-    runtime::{Answer, AskFn, Question},
+    runtime::AskFn,
 };
 
 /// One plugin folder: manifest, pins and adapters. `None` when it has no manifest.
@@ -165,30 +156,20 @@ pub struct ProvidesSpec {
     pub calls: BTreeMap<String, Vec<String>>,
 }
 
-/// Exactly one of `url`, `command`, `openapi` or `cli`.
+/// A manifest's `upstream:` section. The keys below are shared by every protocol; the rest
+/// (`url`, `command`, `openapi`, `cli`, …) belong to the one driver that accepts them.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpstreamSpec {
-    /// MCP over HTTP: Streamable HTTP, or the legacy HTTP+SSE transport with `transport: sse`.
-    pub url: Option<String>,
-    pub transport: Option<String>,
-    /// An HTTP API described by OpenAPI 3; uses `token_env` or `oauth` like `url`.
-    pub openapi: Option<openapi::OpenApiSpec>,
-    /// Allowlisted command templates.
-    pub cli: Option<Vec<cli::CliCommand>>,
     /// Env var holding a static bearer token.
     pub token_env: Option<String>,
     /// OAuth refresh-token credentials for the HTTP endpoint.
     pub oauth: Option<oauth::OAuthSpec>,
-    /// Stdio server command.
-    pub command: Option<String>,
-    #[serde(default)]
-    pub args: Vec<String>,
-    /// Env vars passed to the stdio server; everything else except PATH, HOME and TMPDIR is withheld.
+    /// Env vars passed to child processes; everything else except PATH, HOME and TMPDIR is withheld.
     #[serde(default)]
     pub env: Vec<String>,
+    #[serde(flatten)]
+    pub config: driver::Config,
 }
-
-type Client = RunningService<RoleClient, Forwarder>;
 
 /// Upstream client handler: questions an upstream asks (elicitation, either as a request or
 /// inside a multi-round-trip result) go to whoever is asking the human for the calls in flight.
@@ -249,51 +230,9 @@ impl Drop for AskerTurn<'_> {
     }
 }
 
-impl ClientHandler for Forwarder {
-    fn get_info(&self) -> ClientConfig {
-        let mut caps = ClientCapabilities::default();
-        caps.elicitation = Some(ElicitationCapability::default());
-        let mut info = ClientConfig::default();
-        info.capabilities = caps;
-        info
-    }
-
-    async fn create_elicitation(
-        &self,
-        request: ElicitRequestParams,
-        _ctx: RequestContext<RoleClient>,
-    ) -> Result<ElicitResult, ErrorData> {
-        let ask = self.asker.current();
-        let (Some(ask), ElicitRequestParams::FormElicitationParams { message, requested_schema, .. }) = (ask, request)
-        else {
-            return Ok(ElicitResult::new(ElicitationAction::Decline));
-        };
-        let question = Question {
-            // Upstream text, shown to the human with its source.
-            message: format!("{} asks: {message}", self.plugin),
-            schema: serde_json::to_value(&requested_schema).unwrap_or_default(),
-        };
-        let answer = tokio::task::spawn_blocking(move || ask(question)).await.unwrap_or_else(|_| Answer::unavailable());
-        let action = match answer.action.as_str() {
-            "accept" => ElicitationAction::Accept,
-            "decline" => ElicitationAction::Decline,
-            _ => ElicitationAction::Cancel,
-        };
-        let mut result = ElicitResult::new(action);
-        result.content = answer.content;
-        Ok(result)
-    }
-}
-
-enum Backend {
-    Mcp(Client),
-    OpenApi(openapi::Api),
-    Cli(Vec<cli::CliCommand>),
-}
-
 struct Conn {
     /// Shared with the calls in flight, which keep it alive past a reconnect.
-    backend: Arc<Backend>,
+    session: Arc<dyn driver::Session>,
     expires: Option<Instant>,
 }
 
@@ -344,13 +283,7 @@ impl Entry {
 
     /// `mcp-http`, `mcp-sse`, `stdio`, `openapi` or `cli`, as the admin page names them.
     pub fn kind(&self) -> &'static str {
-        match (&self.spec.url, self.spec.transport.as_deref(), &self.spec.command, &self.spec.openapi) {
-            (Some(_), Some("sse"), _, _) => "mcp-sse",
-            (Some(_), _, _, _) => "mcp-http",
-            (_, _, Some(_), _) => "stdio",
-            (_, _, _, Some(_)) => "openapi",
-            _ => "cli",
-        }
+        driver::for_config(&self.spec.config).map_or("unknown", |d| d.kind(&self.spec.config))
     }
 
     pub fn oauth_spec(&self) -> Option<&oauth::OAuthSpec> {
@@ -371,7 +304,7 @@ impl Entry {
         gate: impl FnOnce(&Tool) -> Decision,
     ) -> Result<Outcome, String> {
         let _turn = self.forwarder.asker.enter(ask).await;
-        let backend = self.backend().await.map_err(|e| format!("{}: {e}", self.name))?;
+        let session = self.session().await.map_err(|e| format!("{}: {e}", self.name))?;
         let def = self
             .snapshot()?
             .into_iter()
@@ -384,48 +317,28 @@ impl Entry {
             Decision::Deny(reason) => return Err(reason),
         }
 
-        let result = match &*backend {
-            Backend::Mcp(client) => call_mcp(client, tool, args).await,
-            Backend::OpenApi(api) => api.call(tool, &args).await.map_err(Failure::Upstream),
-            Backend::Cli(commands) => {
-                let cmd = commands.iter().find(|c| c.name == tool).ok_or_else(|| format!("{tool} does not exist"))?;
-                cli::run(cmd, &args, &self.child_env()).await.map_err(Failure::Upstream)
-            }
-        };
-        match result {
+        match session.invoke(tool, args).await {
             Ok(v) => Ok(Outcome::Done(v)),
-            Err(Failure::Transport(e)) => {
-                self.forget(&backend).await;
+            Err(driver::Failure::Transport(e)) => {
+                self.forget(&session).await;
                 Err(format!("{}.{tool}: {e}", self.namespace))
             }
-            Err(Failure::Upstream(e)) => Err(format!("{}.{tool}: {e}", self.namespace)),
+            Err(driver::Failure::Upstream(e) | driver::Failure::Rpc(_, e)) => {
+                Err(format!("{}.{tool}: {e}", self.namespace))
+            }
         }
     }
 
     /// A request outside the core protocol (an extension method such as `events/poll`) to an
     /// MCP upstream, on the same connection tool calls use. Errors carry the JSON-RPC code.
     pub async fn custom(&self, method: &str, params: Value) -> Result<Value, (i32, String)> {
-        use rmcp::model::{ClientRequest, CustomRequest, ServerResult};
-        let backend = self.backend().await.map_err(|e| (0, format!("{}: {e:#}", self.name)))?;
-        let Backend::Mcp(client) = &*backend else {
-            return Err((-32601, format!("{} is not an MCP server", self.name)));
-        };
-        let mut request = CustomRequest::new(method, Some(params));
-        // Declares the extensions this client speaks, per request (protocol 2026-07-28).
-        let mut meta = rmcp::model::RequestMetaObject::new();
-        meta.0.0.insert(
-            "io.modelcontextprotocol/clientCapabilities".into(),
-            serde_json::json!({"extensions": {crate::events::EXTENSION: {}}}),
-        );
-        request.extensions.insert(meta);
-        let sent = tokio::time::timeout(CALL_TIMEOUT, client.send_request(ClientRequest::CustomRequest(request))).await;
-        match sent {
-            Err(_) => Err((0, format!("{}: {method} timed out", self.name))),
-            Ok(Ok(ServerResult::CustomResult(r))) => Ok(r.0),
-            Ok(Ok(other)) => Err((0, format!("{}: unexpected answer to {method}: {other:?}", self.name))),
-            Ok(Err(rmcp::service::ServiceError::McpError(e))) => Err((e.code.0, e.message.to_string())),
-            Ok(Err(e)) => {
-                self.forget(&backend).await;
+        let session = self.session().await.map_err(|e| (0, format!("{}: {e:#}", self.name)))?;
+        match session.custom(method, params).await {
+            Ok(v) => Ok(v),
+            Err(driver::Failure::Rpc(code, e)) => Err((code, e)),
+            Err(driver::Failure::Upstream(e)) => Err((0, format!("{}: {e}", self.name))),
+            Err(driver::Failure::Transport(e)) => {
+                self.forget(&session).await;
                 Err((0, format!("{}: {e}", self.name)))
             }
         }
@@ -433,35 +346,24 @@ impl Entry {
 
     /// The live connection, made first when it is gone or its token is stale. The lock is held
     /// only while connecting, so calls overlap.
-    async fn backend(&self) -> anyhow::Result<Arc<Backend>> {
+    async fn session(&self) -> anyhow::Result<Arc<dyn driver::Session>> {
         let mut conn = self.conn.lock().await;
         let stale = conn.as_ref().is_none_or(|c| c.expires.is_some_and(|e| Instant::now() + TOKEN_MARGIN > e));
         if stale {
-            // Calls still running on the old connection keep it until they finish.
-            if let Some(old) = conn.take()
-                && let Ok(Backend::Mcp(client)) = Arc::try_unwrap(old.backend)
-            {
-                let _ = client.cancel().await;
+            if let Some(old) = conn.take() {
+                old.session.close();
             }
             *conn = Some(self.connect().await?);
         }
-        Ok(conn.as_ref().expect("connected above").backend.clone())
+        Ok(conn.as_ref().expect("connected above").session.clone())
     }
 
     /// Drops a connection that failed, unless another call already replaced it.
-    async fn forget(&self, backend: &Arc<Backend>) {
+    async fn forget(&self, session: &Arc<dyn driver::Session>) {
         let mut conn = self.conn.lock().await;
-        if conn.as_ref().is_some_and(|c| Arc::ptr_eq(&c.backend, backend)) {
+        if conn.as_ref().is_some_and(|c| Arc::ptr_eq(&c.session, session)) {
             *conn = None;
         }
-    }
-
-    /// PATH, HOME, TMPDIR and the variables the manifest names; nothing else reaches a child.
-    fn child_env(&self) -> Vec<(String, std::ffi::OsString)> {
-        let base = BASE_ENV.iter().filter_map(|k| std::env::var_os(k).map(|v| (k.to_string(), v)));
-        // The variables the manifest names: a stored secret first, else the server's environment.
-        let named = self.spec.env.iter().filter_map(|k| crate::secrets::lookup(k).map(|v| (k.clone(), v.into())));
-        base.chain(named).collect()
     }
 
     /// Names this upstream needs that are set nowhere yet.
@@ -482,17 +384,7 @@ impl Entry {
         pins: BTreeMap<String, String>,
         tools: Result<Vec<Tool>, String>,
     ) -> Self {
-        let spec = UpstreamSpec {
-            url: None,
-            transport: None,
-            openapi: None,
-            cli: None,
-            token_env: None,
-            oauth: None,
-            command: None,
-            args: vec![],
-            env: vec![],
-        };
+        let spec = UpstreamSpec { token_env: None, oauth: None, env: vec![], config: Default::default() };
         Entry {
             workspaces: vec![crate::auth::DEFAULT_WORKSPACE.into()],
             namespace: namespace(name),
@@ -520,51 +412,17 @@ impl Entry {
     }
 
     async fn connect(&self) -> anyhow::Result<Conn> {
-        let spec = &self.spec;
-        let kinds = [spec.url.is_some(), spec.command.is_some(), spec.openapi.is_some(), spec.cli.is_some()];
-        if kinds.iter().filter(|k| **k).count() != 1 {
-            bail!("upstream needs exactly one of url, command, openapi or cli");
-        }
+        let driver = driver::for_config(&self.spec.config)?;
         let (token, expires) = self.token().await?;
-        let mcp_version = |c: &Client| c.peer_info().and_then(|i| i.server_info.as_ref().map(|s| s.version.clone()));
-        let (backend, tools, version) = if let Some(url) = &spec.url {
-            let client = match spec.transport.as_deref() {
-                None | Some("streamable-http") => {
-                    let mut config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
-                    if let Some(t) = token {
-                        config = config.auth_header(t);
-                    }
-                    serve(self.forwarder.clone(), StreamableHttpClientTransport::from_config(config)).await?
-                }
-                Some("sse") => serve(self.forwarder.clone(), sse::SseTransport::connect(url, token).await?).await?,
-                Some(other) => bail!("unknown transport {other:?}; use streamable-http or sse"),
-            };
-            let tools = tokio::time::timeout(CONNECT_TIMEOUT, client.list_all_tools())
-                .await
-                .context("tools/list timed out")??;
-            let version = mcp_version(&client);
-            (Backend::Mcp(client), tools, version)
-        } else if let Some(cmd) = &spec.command {
-            let mut command = tokio::process::Command::new(cmd);
-            command.args(&spec.args).env_clear().envs(self.child_env());
-            let client = serve(self.forwarder.clone(), TokioChildProcess::new(command)?).await?;
-            let tools = tokio::time::timeout(CONNECT_TIMEOUT, client.list_all_tools())
-                .await
-                .context("tools/list timed out")??;
-            let version = mcp_version(&client);
-            (Backend::Mcp(client), tools, version)
-        } else if let Some(o) = &spec.openapi {
-            let (api, tools) = openapi::load(o, &self.dir, token).await?;
-            let version = api.version.clone();
-            (Backend::OpenApi(api), tools, version)
-        } else {
-            let commands = spec.cli.clone().unwrap_or_default();
-            let tools = cli::tools(&commands);
-            (Backend::Cli(commands), tools, None)
+        let env = {
+            let (names, base) = (self.spec.env.clone(), BASE_ENV);
+            Arc::new(move || child_env(&base, &names)) as driver::ChildEnv
         };
-        *self.tools.write().expect("tools lock") = Ok(tools);
-        *self.version.write().expect("version lock") = version;
-        Ok(Conn { backend: Arc::new(backend), expires })
+        let setup = driver::Setup { dir: &self.dir, token, env, forwarder: self.forwarder.clone() };
+        let connected = driver.connect(&self.spec.config, setup).await?;
+        *self.tools.write().expect("tools lock") = Ok(connected.tools);
+        *self.version.write().expect("version lock") = connected.version;
+        Ok(Conn { session: Arc::from(connected.session), expires })
     }
 
     /// Bearer token for HTTP kinds, and when it expires.
@@ -764,45 +622,12 @@ impl Registry {
     }
 }
 
-enum Failure {
-    /// The connection is broken; reconnect before the next call.
-    Transport(String),
-    /// The upstream answered with an error.
-    Upstream(String),
-}
-
-async fn call_mcp(client: &Client, tool: &str, args: Value) -> Result<Value, Failure> {
-    let arguments = match args {
-        Value::Object(map) => map,
-        Value::Null => Default::default(),
-        _ => return Err(Failure::Upstream("takes one object argument".into())),
-    };
-    let call = client.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(arguments));
-    let res = match tokio::time::timeout(CALL_TIMEOUT, call).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => return Err(Failure::Transport(e.to_string())),
-        Err(_) => return Err(Failure::Upstream("timed out".into())),
-    };
-    let text =
-        || res.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n");
-    if res.is_error == Some(true) {
-        return Err(Failure::Upstream(text().lines().next().unwrap_or("upstream error").to_string()));
-    }
-    Ok(match res.structured_content {
-        Some(v) => v,
-        None => {
-            let t = text();
-            serde_json::from_str(&t).unwrap_or(Value::String(t))
-        }
-    })
-}
-
-pub async fn serve<T, E, A>(handler: Forwarder, transport: T) -> anyhow::Result<Client>
-where
-    T: IntoTransport<RoleClient, E, A>,
-    E: std::error::Error + Send + Sync + 'static,
-{
-    Ok(tokio::time::timeout(CONNECT_TIMEOUT, handler.serve(transport)).await.context("upstream timed out")??)
+/// PATH, HOME, TMPDIR and the variables the manifest names; nothing else reaches a child.
+fn child_env(base: &[&str], names: &[String]) -> Vec<(String, std::ffi::OsString)> {
+    let base = base.iter().filter_map(|k| std::env::var_os(k).map(|v| (k.to_string(), v)));
+    // The variables the manifest names: a stored secret first, else the server's environment.
+    let named = names.iter().filter_map(|k| crate::secrets::lookup(k).map(|v| (k.clone(), v.into())));
+    base.chain(named).collect()
 }
 
 /// Records `tools` as the reviewed definitions of `entry` and reports what changed.

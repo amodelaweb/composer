@@ -255,23 +255,16 @@ fn read_plugin_dir(p: &Path) -> anyhow::Result<Fetched> {
 
 fn describe_upstream(m: &Manifest) -> String {
     let u = &m.upstream;
-    match (&u.command, &u.url) {
-        (Some(cmd), _) => {
-            let env = if u.env.is_empty() { String::new() } else { format!(" (gets env {})", u.env.join(", ")) };
-            format!("runs: {cmd} {}{env}", u.args.join(" "))
-        }
-        (None, Some(url)) => {
-            let auth = if u.oauth.is_some() {
-                " with OAuth"
-            } else if u.token_env.is_some() {
-                " with a bearer token"
-            } else {
-                ""
-            };
-            format!("connects to: {url}{auth}")
-        }
-        _ => "upstream: (incomplete)".into(),
-    }
+    let Ok(driver) = super::driver::for_config(&u.config) else { return "upstream: (incomplete)".into() };
+    let auth = if u.oauth.is_some() {
+        " with OAuth"
+    } else if u.token_env.is_some() {
+        " with a bearer token"
+    } else {
+        ""
+    };
+    let env = if u.env.is_empty() { String::new() } else { format!(" (gets env {})", u.env.join(", ")) };
+    format!("{}{auth}{env}", driver.describe(&u.config))
 }
 
 /// Writes the plugin lets run without approval, phrased for a human to check.
