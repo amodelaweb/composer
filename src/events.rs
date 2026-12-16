@@ -24,7 +24,7 @@ use crate::{
     memory::{Item, MemoryStore, now_ms},
 };
 
-pub const EXTENSION: &str = "io.modelcontextprotocol/events";
+pub const EXTENSION: &str = composer_sdk::EVENTS_EXTENSION;
 const NS: &str = "_events";
 /// Occurrences kept per event type.
 const RETAIN: usize = 500;

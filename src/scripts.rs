@@ -12,10 +12,12 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use composer_extensions::cli::CliParam;
+
 use crate::{
     capabilities,
     memory::{Item, MemoryStore, now_ms},
-    registry::{Registry, cli::CliParam, js_name},
+    registry::{Registry, js_name},
 };
 
 /// Store namespace of saved scripts; keys are `<workspace>/<name>`.

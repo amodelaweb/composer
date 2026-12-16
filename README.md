@@ -406,11 +406,21 @@ tokens they cost. The log keeps sizes and hashes, never code or results.
 
 ## Layout
 
+Protocols live outside the core. `composer-sdk` holds the ports an extension implements
+(`Driver`, `Session`, `Files`, `Asker`, `Detected`). `composer-extensions` holds the built-in
+drivers and depends on the SDK alone. The core in `src/` picks the driver that accepts an
+`upstream:` section and wraps every call with authorization, validation, approvals and the run
+log. To add a protocol, implement `composer_sdk::Driver` and list it in
+`src/registry/drivers.rs`.
+
 ```
+crates/
+  composer-sdk/         extension ports: drivers, sessions, files, questions, detection, OAuth discovery
+  composer-extensions/  built-in drivers: MCP (stdio, Streamable HTTP, SSE), OpenAPI, CLI; detection probes
 src/
   server/        MCP tools (search, execute, connect), the GraphQL catalog, views
   admin.rs       admin page: detect, add, review and remove servers; secrets; sign-in
-  registry/      connections; drivers per protocol (MCP over stdio, HTTP and SSE; OpenAPI; CLI), detection, OAuth, install
+  registry/      connections, the driver list, argument checks, OAuth, install, the store of added plugins
   sandbox.rs     the child process and OS sandbox
   runtime/       QuickJS bridge: namespaces, questions, limits
   capabilities/  mail, calendar and tasks contracts and the fan-out

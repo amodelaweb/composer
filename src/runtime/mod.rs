@@ -42,27 +42,8 @@ pub struct RunResult {
 /// Calls of one run may overlap, each on its own thread.
 pub type CallFn = dyn Fn(&str, &str, serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync;
 
-/// A question for the human: an elicitation form (flat object schema of primitives).
-pub struct Question {
-    pub message: String,
-    pub schema: serde_json::Value,
-}
-
-/// The human's reply: action is accept, decline or cancel; `unavailable` when no host can ask.
-#[derive(Debug, Clone)]
-pub struct Answer {
-    pub action: String,
-    pub content: Option<serde_json::Value>,
-}
-
-impl Answer {
-    pub fn unavailable() -> Self {
-        Self { action: "unavailable".into(), content: None }
-    }
-}
-
-/// Blocks until the human answers. Runs on the executor thread.
-pub type AskFn = dyn Fn(Question) -> Answer + Send + Sync;
+/// Questions for the human, shared with extensions.
+pub use composer_sdk::{Answer, AskFn, Question};
 
 pub struct Bridge {
     /// namespace -> [(property name in JS, upstream tool name)]

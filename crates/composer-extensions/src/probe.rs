@@ -4,48 +4,24 @@
 
 use std::time::Duration;
 
+use composer_sdk::{Detected, Driver};
 use reqwest::{StatusCode, Url, header};
 use rmcp::service::ServiceExt;
-use serde::Serialize;
 use serde_json::{Value, json};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const OPENAPI_PATHS: [&str; 6] =
     ["/openapi.json", "/openapi.yaml", "/swagger.json", "/v3/api-docs", "/api/openapi.json", "/docs/openapi.json"];
 
-#[derive(Debug, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct Detected {
-    /// `mcp-http`, `mcp-sse`, `openapi`, `stdio` or `unknown`.
-    pub kind: String,
-    /// `none`, `oauth` (sign in through the server's authorization server) or `token`.
-    pub auth: String,
-    /// The `upstream:` section for the manifest.
-    pub upstream: Value,
-    /// Name the server reports, to suggest a plugin name.
-    pub server_name: Option<String>,
-    /// For `oauth`: the authorization servers the resource names (RFC 9728).
-    pub authorization_servers: Vec<String>,
-    /// For `oauth`: the scopes and resource identifier the server advertises.
-    pub scopes: Vec<String>,
-    pub resource: Option<String>,
-    /// For `oauth`: whether the authorization server registers clients itself. When it does
-    /// not (Google), the human creates a client and enters its id.
-    pub dynamic_registration: Option<bool>,
-    /// For stdio: tools listed by a test start, or why it failed.
-    pub tools: Option<usize>,
-    pub detail: String,
-}
-
 /// Asks each driver, in order, what `input` (a URL or a command) is.
-pub async fn detect(input: &str) -> Detected {
+pub async fn detect(input: &str, drivers: &[std::sync::Arc<dyn Driver>]) -> Detected {
     let input = input.trim();
     if is_url(input)
         && let Err(e) = Url::parse(input)
     {
         return Detected { kind: "unknown".into(), detail: format!("not a URL: {e}"), ..Default::default() };
     }
-    for driver in super::driver::all() {
+    for driver in drivers {
         if let Some(found) = driver.probe(input).await {
             return found;
         }
@@ -57,7 +33,7 @@ pub async fn detect(input: &str) -> Detected {
     }
 }
 
-pub(super) fn is_url(input: &str) -> bool {
+pub(crate) fn is_url(input: &str) -> bool {
     input.starts_with("http://") || input.starts_with("https://")
 }
 
@@ -66,7 +42,7 @@ fn client() -> reqwest::Client {
 }
 
 /// MCP at `url`: Streamable HTTP, then the legacy HTTP+SSE transport.
-pub(super) async fn mcp_url(url: Url) -> Option<Detected> {
+pub(crate) async fn mcp_url(url: Url) -> Option<Detected> {
     let http = client();
     let init = json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -134,7 +110,7 @@ pub(super) async fn mcp_url(url: Url) -> Option<Detected> {
 }
 
 /// An OpenAPI document at `url`, or at the usual places on its origin.
-pub(super) async fn openapi_url(url: Url) -> Option<Detected> {
+pub(crate) async fn openapi_url(url: Url) -> Option<Detected> {
     let http = client();
     // 3. OpenAPI: the URL itself, then the usual places on its origin.
     let mut candidates = vec![url.clone()];
@@ -183,7 +159,7 @@ async fn auth_required(http: &reqwest::Client, url: &Url, res: &reqwest::Respons
     let mut d = oauth_detected(url, kind, &doc).await;
     // Servers from before protected-resource metadata (MCP 2025-03-26) are their own
     // authorization server and take no resource indicator.
-    if d.authorization_servers.is_empty() && super::oauth::discover(&origin(url)).await.is_ok() {
+    if d.authorization_servers.is_empty() && composer_sdk::oauth::discover(&origin(url)).await.is_ok() {
         d.authorization_servers.push(origin(url));
         d.resource = None;
         d.dynamic_registration = registers_clients(&origin(url)).await;
@@ -235,7 +211,7 @@ async fn oauth_detected(url: &Url, kind: &str, doc: &Value) -> Detected {
 
 /// Whether the authorization server at `issuer` registers clients itself; None if unknown.
 async fn registers_clients(issuer: &str) -> Option<bool> {
-    super::oauth::discover(issuer).await.ok().map(|m| m.registration_endpoint.is_some())
+    composer_sdk::oauth::discover(issuer).await.ok().map(|m| m.registration_endpoint.is_some())
 }
 
 /// `key="value"` or `key=value` from a WWW-Authenticate header.
@@ -266,7 +242,7 @@ async fn first_chunk(mut res: reqwest::Response) -> String {
 }
 
 /// A command line: started once, no secrets, to see whether it speaks MCP over stdio.
-pub(super) async fn mcp_command(input: &str) -> Detected {
+pub(crate) async fn mcp_command(input: &str) -> Detected {
     let words = split(input);
     let Some((cmd, args)) = words.split_first() else {
         return Detected { kind: "unknown".into(), detail: "empty command".into(), ..Default::default() };
@@ -349,7 +325,11 @@ mod tests {
     };
     use serde_json::json;
 
-    use super::{detect, param, split};
+    use super::{param, split};
+
+    async fn detect(input: &str) -> composer_sdk::Detected {
+        super::detect(input, &crate::builtin()).await
+    }
 
     async fn serve(app: Router) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

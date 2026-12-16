@@ -116,7 +116,7 @@ mod tests {
     use tokio::sync::{Mutex, mpsc};
 
     use super::SseTransport;
-    use crate::registry::mcp::serve;
+    use crate::mcp::serve;
 
     type Outbox = Arc<Mutex<Option<mpsc::Sender<Value>>>>;
 
@@ -163,7 +163,7 @@ mod tests {
 
         let transport = SseTransport::connect(&format!("http://{addr}/sse"), None).await.unwrap();
         assert_eq!(transport.post_url.as_str(), format!("http://{addr}/messages?session=1"));
-        let client = serve(Default::default(), transport).await.unwrap();
+        let client = serve(crate::mcp::Forwarder::new("test", Arc::new(crate::mcp::NoAsker)), transport).await.unwrap();
         let tools = client.list_all_tools().await.unwrap();
         assert_eq!(tools[0].name, "echo");
         let res = client

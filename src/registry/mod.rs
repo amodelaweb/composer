@@ -2,14 +2,11 @@
 //! routes every call through the policy gate.
 
 pub mod args;
-pub mod cli;
-pub mod detect;
-pub mod driver;
+pub mod drivers;
 pub mod install;
-pub mod mcp;
 pub mod oauth;
-pub mod openapi;
-pub mod sse;
+
+use composer_sdk::driver;
 
 use std::{
     collections::BTreeMap,
@@ -44,9 +41,9 @@ pub enum Source {
     Store(BTreeMap<String, String>),
 }
 
-impl Source {
+impl composer_sdk::Files for Source {
     /// A file the manifest names (an adapter, an OpenAPI document), from inside the plugin.
-    pub fn read(&self, rel: &str) -> anyhow::Result<String> {
+    fn read(&self, rel: &str) -> anyhow::Result<String> {
         let path = Path::new(rel);
         if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             bail!("{rel} must be a file inside the plugin");
@@ -56,7 +53,9 @@ impl Source {
             Source::Store(files) => files.get(rel).cloned().with_context(|| format!("the plugin has no file {rel}")),
         }
     }
+}
 
+impl Source {
     pub fn in_git(&self) -> bool {
         matches!(self, Source::Git(_))
     }
@@ -112,7 +111,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source) -> an
         provides,
         provides_calls,
         namespace: namespace(&m.name),
-        forwarder: Forwarder { plugin: m.name.clone(), ..Default::default() },
+        asker: Arc::default(),
         name: m.name,
         source,
         risk: m.risk,
@@ -144,7 +143,7 @@ fn load_provides(
         if !ident || ["all", "accounts", "caps"].contains(&account.as_str()) {
             bail!("{}: account {account:?} must be an identifier other than all, accounts, caps", m.name);
         }
-        let adapter = source.read(&p.adapter).with_context(|| format!("{}: adapter", m.name))?;
+        let adapter = composer_sdk::Files::read(source, &p.adapter).with_context(|| format!("{}: adapter", m.name))?;
         for verb in p.calls.keys() {
             if !contract.verbs.iter().any(|(v, _)| v == verb) {
                 bail!("{}: {} has no verb {verb}", m.name, p.capability);
@@ -164,7 +163,6 @@ fn load_provides(
 /// Namespaces the sandbox defines itself; no plugin may take them.
 pub const RESERVED: [&str; 9] = ["memory", "scripts", "ui", "console", "mail", "calendar", "tasks", "judge", "events"];
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long one upstream call may take unless its manifest sets `timeout`.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reconnect this long before an access token expires.
@@ -236,14 +234,6 @@ pub struct UpstreamSpec {
     pub config: driver::Config,
 }
 
-/// Upstream client handler: questions an upstream asks (elicitation, either as a request or
-/// inside a multi-round-trip result) go to whoever is asking the human for the calls in flight.
-#[derive(Clone, Default)]
-pub struct Forwarder {
-    plugin: String,
-    asker: Arc<AskerSlot>,
-}
-
 /// Who answers an upstream's questions while its calls run. Calls to one upstream overlap only
 /// when the same human (or nobody) would answer, so a question never reaches another run's human.
 #[derive(Default)]
@@ -277,7 +267,9 @@ impl AskerSlot {
             freed.await;
         }
     }
+}
 
+impl composer_sdk::Asker for AskerSlot {
     fn current(&self) -> Option<Arc<AskFn>> {
         self.held.lock().expect("asker lock").0.clone()
     }
@@ -323,7 +315,8 @@ pub struct Entry {
     /// Version the upstream reports (MCP serverInfo, OpenAPI info.version); scripts pin against it.
     pub version: RwLock<Option<String>>,
     conn: tokio::sync::Mutex<Option<Conn>>,
-    forwarder: Forwarder,
+    /// Who answers this upstream's questions while its calls run.
+    asker: Arc<AskerSlot>,
     /// The OAuth grant was refused: a person must sign in again; retries cannot fix it.
     pub sign_in: AtomicBool,
 }
@@ -351,7 +344,7 @@ impl Entry {
 
     /// `mcp-http`, `mcp-sse`, `stdio`, `openapi` or `cli`, as the admin page names them.
     pub fn kind(&self) -> &'static str {
-        driver::for_config(&self.spec.config).map_or("unknown", |d| d.kind(&self.spec.config))
+        drivers::for_config(&self.spec.config).map_or("unknown", |d| d.kind(&self.spec.config))
     }
 
     pub fn oauth_spec(&self) -> Option<&oauth::OAuthSpec> {
@@ -371,7 +364,7 @@ impl Entry {
         ask: Option<Arc<AskFn>>,
         gate: impl FnOnce(&Tool) -> Decision,
     ) -> Result<Outcome, String> {
-        let _turn = self.forwarder.asker.enter(ask).await;
+        let _turn = self.asker.enter(ask).await;
         let session = self.session().await.map_err(|e| format!("{}: {e}", self.name))?;
         let def = self
             .snapshot()?
@@ -477,7 +470,7 @@ impl Entry {
             version: RwLock::new(None),
             conn: tokio::sync::Mutex::new(None),
             sign_in: AtomicBool::new(false),
-            forwarder: Forwarder { plugin: name.into(), ..Default::default() },
+            asker: Arc::default(),
         }
     }
 
@@ -489,7 +482,7 @@ impl Entry {
     }
 
     async fn connect(&self) -> anyhow::Result<Conn> {
-        let driver = driver::for_config(&self.spec.config)?;
+        let driver = drivers::for_config(&self.spec.config)?;
         let (token, expires) = self.token().await?;
         // Tools that read their session from a file get it written into a home of their own.
         let home = (!self.spec.files.is_empty()).then(|| homes_dir().join(&self.name));
@@ -508,7 +501,14 @@ impl Entry {
             }) as driver::ChildEnv
         };
         let call_timeout = self.spec.timeout.map_or(CALL_TIMEOUT, Duration::from_secs);
-        let setup = driver::Setup { source: &self.source, token, env, forwarder: self.forwarder.clone(), call_timeout };
+        let setup = driver::Setup {
+            plugin: &self.name,
+            files: &self.source,
+            token,
+            env,
+            asker: self.asker.clone(),
+            call_timeout,
+        };
         let connected = driver.connect(&self.spec.config, setup).await?;
         *self.tools.write().expect("tools lock") = Ok(connected.tools);
         *self.version.write().expect("version lock") = connected.version;
