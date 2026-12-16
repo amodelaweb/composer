@@ -1,7 +1,7 @@
 //! `composer lint`: checks saved scripts against what is connected now, and typechecks them
 //! against declarations generated from the live tool schemas.
 
-use std::{collections::BTreeSet, path::Path, process::Command};
+use std::{collections::BTreeSet, process::Command};
 
 use crate::{
     dts,
@@ -36,12 +36,12 @@ fn warning(m: impl Into<String>) -> Problem {
 /// Problems per script (and per unreadable file), for `only` or all scripts.
 pub fn lint(
     registry: &Registry,
-    ws: &str,
-    dir: &Path,
+    shelf: &scripts::Shelf,
     only: &[String],
     typecheck: bool,
 ) -> Vec<(String, Vec<Problem>)> {
-    let (all, file_errors) = scripts::load(dir);
+    let ws = shelf.workspace.as_str();
+    let (all, file_errors) = shelf.load();
     let mut report: Vec<(String, Vec<Problem>)> = file_errors
         .into_iter()
         .map(|e| {

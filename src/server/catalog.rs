@@ -1,6 +1,6 @@
 //! GraphQL catalog over the registry: the agent selects only the fields it needs.
 
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use async_graphql::{Context, EmptyMutation, EmptySubscription, Json, Object, SimpleObject};
 use rmcp::model::Tool;
@@ -10,7 +10,8 @@ use crate::{
     dts,
     policy::{self, Decision, Rule, approvals::Proposal},
     registry::{Entry, Registry, js_name},
-    scripts, telemetry,
+    scripts,
+    telemetry::RunLog,
 };
 
 pub type CatalogSchema = async_graphql::Schema<Query, EmptyMutation, EmptySubscription>;
@@ -28,30 +29,25 @@ type Hit { kind: String!  name: String!  summary: String!  typescript: String!  
 type Tool { typescript: String!  name: String!  upstream: String!  risk: String!  suggestedRisk: String!  pin: String!  mode: String!  summary: String!  description: String!  signature: String!  inputSchema: JSON!  outputSchema: JSON }";
 
 /// Where saved scripts are read from, on every query.
-pub struct ScriptsDir(pub PathBuf);
-
-/// The run log `stats` reads.
-pub struct RunLogPath(pub PathBuf);
+pub struct ScriptsDir(pub scripts::Shelf);
 
 /// The workspace a catalog request reads: its connections and its scripts.
 pub struct Workspace(pub String);
 
 /// `query` as `workspace` sees it: per-request data replaces the schema's defaults.
-pub fn scoped(query: impl Into<String>, scripts: &std::path::Path, workspace: &str) -> async_graphql::Request {
-    async_graphql::Request::new(query)
-        .data(ScriptsDir(scripts::dir_for(scripts, workspace)))
-        .data(Workspace(workspace.to_string()))
+pub fn scoped(query: impl Into<String>, scripts: &scripts::Library, workspace: &str) -> async_graphql::Request {
+    async_graphql::Request::new(query).data(ScriptsDir(scripts.shelf(workspace))).data(Workspace(workspace.to_string()))
 }
 
 fn workspace<'a>(ctx: &'a Context<'_>) -> &'a str {
     ctx.data::<Workspace>().map_or(crate::auth::DEFAULT_WORKSPACE, |w| w.0.as_str())
 }
 
-pub fn schema(registry: Arc<Registry>, scripts: PathBuf, run_log: PathBuf) -> CatalogSchema {
+pub fn schema(registry: Arc<Registry>, scripts: &scripts::Library, run_log: Arc<RunLog>) -> CatalogSchema {
     async_graphql::Schema::build(Query, EmptyMutation, EmptySubscription)
         .data(registry)
-        .data(ScriptsDir(scripts))
-        .data(RunLogPath(run_log))
+        .data(ScriptsDir(scripts.shelf(crate::auth::DEFAULT_WORKSPACE)))
+        .data(run_log)
         .finish()
 }
 
@@ -65,7 +61,7 @@ impl Query {
         let words = words(&query);
         let limit = (limit.max(0) as usize).min(MAX_LIMIT);
         let mut hits: Vec<(Rank, Hit)> = Vec::new();
-        for s in scripts::load(&ctx.data_unchecked::<ScriptsDir>().0).0.into_iter().filter(|s| s.enabled) {
+        for s in ctx.data_unchecked::<ScriptsDir>().0.load().0.into_iter().filter(|s| s.enabled) {
             let params: Vec<String> = s.params.keys().cloned().collect();
             let fields = [(s.name.clone(), 3), (s.description.clone(), 1), (params.join(" "), 1)];
             if let Some(mut rank) = rank(&words, &fields) {
@@ -164,12 +160,12 @@ impl Query {
     /// Usage over the last `days`: runs, script share, per-tool calls and outcomes, latency,
     /// estimated tokens, and raw snippets worth saving as scripts.
     async fn stats(&self, ctx: &Context<'_>, #[graphql(default = 7)] days: u32) -> Json<Value> {
-        Json(telemetry::stats(&ctx.data_unchecked::<RunLogPath>().0, days, Some(workspace(ctx))))
+        Json(ctx.data_unchecked::<Arc<RunLog>>().stats(days, Some(workspace(ctx))))
     }
 
     /// TypeScript declarations of every callable namespace (or one upstream), from live schemas.
     async fn declarations(&self, ctx: &Context<'_>, upstream: Option<String>) -> String {
-        let all = scripts::load(&ctx.data_unchecked::<ScriptsDir>().0).0;
+        let all = ctx.data_unchecked::<ScriptsDir>().0.load().0;
         let body = dts::declarations(registry(ctx), workspace(ctx), &all, upstream.as_deref());
         if upstream.is_some() { body } else { format!("{}{body}", dts::PRELUDE) }
     }
@@ -177,7 +173,9 @@ impl Query {
     /// Saved scripts. Run one with `execute({ script: name, args })`, or call `scripts.<name>(args)` in a snippet.
     async fn scripts(&self, ctx: &Context<'_>, #[graphql(name = "match")] pattern: Option<String>) -> Vec<ScriptInfo> {
         let needle = pattern.map(|p| p.to_lowercase());
-        scripts::load(&ctx.data_unchecked::<ScriptsDir>().0)
+        ctx.data_unchecked::<ScriptsDir>()
+            .0
+            .load()
             .0
             .into_iter()
             .filter(|s| {
@@ -207,7 +205,7 @@ impl Query {
 
     /// Script files that failed to load, one line each.
     async fn script_errors(&self, ctx: &Context<'_>) -> Vec<String> {
-        scripts::load(&ctx.data_unchecked::<ScriptsDir>().0).1
+        ctx.data_unchecked::<ScriptsDir>().0.load().1
     }
 
     /// What runs without asking in this workspace because a human said so in an approval
@@ -545,11 +543,18 @@ mod tests {
     use rmcp::model::Tool;
     use serde_json::{Value, json};
 
-    use super::{SEARCH_DESCRIPTION, schema};
+    use super::{CatalogSchema, SEARCH_DESCRIPTION, schema};
     use crate::registry::{Entry, Registry, tool_hash};
+    use crate::{scripts, telemetry::RunLog};
 
     fn tool(name: &str, description: &str, input: Value) -> Tool {
         Tool::new(name.to_string(), description.to_string(), Arc::new(input.as_object().unwrap().clone()))
+    }
+
+    /// A catalog with no scripts and an empty run log.
+    fn bare(registry: Arc<Registry>) -> CatalogSchema {
+        let store = crate::memory::open("memory").unwrap();
+        schema(registry, &scripts::Library::new("/nonexistent".into(), store.clone()), Arc::new(RunLog::new(store)))
     }
 
     fn registry() -> Arc<Registry> {
@@ -582,10 +587,7 @@ mod tests {
     }
 
     async fn run(query: &str) -> Value {
-        let res =
-            schema(registry(), std::path::PathBuf::from("/nonexistent"), std::path::PathBuf::from("/nonexistent"))
-                .execute(query)
-                .await;
+        let res = bare(registry()).execute(query).await;
         assert!(res.errors.is_empty(), "{:?}", res.errors);
         res.data.into_json().unwrap()
     }
@@ -656,21 +658,15 @@ mod tests {
             BTreeMap::new(),
             Ok(vec![tool("find-tasks-by-date", "Tasks by date", json!({"type": "object"}))]),
         );
-        let res = schema(
-            Arc::new(Registry::from_entries(vec![todo])),
-            std::path::PathBuf::from("/nonexistent"),
-            std::path::PathBuf::from("/nonexistent"),
-        )
-        .execute(r#"{ tools(match: "findTasksByDate") { name } }"#)
-        .await;
+        let res = bare(Arc::new(Registry::from_entries(vec![todo])))
+            .execute(r#"{ tools(match: "findTasksByDate") { name } }"#)
+            .await;
         assert_eq!(res.data.into_json().unwrap(), json!({"tools": [{"name": "todoist.findTasksByDate"}]}));
     }
 
     #[tokio::test]
     async fn documented_sdl_matches_schema() {
-        let sdl =
-            schema(registry(), std::path::PathBuf::from("/nonexistent"), std::path::PathBuf::from("/nonexistent"))
-                .sdl();
+        let sdl = bare(registry()).sdl();
         for field in [
             "upstreams",
             "toolCount",

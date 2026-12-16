@@ -3,6 +3,7 @@ mod auth;
 mod capabilities;
 mod dts;
 mod events;
+mod import;
 mod issuer;
 mod judge;
 mod lint;
@@ -47,7 +48,8 @@ const USAGE: &str = "usage:
   composer stats [--days N]                       usage of tools and scripts from the run log (default 7 days)
   composer token create <name> --scopes a,b      mint a static token (search, execute, approve) for auth.yaml
   composer pin [plugin...]              record current tool definitions in plugins/<name>/pins.json
-  composer login <plugin> <client.json> run the OAuth login for a plugin and store its refresh token";
+  composer login <plugin> <client.json> run the OAuth login for a plugin and store its refresh token
+  composer import [--dry-run]           move plugins, scripts, triggers and the run log written as files into the store";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -78,21 +80,31 @@ async fn main() -> anyhow::Result<()> {
             _ => bail!("{USAGE}"),
         },
         Some("lint") => lint_scripts(&plugins, &args[1..]).await,
+        Some("import") => {
+            let paths = import::Paths {
+                plugins: plugins.clone(),
+                scripts: scripts_dir(&plugins),
+                triggers: triggers::dir(&plugins),
+                run_log: std::env::var("COMPOSER_RUN_LOG").unwrap_or_else(|_| "runs.jsonl".into()).into(),
+            };
+            let dry_run = args.iter().any(|a| a == "--dry-run");
+            for line in import::run(&paths, open_store()?, dry_run)? {
+                println!("{line}");
+            }
+            if !dry_run {
+                println!("restart Composer to load what was imported");
+            }
+            Ok(())
+        }
         Some("stats") => {
             let days = match args.get(1).map(String::as_str) {
                 Some("--days") => args.get(2).and_then(|d| d.parse().ok()).context("--days takes a number")?,
                 None => 7,
                 Some(_) => bail!("{USAGE}"),
             };
-            let log = std::env::var("COMPOSER_RUN_LOG").unwrap_or_else(|_| "runs.jsonl".into());
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&telemetry::stats(
-                    log.as_ref(),
-                    days,
-                    std::env::var("COMPOSER_WORKSPACE").ok().as_deref()
-                ))?
-            );
+            let log = telemetry::RunLog::new(open_store()?);
+            let ws = std::env::var("COMPOSER_WORKSPACE").ok();
+            println!("{}", serde_json::to_string_pretty(&log.stats(days, ws.as_deref()))?);
             Ok(())
         }
         Some("scripts") => manage_scripts(&plugins, &args[1..]),
@@ -115,9 +127,8 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         std::env::var("COMPOSER_APPROVER_TOKEN").ok(),
     )?);
     let addr = std::env::var("COMPOSER_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
-    let log_path = std::env::var("COMPOSER_RUN_LOG").unwrap_or_else(|_| "runs.jsonl".into());
 
-    let store = memory::open(&std::env::var("COMPOSER_STORE").unwrap_or_else(|_| "sqlite:composer.db".into()))?;
+    let store = open_store()?;
     // Secrets before upstreams: connecting reads them.
     let secrets = Arc::new(secrets::Secrets::new(store.clone(), std::env::var("COMPOSER_SECRET_KEY").ok().as_deref())?);
     if !secrets.can_store() {
@@ -125,14 +136,15 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     }
     secrets::install(secrets.clone());
     let store_for_issuer = store.clone();
-    let mut registry = registry::Registry::load(plugins).await?;
+    let mut registry = registry::Registry::read(plugins)?.with_store(store.clone())?.connect_all().await;
     // Pending proposals live in the store, so a restart does not lose them.
     registry.approvals = policy::approvals::Approvals::with_store(store.clone()).map_err(anyhow::Error::msg)?;
     // Autonomy given from approval prompts, per workspace.
     registry.grants = policy::grants::Grants::with_store(store.clone()).map_err(anyhow::Error::msg)?;
     let registry = Arc::new(registry);
-    let scripts_dir = scripts_dir(plugins);
-    let catalog = server::catalog::schema(registry.clone(), scripts_dir.clone(), PathBuf::from(&log_path));
+    let library = scripts::Library::new(scripts_dir(plugins), store.clone());
+    let run_log = Arc::new(telemetry::RunLog::new(store.clone()));
+    let catalog = server::catalog::schema(registry.clone(), &library, run_log.clone());
     let approvals = axum::Router::new()
         .route("/approvals", axum::routing::get(list_pending))
         .route("/approvals/{id}", axum::routing::get(show_proposal))
@@ -142,7 +154,6 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         .route("/grants/{id}/revoke", axum::routing::post(revoke_grant))
         .with_state(registry.clone())
         .layer(middleware::from_fn_with_state((auth.clone(), &["approve"][..]), authenticate));
-    let run_log = Arc::new(telemetry::RunLog::new(log_path.into()));
     let mcp_catalog = catalog.clone();
     let paused = Arc::new(server::PausedRuns::default());
     // Opt-in, and only for callers with the approve scope: approval prompts in the chat client
@@ -167,7 +178,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         registry: mcp_registry,
         paused,
         host_approvals,
-        scripts_dir,
+        scripts: library.clone(),
         launcher,
         store: store.clone(),
         admin_url,
@@ -190,7 +201,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let graphql = axum::Router::new()
         // Same catalog for the dashboard and humans: POST {"query": "..."}.
         .route("/graphql", axum::routing::post(graphql))
-        .with_state((catalog, self::scripts_dir(plugins)))
+        .with_state((catalog, library))
         .layer(middleware::from_fn_with_state((auth.clone(), &["search"][..]), authenticate));
     let metadata = auth.metadata(auth::DEFAULT_WORKSPACE);
     let for_workspace = auth.clone();
@@ -218,7 +229,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let health = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
     // Add, review and remove servers and their keys from a browser while the server runs.
     // Sign-in: a session from `login`, or a bearer token with `approve`.
-    let admin = Arc::new(admin::Admin::new(registry.clone(), secrets.clone(), plugins.to_path_buf(), auth.clone()));
+    let admin = Arc::new(admin::Admin::new(registry.clone(), secrets.clone(), auth.clone()));
     let admin_api = admin::api(admin.clone());
     // With a login, MCP clients need only this URL: the Composer registers them and issues
     // their tokens after a sign-in at the provider.
@@ -292,9 +303,14 @@ fn cli_workspace() -> String {
     std::env::var("COMPOSER_WORKSPACE").unwrap_or_else(|_| auth::DEFAULT_WORKSPACE.into())
 }
 
-/// The CLI workspace's scripts folder.
-fn workspace_scripts(plugins: &std::path::Path) -> PathBuf {
-    scripts::dir_for(&scripts_dir(plugins), &cli_workspace())
+/// The store named by `COMPOSER_STORE`: memory, approvals, secrets, saved scripts and the run log.
+fn open_store() -> anyhow::Result<Arc<dyn memory::MemoryStore>> {
+    memory::open(&std::env::var("COMPOSER_STORE").unwrap_or_else(|_| "sqlite:composer.db".into()))
+}
+
+/// The CLI workspace's scripts.
+fn workspace_scripts(plugins: &std::path::Path) -> anyhow::Result<scripts::Shelf> {
+    Ok(scripts::Library::new(scripts_dir(plugins), open_store()?).shelf(&cli_workspace()))
 }
 
 async fn lint_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
@@ -302,13 +318,14 @@ async fn lint_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Res
     let only: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
     let registry = registry::Registry::load(plugins).await?;
     let ws = cli_workspace();
-    let mut report = lint::lint(&registry, &ws, &workspace_scripts(plugins), &only, typecheck);
+    let shelf = workspace_scripts(plugins)?;
+    let mut report = lint::lint(&registry, &shelf, &only, typecheck);
     if only.is_empty() {
-        let all = scripts::load(&workspace_scripts(plugins)).0;
+        let all = shelf.load().0;
         report.extend(lint::lint_adapters(&registry, &ws, &all, typecheck));
     }
     if report.is_empty() {
-        println!("no scripts in {}", workspace_scripts(plugins).display());
+        println!("no scripts in {} or the store", shelf.dir().display());
     }
     let mut errors = 0;
     for (name, problems) in &report {
@@ -329,8 +346,8 @@ async fn lint_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Res
 }
 
 fn manage_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
-    let dir = workspace_scripts(plugins);
-    let (all, errors) = scripts::load(&dir);
+    let shelf = workspace_scripts(plugins)?;
+    let (all, errors) = shelf.load();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] | ["list"] => {
             for s in &all {
@@ -353,7 +370,14 @@ fn manage_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Result<
             let names: Vec<&str> =
                 if *target == "--all" { all.iter().map(|s| s.name.as_str()).collect() } else { vec![*target] };
             for name in names {
-                set_enabled(&dir, name, on)?;
+                if shelf.in_git(name) {
+                    set_enabled(&shelf.dir(), name, on)?;
+                } else {
+                    let mut saved =
+                        shelf.saved(name).map_err(anyhow::Error::msg)?.with_context(|| format!("no script {name}"))?;
+                    saved["enabled"] = on.into();
+                    shelf.put(name, Some(saved), "cli").map_err(anyhow::Error::msg)?;
+                }
                 println!("{name}: {verb}d");
             }
             Ok(())
@@ -563,13 +587,13 @@ async fn decide_proposal(id: &str, run: bool) -> anyhow::Result<()> {
 }
 
 async fn graphql(
-    State((catalog, scripts)): State<(server::catalog::CatalogSchema, PathBuf)>,
+    State((catalog, scripts)): State<(server::catalog::CatalogSchema, scripts::Library)>,
     who: Who,
     axum::Json(req): axum::Json<async_graphql::Request>,
 ) -> axum::Json<async_graphql::Response> {
     // The caller's workspace: its connections, scripts and history.
     let req = req
-        .data(server::catalog::ScriptsDir(scripts::dir_for(&scripts, &who.workspace)))
+        .data(server::catalog::ScriptsDir(scripts.shelf(&who.workspace)))
         .data(server::catalog::Workspace(who.workspace.clone()));
     axum::Json(catalog.execute(req).await)
 }

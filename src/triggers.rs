@@ -173,9 +173,45 @@ pub fn dir(plugins: &Path) -> PathBuf {
     std::env::var("COMPOSER_TRIGGERS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("triggers"))
 }
 
-/// Reads every trigger file: those at the top belong to `default`, those in a subfolder to the
-/// workspace it is named after. Bad files are reported, not fatal.
-pub fn load(dir: &Path) -> (Vec<Trigger>, Vec<(String, String)>, String) {
+/// Store keys of saved triggers: `def:<workspace>/<name>`.
+const DEF: &str = "def:";
+
+/// Reads every trigger file, then the triggers saved in the store. Files at the top belong to
+/// `default`, those in a subfolder to the workspace it is named after; a file in git wins over a
+/// saved trigger of the same name. Bad ones are reported, not fatal.
+pub fn load(dir: &Path, store: &dyn MemoryStore) -> (Vec<Trigger>, Vec<(String, String)>, String) {
+    let (mut out, mut errors, files) = load_dir(dir);
+    let mut hash = Sha256::new();
+    hash.update(files.as_bytes());
+    for item in store.list(NS, DEF, usize::MAX).unwrap_or_default() {
+        let Some((workspace, name)) = item.key[DEF.len()..].split_once('/') else { continue };
+        hash.update(item.key.as_bytes());
+        hash.update(item.value.to_string().as_bytes());
+        if out.iter().any(|t| t.workspace == workspace && t.name == name) {
+            errors.push((workspace.to_string(), format!("{name}: the saved copy is hidden by the file in git")));
+            continue;
+        }
+        match serde_json::from_value::<Trigger>(item.value) {
+            Ok(t) => out.push(Trigger { workspace: workspace.to_string(), ..t }),
+            Err(e) => errors.push((workspace.to_string(), format!("{name}: {e}"))),
+        }
+    }
+    (out, errors, hex::encode(hash.finalize()))
+}
+
+/// Keeps `spec` as `workspace`'s trigger `name` in the store (for `composer import`).
+pub fn store(store: &dyn MemoryStore, workspace: &str, name: &str, spec: Value) -> anyhow::Result<()> {
+    let key = Triggers::def_key(workspace, name);
+    if store.get(NS, &key).map_err(anyhow::Error::msg)?.is_some() {
+        anyhow::bail!("the store already has trigger {workspace}/{name}");
+    }
+    store
+        .put(&Item { ns: NS.into(), key, value: spec, by: "import".into(), updated_at: now_ms() })
+        .map_err(anyhow::Error::msg)
+}
+
+/// The trigger files in git, with the hash of their contents.
+fn load_dir(dir: &Path) -> (Vec<Trigger>, Vec<(String, String)>, String) {
     let (mut out, mut errors, mut hash) = (Vec::new(), Vec::new(), Sha256::new());
     let list = |d: &Path| -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> =
@@ -255,15 +291,10 @@ impl Triggers {
 
     /// Re-reads the folder; if anything changed, stops every trigger task and starts the new set.
     pub fn reload(self: &Arc<Self>) {
-        let (all, mut errors, files) = load(&self.dir);
+        let (all, mut errors, files) = load(&self.dir, self.store.as_ref());
         // Each workspace's scripts, for the workspaces that have triggers.
-        let scripts: BTreeMap<String, Vec<scripts::Script>> = all
-            .iter()
-            .map(|t| {
-                let dir = scripts::dir_for(&self.composer.scripts_dir, &t.workspace);
-                (t.workspace.clone(), scripts::load(&dir).0)
-            })
-            .collect();
+        let scripts: BTreeMap<String, Vec<scripts::Script>> =
+            all.iter().map(|t| (t.workspace.clone(), self.composer.scripts.shelf(&t.workspace).load().0)).collect();
         // Scripts count too: a trigger can become valid when its script gains `event`.
         let shape: Vec<Value> = scripts
             .iter()
@@ -369,40 +400,29 @@ impl Triggers {
             .collect()
     }
 
-    /// The file that declares `name` in `workspace`'s folder, or where a new one goes (`false`).
-    fn file_of(&self, workspace: &str, name: &str) -> (PathBuf, bool) {
-        let folder = scripts::dir_for(&self.dir, workspace);
-        let found = std::fs::read_dir(&folder)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
-            .find(|p| {
-                std::fs::read_to_string(p)
-                    .ok()
-                    .and_then(|t| serde_norway::from_str::<Trigger>(&t).ok())
-                    .is_some_and(|t| t.name == name)
-            });
-        match found {
-            Some(p) => (p, true),
-            None => (folder.join(format!("{name}.yaml")), false),
-        }
+    /// Whether `name` is a file in `workspace`'s folder in git, which only git changes.
+    fn in_git(&self, workspace: &str, name: &str) -> bool {
+        load_dir(&self.dir).0.iter().any(|t| t.workspace == workspace && t.name == name)
+    }
+
+    fn def_key(workspace: &str, name: &str) -> String {
+        format!("{DEF}{workspace}/{name}")
     }
 
     /// Saves a trigger an agent wrote, after the checks a file gets, and starts it at once.
     pub fn save(self: &Arc<Self>, workspace: &str, spec: Value, replace: bool) -> Result<Value, String> {
         let t: Trigger = serde_json::from_value(spec.clone()).map_err(|e| format!("trigger: {e}"))?;
         let t = Trigger { workspace: workspace.to_string(), ..t };
-        let scripts = scripts::load(&scripts::dir_for(&self.composer.scripts_dir, workspace)).0;
+        let scripts = self.composer.scripts.shelf(workspace).load().0;
         self.check(&t, &scripts, &self.declared_except(&t.key()))?;
-        let (path, exists) = self.file_of(workspace, &t.name);
-        if exists && !replace {
+        if self.in_git(workspace, &t.name) {
+            return Err(format!("trigger {} is kept in git; change it there", t.name));
+        }
+        let key = Self::def_key(workspace, &t.name);
+        if self.store.get(NS, &key)?.is_some() && !replace {
             return Err(format!("trigger {} exists; pass replace: true to overwrite it", t.name));
         }
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&path, serde_norway::to_string(&spec).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        self.store.put(&Item { ns: NS.into(), key, value: spec, by: "agent".into(), updated_at: now_ms() })?;
         self.reload();
         let mut summary = self.summary(workspace);
         let me = summary["triggers"].as_array_mut().and_then(|l| l.iter().position(|x| x["name"] == t.name.as_str()));
@@ -413,13 +433,14 @@ impl Triggers {
         })
     }
 
-    /// Stops `name` and deletes its file.
+    /// Stops a saved trigger and deletes it.
     pub fn remove(self: &Arc<Self>, workspace: &str, name: &str) -> Result<(), String> {
-        let (path, exists) = self.file_of(workspace, name);
-        if !exists {
+        if self.in_git(workspace, name) {
+            return Err(format!("trigger {name} is kept in git; remove it there"));
+        }
+        if !self.store.delete(NS, &Self::def_key(workspace, name))? {
             return Err(format!("no trigger {name}"));
         }
-        std::fs::remove_file(path).map_err(|e| e.to_string())?;
         self.reload();
         Ok(())
     }
@@ -774,13 +795,15 @@ mod end_to_end {
         let registry = Arc::new(Registry::load(dir).await.unwrap());
         let store = crate::memory::open("memory").unwrap();
         let bus = Arc::new(Bus::new(store.clone()));
+        let library = crate::scripts::Library::new(dir.join("scripts"), store.clone());
+        let run_log = Arc::new(crate::telemetry::RunLog::new(store.clone()));
         let composer = Composer {
-            run_log: Arc::new(crate::telemetry::RunLog::new(dir.join("runs.jsonl"))),
-            catalog: crate::server::catalog::schema(registry.clone(), dir.join("scripts"), dir.join("runs.jsonl")),
+            catalog: crate::server::catalog::schema(registry.clone(), &library, run_log.clone()),
+            run_log,
             registry,
             paused: Arc::default(),
             host_approvals: false,
-            scripts_dir: dir.join("scripts"),
+            scripts: library,
             launcher: Arc::new(crate::sandbox::Launcher::for_tests()),
             store: store.clone(),
             admin_url: "https://composer.test/admin".into(),
@@ -809,11 +832,11 @@ mod end_to_end {
         assert!(triggers.save("default", spec("nope"), false).unwrap_err().contains("no saved script nope"));
         let bad = json!({"name": "../x", "when": {"every": "5m"}, "run": "checkChats"});
         assert!(triggers.save("default", bad, false).unwrap_err().contains("name must be"));
-        assert!(!dir.join("triggers").exists(), "nothing written for a refused trigger");
+        assert!(triggers.summary("default")["triggers"].as_array().unwrap().is_empty(), "nothing kept when refused");
 
         let saved = triggers.save("default", spec("checkChats"), false).unwrap();
         assert_eq!(saved["trigger"]["when"], json!({"every": "5m"}), "{saved}");
-        assert!(dir.join("triggers/chats.yaml").exists());
+        assert!(!dir.join("triggers").exists(), "kept in the store, not on disk");
         assert!(bus.has("chat.message"), "its event type is declared at once");
         assert!(triggers.save("default", spec("checkChats"), false).unwrap_err().contains("replace: true"));
         assert!(triggers.save("default", spec("checkChats"), true).is_ok(), "its own events are not a clash");
@@ -822,7 +845,6 @@ mod end_to_end {
         assert_eq!(emitted(&bus, "chat.message").await, vec![json!({"id": "m1", "data": {"from": "Ana"}})]);
 
         triggers.remove("default", "chats").unwrap();
-        assert!(!dir.join("triggers/chats.yaml").exists());
         assert!(!bus.has("chat.message"));
         assert!(triggers.remove("default", "chats").unwrap_err().contains("no trigger chats"));
         std::fs::remove_dir_all(dir).unwrap();

@@ -33,6 +33,52 @@ use crate::{
     runtime::AskFn,
 };
 
+/// Store namespace of the plugins the admin page adds; keys are plugin names.
+pub const PLUGINS: &str = "_plugins";
+
+/// Where a plugin comes from: its folder in git, which only git changes, or the store, where the
+/// admin page keeps the servers it adds (with their files and pins).
+#[derive(Debug, Clone)]
+pub enum Source {
+    Git(PathBuf),
+    Store(BTreeMap<String, String>),
+}
+
+impl Source {
+    /// A file the manifest names (an adapter, an OpenAPI document), from inside the plugin.
+    pub fn read(&self, rel: &str) -> anyhow::Result<String> {
+        let path = Path::new(rel);
+        if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            bail!("{rel} must be a file inside the plugin");
+        }
+        match self {
+            Source::Git(dir) => std::fs::read_to_string(dir.join(path)).with_context(|| format!("reading {rel}")),
+            Source::Store(files) => files.get(rel).cloned().with_context(|| format!("the plugin has no file {rel}")),
+        }
+    }
+
+    pub fn in_git(&self) -> bool {
+        matches!(self, Source::Git(_))
+    }
+}
+
+/// A plugin as the store keeps it.
+#[derive(Debug, Clone, Default, serde::Serialize, Deserialize)]
+pub struct Stored {
+    pub manifest: Value,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pins: BTreeMap<String, String>,
+}
+
+impl Stored {
+    pub fn entry(&self) -> anyhow::Result<Entry> {
+        let m: Manifest = serde_json::from_value(self.manifest.clone()).context("parsing the manifest")?;
+        entry_from(m, self.pins.clone(), Source::Store(self.files.clone()))
+    }
+}
+
 /// One plugin folder: manifest, pins and adapters. `None` when it has no manifest.
 fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
     let path = plugin_dir.join("manifest.yaml");
@@ -46,6 +92,10 @@ fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
         Ok(s) => serde_json::from_str(&s).with_context(|| format!("parsing {}", pins_path.display()))?,
         Err(_) => BTreeMap::new(),
     };
+    entry_from(m, pins, Source::Git(plugin_dir.to_path_buf())).map(Some)
+}
+
+fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source) -> anyhow::Result<Entry> {
     if RESERVED.contains(&namespace(&m.name).as_str()) {
         anyhow::bail!("plugin {} would shadow the built-in `{}` namespace; rename it", m.name, namespace(&m.name));
     }
@@ -55,8 +105,8 @@ fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
     if let Some(bad) = m.workspaces.iter().find(|w| !crate::auth::valid_workspace(w)) {
         anyhow::bail!("plugin {}: workspace {bad:?} is not a valid name", m.name);
     }
-    let (provides, provides_calls) = load_provides(&m, plugin_dir)?;
-    Ok(Some(Entry {
+    let (provides, provides_calls) = load_provides(&m, &source)?;
+    Ok(Entry {
         workspaces: m.workspaces,
         signin: m.signin,
         provides,
@@ -64,7 +114,7 @@ fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
         namespace: namespace(&m.name),
         forwarder: Forwarder { plugin: m.name.clone(), ..Default::default() },
         name: m.name,
-        dir: plugin_dir.to_path_buf(),
+        source,
         risk: m.risk,
         pins,
         autonomy: m.autonomy,
@@ -74,14 +124,14 @@ fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
         version: RwLock::new(None),
         conn: tokio::sync::Mutex::new(None),
         sign_in: AtomicBool::new(false),
-    }))
+    })
 }
 
 /// Reads each `provides` adapter from inside the plugin folder and checks its contract.
 #[allow(clippy::type_complexity)]
 fn load_provides(
     m: &Manifest,
-    dir: &Path,
+    source: &Source,
 ) -> anyhow::Result<(Vec<capabilities::Provider>, BTreeMap<String, BTreeMap<String, Vec<String>>>)> {
     let (mut providers, mut calls) = (Vec::new(), BTreeMap::new());
     for p in &m.provides {
@@ -94,12 +144,7 @@ fn load_provides(
         if !ident || ["all", "accounts", "caps"].contains(&account.as_str()) {
             bail!("{}: account {account:?} must be an identifier other than all, accounts, caps", m.name);
         }
-        let rel = Path::new(&p.adapter);
-        if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-            bail!("{}: adapter {} must be a file inside the plugin folder", m.name, p.adapter);
-        }
-        let adapter =
-            std::fs::read_to_string(dir.join(rel)).with_context(|| format!("{}: reading {}", m.name, p.adapter))?;
+        let adapter = source.read(&p.adapter).with_context(|| format!("{}: adapter", m.name))?;
         for verb in p.calls.keys() {
             if !contract.verbs.iter().any(|(v, _)| v == verb) {
                 bail!("{}: {} has no verb {verb}", m.name, p.capability);
@@ -263,7 +308,7 @@ pub struct Entry {
     /// How a human signs in through an adapter, if the service has no API login.
     pub signin: Option<crate::signin::SigninSpec>,
     pub namespace: String,
-    pub dir: PathBuf,
+    pub source: Source,
     pub risk: BTreeMap<String, String>,
     pub pins: BTreeMap<String, String>,
     pub autonomy: BTreeMap<String, Rule>,
@@ -420,7 +465,7 @@ impl Entry {
             signin: None,
             namespace: namespace(name),
             name: name.into(),
-            dir: PathBuf::new(),
+            source: Source::Store(BTreeMap::new()),
             risk,
             pins,
             autonomy: BTreeMap::new(),
@@ -463,7 +508,7 @@ impl Entry {
             }) as driver::ChildEnv
         };
         let call_timeout = self.spec.timeout.map_or(CALL_TIMEOUT, Duration::from_secs);
-        let setup = driver::Setup { dir: &self.dir, token, env, forwarder: self.forwarder.clone(), call_timeout };
+        let setup = driver::Setup { source: &self.source, token, env, forwarder: self.forwarder.clone(), call_timeout };
         let connected = driver.connect(&self.spec.config, setup).await?;
         *self.tools.write().expect("tools lock") = Ok(connected.tools);
         *self.version.write().expect("version lock") = connected.version;
@@ -505,6 +550,8 @@ pub struct Registry {
     entries: RwLock<Vec<Arc<Entry>>>,
     pub approvals: Approvals,
     pub grants: Grants,
+    /// Where the plugins added at runtime are kept; none in a git-only registry (CLI, tests).
+    store: Option<Arc<dyn crate::memory::MemoryStore>>,
 }
 
 impl Registry {
@@ -513,7 +560,76 @@ impl Registry {
             entries: RwLock::new(entries.into_iter().map(Arc::new).collect()),
             approvals: Approvals::default(),
             grants: Grants::default(),
+            store: None,
         }
+    }
+
+    /// Adds the plugins kept in `store`. A folder in git wins over a stored plugin of the same
+    /// name; a stored plugin that no longer loads is logged and skipped.
+    pub fn with_store(mut self, store: Arc<dyn crate::memory::MemoryStore>) -> anyhow::Result<Self> {
+        let mut entries = self.entries();
+        for item in store.list(PLUGINS, "", usize::MAX).map_err(anyhow::Error::msg)? {
+            if entries.iter().any(|e| e.name == item.key) {
+                tracing::warn!("plugin {}: the stored copy is hidden by the folder in git", item.key);
+                continue;
+            }
+            match serde_json::from_value::<Stored>(item.value).map_err(anyhow::Error::from).and_then(|s| s.entry()) {
+                Ok(e) => entries.push(Arc::new(e)),
+                Err(err) => tracing::warn!("plugin {} in the store: {err:#}", item.key),
+            }
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        self.entries = RwLock::new(entries);
+        self.store = Some(store);
+        Ok(self)
+    }
+
+    fn store(&self) -> anyhow::Result<&Arc<dyn crate::memory::MemoryStore>> {
+        self.store.as_ref().context("this registry keeps no plugins of its own")
+    }
+
+    /// The stored plugin `name`, if the store has it.
+    pub fn stored(&self, name: &str) -> anyhow::Result<Option<Stored>> {
+        match self.store()?.get(PLUGINS, name).map_err(anyhow::Error::msg)? {
+            Some(i) => Ok(Some(serde_json::from_value(i.value)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Checks `plugin`, keeps it in the store and connects it. A plugin in git is not replaced.
+    pub async fn save(&self, plugin: Stored) -> anyhow::Result<Arc<Entry>> {
+        let entry = plugin.entry()?;
+        if self.entries().iter().any(|e| e.name == entry.name && e.source.in_git()) {
+            bail!("{} is kept in git; change it there", entry.name);
+        }
+        let item = crate::memory::Item {
+            ns: PLUGINS.into(),
+            key: entry.name.clone(),
+            value: serde_json::to_value(&plugin)?,
+            by: "admin".into(),
+            updated_at: crate::memory::now_ms(),
+        };
+        self.store()?.put(&item).map_err(anyhow::Error::msg)?;
+        Ok(self.put_entry(entry).await)
+    }
+
+    /// Forgets a stored plugin and deletes it from the store.
+    pub fn delete(&self, name: &str) -> anyhow::Result<()> {
+        if self.entries().iter().any(|e| e.name == name && e.source.in_git()) {
+            bail!("{name} is kept in git; remove it there");
+        }
+        self.store()?.delete(PLUGINS, name).map_err(anyhow::Error::msg)?;
+        self.remove_plugin(name);
+        Ok(())
+    }
+
+    /// Reads `entry` again from where it came from and reconnects it.
+    pub async fn refresh(&self, entry: &Entry) -> anyhow::Result<Arc<Entry>> {
+        let fresh = match &entry.source {
+            Source::Git(dir) => read_entry(dir)?.context("no manifest.yaml")?,
+            Source::Store(_) => self.stored(&entry.name)?.context("no longer stored")?.entry()?,
+        };
+        Ok(self.put_entry(fresh).await)
     }
 
     /// The autonomy rule for `tool` of class `risk` on `entry`, acting in `workspace`, most
@@ -541,10 +657,10 @@ impl Registry {
         self.entries.read().expect("entries lock").clone()
     }
 
-    /// Adds or replaces the plugin in `dir` and connects it. Its failure to connect is recorded,
-    /// like at start, not returned.
-    pub async fn put_plugin(&self, dir: &Path) -> anyhow::Result<Arc<Entry>> {
-        let entry = Arc::new(read_entry(dir)?.context("no manifest.yaml")?);
+    /// Adds or replaces `entry` and connects it. Its failure to connect is recorded, like at
+    /// start, not returned.
+    async fn put_entry(&self, entry: Entry) -> Arc<Entry> {
+        let entry = Arc::new(entry);
         match entry.discover().await {
             Ok(t) => tracing::info!("upstream {}: {} tools", entry.name, t.len()),
             Err(err) => {
@@ -556,7 +672,7 @@ impl Registry {
         all.retain(|e| e.name != entry.name);
         all.push(entry.clone());
         all.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(entry)
+        entry
     }
 
     /// Forgets a plugin (its files stay where they are).
@@ -597,9 +713,14 @@ impl Registry {
         futures::future::join_all(attempts).await;
     }
 
-    /// Reads manifests and connects to every upstream at once. A failing upstream is recorded, never fatal.
+    /// Reads the manifests in git and connects to every upstream at once.
     pub async fn load(dir: &Path) -> anyhow::Result<Self> {
-        let registry = Self::read(dir)?;
+        Ok(Self::read(dir)?.connect_all().await)
+    }
+
+    /// Connects to every upstream at once. A failing upstream is recorded, never fatal.
+    pub async fn connect_all(self) -> Self {
+        let registry = self;
         let entries = registry.entries();
         let attempts = entries.iter().map(|e| async move {
             let result = e.connect().await;
@@ -615,7 +736,7 @@ impl Registry {
             }
         });
         futures::future::join_all(attempts).await;
-        Ok(registry)
+        registry
     }
 
     /// The connections granted to `workspace`.
@@ -705,12 +826,26 @@ fn child_env(base: &[&str], names: &[String]) -> Vec<(String, std::ffi::OsString
     base.chain(named).collect()
 }
 
-/// Records `tools` as the reviewed definitions of `entry` and reports what changed.
+/// The pins of `tools`: what a review approves.
+pub fn pins_of(tools: &[Tool]) -> BTreeMap<String, String> {
+    tools.iter().map(|t| (t.name.to_string(), tool_hash(t))).collect()
+}
+
+/// Records `tools` as the reviewed definitions of a plugin in git, in its `pins.json` (the diff
+/// in git is the review), and reports what changed.
 pub fn write_pins(entry: &Entry, tools: &[Tool]) -> anyhow::Result<String> {
-    let pins: BTreeMap<String, String> = tools.iter().map(|t| (t.name.to_string(), tool_hash(t))).collect();
+    let Source::Git(dir) = &entry.source else {
+        bail!("{} is not kept in git; review it in the admin page", entry.name)
+    };
+    let pins = pins_of(tools);
+    std::fs::write(dir.join("pins.json"), serde_json::to_string_pretty(&pins)? + "\n")?;
+    Ok(pins_report(entry, &pins, tools))
+}
+
+/// What changed between `entry`'s pins and `pins`, and which tools stay denied.
+pub fn pins_report(entry: &Entry, pins: &BTreeMap<String, String>, tools: &[Tool]) -> String {
     let changed = pins.iter().filter(|(k, v)| entry.pins.get(*k) != Some(*v)).count();
     let removed = entry.pins.keys().filter(|k| !pins.contains_key(*k)).count();
-    std::fs::write(entry.dir.join("pins.json"), serde_json::to_string_pretty(&pins)? + "\n")?;
     let mut report =
         format!("{}: {} tools pinned ({changed} new or changed, {removed} removed)", entry.name, pins.len());
     let unclassified: Vec<&str> =
@@ -718,7 +853,7 @@ pub fn write_pins(entry: &Entry, tools: &[Tool]) -> anyhow::Result<String> {
     if !unclassified.is_empty() {
         report += &format!("\n  unclassified, denied until added to the risk map: {}", unclassified.join(", "));
     }
-    Ok(report)
+    report
 }
 
 /// sha256 over the parts a model reads or a call depends on, with object keys sorted.
@@ -773,9 +908,9 @@ mod tests {
     use std::sync::Arc;
 
     use rmcp::model::Tool;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use super::{AskFn, Registry, js_name, namespace, tool_hash, write_pins};
+    use super::{AskFn, PLUGINS, Registry, Stored, js_name, namespace, tool_hash, write_pins};
     use crate::runtime::Answer;
     use std::time::Instant;
 
@@ -837,6 +972,35 @@ mod tests {
         // Nothing overrides the manifest's deny.
         r.grants.give("default", "todo", Some("purge"), None, "me");
         assert_eq!(mode("default", "purge", "write-hard"), Some(Mode::Deny));
+    }
+
+    #[tokio::test]
+    async fn stored_plugins_load_beside_git_and_git_wins_a_clash() {
+        let dir = std::env::temp_dir().join(format!("composer-stored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        let cli =
+            |name: &str| json!({"name": name, "upstream": {"cli": [{"name": "hi", "argv": ["/bin/echo", "{}"]}]}});
+        std::fs::write(dir.join("notes/manifest.yaml"), serde_norway::to_string(&cli("notes")).unwrap()).unwrap();
+        let store = crate::memory::open("memory").unwrap();
+        let put = |name: &str, manifest: Value| {
+            let value = serde_json::to_value(Stored { manifest, ..Default::default() }).unwrap();
+            let by = "test".into();
+            store.put(&crate::memory::Item { ns: PLUGINS.into(), key: name.into(), value, by, updated_at: 0 }).unwrap();
+        };
+        put("notes", cli("notes"));
+        put("weather", cli("weather"));
+        put("broken", json!({"name": "broken"}));
+        let registry = Registry::read(&dir).unwrap().with_store(store.clone()).unwrap();
+        let names: Vec<(String, bool)> =
+            registry.entries().iter().map(|e| (e.name.clone(), e.source.in_git())).collect();
+        assert_eq!(names, [("notes".to_string(), true), ("weather".to_string(), false)]);
+        // Git is changed in git only; stored ones through the registry.
+        assert!(registry.delete("notes").unwrap_err().to_string().contains("kept in git"));
+        assert!(registry.save(Stored { manifest: cli("notes"), ..Default::default() }).await.is_err());
+        registry.delete("weather").unwrap();
+        assert!(registry.stored("weather").unwrap().is_none() && registry.entries().len() == 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

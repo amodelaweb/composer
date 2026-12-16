@@ -1,21 +1,30 @@
-//! Run log: one JSON line per execute and per upstream call. Never stores code, arguments,
-//! results or logs, only their shape. `stats` turns it into usage numbers.
+//! Run log: one record per execute and per upstream call, in the store. Never stores code,
+//! arguments, results or logs, only their shape. `stats` turns it into usage numbers.
 
 use std::{
     collections::BTreeMap,
-    io::{BufRead, Write},
-    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::memory::{Item, MemoryStore};
+
 /// Rough tokens per byte of JSON or code, for estimates only.
 const BYTES_PER_TOKEN: f64 = 4.0;
 
+/// Store namespace; keys are `<ms, 20 digits>-<n>`, so they sort by time.
+pub const NS: &str = "_runs";
+
 pub struct RunLog {
-    path: PathBuf,
+    store: Arc<dyn MemoryStore>,
+    /// Tells apart records written in the same millisecond.
+    n: AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -23,19 +32,23 @@ fn now_ms() -> u64 {
 }
 
 impl RunLog {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path }
+    pub fn new(store: Arc<dyn MemoryStore>) -> Self {
+        Self { store, n: AtomicU64::new(0) }
     }
 
-    fn append(&self, line: Value) {
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut f| writeln!(f, "{line}"));
-        if let Err(e) = written {
+    pub fn append(&self, line: Value) {
+        let ts = line["ts"].as_u64().unwrap_or_else(now_ms);
+        let key = format!("{ts:020}-{}", self.n.fetch_add(1, Ordering::Relaxed));
+        let item = Item { ns: NS.into(), key, value: line, by: "composer".into(), updated_at: ts };
+        if let Err(e) = self.store.put(&item) {
             tracing::error!("run log write failed: {e}");
         }
+    }
+
+    /// Usage over the last `days`, for one workspace or all.
+    pub fn stats(&self, days: u32, workspace: Option<&str>) -> Value {
+        let lines = self.store.list(NS, "", usize::MAX).unwrap_or_default().into_iter().map(|i| i.value);
+        stats(lines, days, workspace)
     }
 
     /// One execute. `code` is what the agent sent: the snippet, or the script invocation.
@@ -164,7 +177,7 @@ fn round(x: f64) -> f64 {
 /// Usage over the last `days`: runs, scripts versus raw code, per-tool calls, estimated tokens,
 /// and raw snippets that keep coming back (candidates to save as scripts). With `workspace`,
 /// only that workspace's records (those written before workspaces count as `default`).
-pub fn stats(path: &Path, days: u32, workspace: Option<&str>) -> Value {
+pub fn stats(lines: impl Iterator<Item = Value>, days: u32, workspace: Option<&str>) -> Value {
     let since = now_ms().saturating_sub(u64::from(days) * 86_400_000);
     let (mut runs, mut named, mut raw) = (Agg::default(), Agg::default(), Agg::default());
     let mut scripts: BTreeMap<String, Agg> = BTreeMap::new();
@@ -173,11 +186,7 @@ pub fn stats(path: &Path, days: u32, workspace: Option<&str>) -> Value {
     let mut repeats: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let (mut in_bytes_named, mut in_bytes_raw) = (0u64, 0u64);
 
-    let lines = std::fs::File::open(path)
-        .map(|f| std::io::BufReader::new(f).lines().map_while(Result::ok).collect::<Vec<_>>())
-        .unwrap_or_default();
-    for line in lines {
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+    for v in lines {
         if v["ts"].as_u64().unwrap_or(0) < since {
             continue;
         }
@@ -244,13 +253,11 @@ pub fn stats(path: &Path, days: u32, workspace: Option<&str>) -> Value {
 mod tests {
     use std::time::Duration;
 
-    use super::{RunLog, stats};
+    use super::RunLog;
 
     #[test]
     fn stats_split_scripts_raw_code_and_tools() {
-        let path = std::env::temp_dir().join(format!("composer-stats-{}.jsonl", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let log = RunLog::new(path.clone());
+        let log = RunLog::new(crate::memory::open("memory").unwrap());
         let snippet = "async () => (await todoist.findTasks({ searchText: 'grades' })).tasks.map(t => t.content)";
         for _ in 0..3 {
             log.record(
@@ -284,7 +291,7 @@ mod tests {
         log.record_model("default", "judge.local.classify", None, "ok", Duration::from_millis(400), 20, 900, 12);
         log.record_model("default", "judge.local.classify", None, "ok", Duration::from_millis(300), 20, 700, 10);
 
-        let s = stats(&path, 7, None);
+        let s = log.stats(7, None);
         assert_eq!(s["runs"]["count"], 5);
         assert_eq!(s["runs"]["okRate"], 0.8);
         assert_eq!(s["namedShare"], 0.2);
@@ -304,6 +311,5 @@ mod tests {
             s["estimatedTokens"]["codePerRawRun"].as_u64().unwrap()
                 > s["estimatedTokens"]["codePerScriptRun"].as_u64().unwrap()
         );
-        std::fs::remove_file(path).unwrap();
     }
 }
