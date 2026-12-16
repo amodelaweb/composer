@@ -445,17 +445,17 @@ mod tests {
     }
 
     #[test]
-    fn call_floods_stop_at_the_budget() {
+    fn many_calls_go_through_the_child() {
         let calls = Arc::new(AtomicUsize::new(0));
         let b = with_stub(calls.clone());
-        // 10,000 calls, or 50 sends split across recipients: the budget ends both at 50.
+        // No count per run (writes are capped per hour at the gate): every call reaches the host.
         let r = run(
             &Launcher::for_tests(),
-            r#"async () => { for (let i = 0; i < 10000; i++) await gmail.send({ to: "a" + (i % 7) + "@x.com" }); }"#,
+            r#"async () => { for (let i = 0; i < 300; i++) await gmail.send({ to: "a" + (i % 7) + "@x.com" }); return "sent"; }"#,
             &b,
         );
-        assert_eq!(r.error.as_deref(), Some("call budget of 50 per run exhausted"));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 50);
+        assert_eq!((r.result, r.error), (Some(serde_json::json!("sent")), None));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 300);
     }
 
     #[test]

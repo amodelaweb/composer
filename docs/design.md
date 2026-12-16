@@ -200,7 +200,7 @@ To replace a gateway, Composer forwards more than tools from granted MCP connect
 
 - **Resources:** `resources/list` merges each connection's resources under a
   `<namespace>/` prefix; `resources/read` routes by that prefix. Sandbox code reads them
-  through `resources.read(uri)` under the same call budget.
+  with `resources.read(uri)`, through the same gate.
 - **Prompts:** `prompts/list` and `prompts/get`, prefixed the same way.
 - **Sampling:** an upstream's `sampling/createMessage` is relayed to the client of the run
   that made the call, as elicitation is today (one human, or model, per overlapping call).
