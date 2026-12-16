@@ -1,7 +1,7 @@
 //! OpenAPI 3 upstream: each operation becomes a tool. The host comes from the manifest, never
 //! from the agent; arguments only fill path segments, query parameters and the JSON body.
 
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Context as _;
 use reqwest::{Method, Url};
@@ -38,7 +38,11 @@ pub struct Api {
     token: Option<String>,
 }
 
-pub async fn load(spec: &OpenApiSpec, plugin_dir: &Path, token: Option<String>) -> anyhow::Result<(Api, Vec<Tool>)> {
+pub async fn load(
+    spec: &OpenApiSpec,
+    source: &super::Source,
+    token: Option<String>,
+) -> anyhow::Result<(Api, Vec<Tool>)> {
     let base = Url::parse(&spec.base_url)?;
     let text = if spec.spec.starts_with("http://") || spec.spec.starts_with("https://") {
         let url = Url::parse(&spec.spec)?;
@@ -49,7 +53,7 @@ pub async fn load(spec: &OpenApiSpec, plugin_dir: &Path, token: Option<String>) 
         }
         req.send().await?.error_for_status()?.text().await?
     } else {
-        std::fs::read_to_string(plugin_dir.join(&spec.spec)).with_context(|| format!("reading {}", spec.spec))?
+        source.read(&spec.spec)?
     };
     let doc: Value = serde_norway::from_str(&text).context("parsing OpenAPI document")?;
     let (ops, tools) = operations(&doc, &spec.operations)?;
@@ -262,7 +266,7 @@ impl super::driver::Driver for OpenApi {
         setup: super::driver::Setup<'a>,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<super::driver::Connected>> {
         Box::pin(async move {
-            let (api, tools) = load(&spec_of(config)?, setup.dir, setup.token).await?;
+            let (api, tools) = load(&spec_of(config)?, setup.source, setup.token).await?;
             let version = api.version.clone();
             Ok(super::driver::Connected { session: Box::new(api), tools, version })
         })

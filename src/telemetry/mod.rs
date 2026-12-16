@@ -36,7 +36,7 @@ impl RunLog {
         Self { store, n: AtomicU64::new(0) }
     }
 
-    fn append(&self, line: Value) {
+    pub fn append(&self, line: Value) {
         let ts = line["ts"].as_u64().unwrap_or_else(now_ms);
         let key = format!("{ts:020}-{}", self.n.fetch_add(1, Ordering::Relaxed));
         let item = Item { ns: NS.into(), key, value: line, by: "composer".into(), updated_at: ts };

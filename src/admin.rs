@@ -8,7 +8,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -39,8 +38,6 @@ const PAGE: &str = include_str!("admin.html");
 pub struct Admin {
     pub registry: Arc<Registry>,
     pub secrets: Arc<Secrets>,
-    /// Where new plugin folders are written; must be writable.
-    pub plugins: PathBuf,
     auth: Arc<Auth>,
     logins: Mutex<HashMap<String, Pending>>,
     sessions: Mutex<HashMap<String, (Principal, Instant)>>,
@@ -72,11 +69,10 @@ fn fail(status: StatusCode, msg: impl std::fmt::Display) -> (StatusCode, Json<Va
 }
 
 impl Admin {
-    pub fn new(registry: Arc<Registry>, secrets: Arc<Secrets>, plugins: PathBuf, auth: Arc<Auth>) -> Self {
+    pub fn new(registry: Arc<Registry>, secrets: Arc<Secrets>, auth: Arc<Auth>) -> Self {
         Self {
             registry,
             secrets,
-            plugins,
             auth,
             logins: Mutex::default(),
             sessions: Mutex::default(),
@@ -371,7 +367,7 @@ fn location(upstream: &Value) -> Result<serde_json::Map<String, Value>, String> 
 async fn add_server(State(a): Adm, Json(req): Json<AddServer>) -> Reply {
     let bad = |e: String| fail(StatusCode::BAD_REQUEST, e);
     check_plugin_name(&req.name).map_err(bad)?;
-    let exists = a.registry.entries().iter().any(|e| e.name == req.name) || a.plugins.join(&req.name).exists();
+    let exists = a.registry.entries().iter().any(|e| e.name == req.name);
     if exists && !req.replace {
         return Err(fail(StatusCode::CONFLICT, format!("{} already exists", req.name)));
     }
@@ -593,7 +589,7 @@ async fn callback(State(a): Adm, Query(q): Query<Callback>) -> Response {
                 p.login.finish(&code).await?;
                 let e = a.registry.entries().into_iter().find(|e| e.name == name);
                 let e = e.ok_or_else(|| anyhow::anyhow!("{name} was removed meanwhile"))?;
-                a.registry.put_plugin(&e.dir).await
+                a.registry.refresh(&e).await
             }
             .await
         }
@@ -635,29 +631,14 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Writes the plugin's manifest and connects it. A new folder is removed again if the manifest
-/// does not load; a replaced one keeps everything but its `upstream`.
+/// Keeps the plugin in the store and connects it. A replaced one keeps everything but its
+/// `upstream`; one that does not load is not kept.
 async fn install(a: &Admin, name: &str, upstream: Value, replace: bool) -> anyhow::Result<Arc<Entry>> {
-    let dir = a.plugins.join(name);
-    let path = dir.join("manifest.yaml");
-    let existing = replace.then(|| std::fs::read_to_string(&path).ok()).flatten();
-    let mut manifest: Value = match &existing {
-        Some(text) => serde_norway::from_str(text)?,
-        None => json!({"name": name, "risk": {}}),
-    };
-    manifest["upstream"] = upstream;
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(&path, serde_norway::to_string(&manifest)?)?;
-    match a.registry.put_plugin(&dir).await {
-        Ok(e) => Ok(e),
-        Err(err) => {
-            match existing {
-                Some(text) => std::fs::write(&path, text)?,
-                None => std::fs::remove_dir_all(&dir)?,
-            }
-            Err(err)
-        }
-    }
+    let existing = if replace { a.registry.stored(name)? } else { None };
+    let mut plugin = existing
+        .unwrap_or_else(|| registry::Stored { manifest: json!({"name": name, "risk": {}}), ..Default::default() });
+    plugin.manifest["upstream"] = upstream;
+    a.registry.save(plugin).await
 }
 
 #[derive(Deserialize)]
@@ -679,27 +660,27 @@ async fn review(State(a): Adm, Path(name): Path<String>, Json(r): Json<Review>) 
             return Err(bad(format!("{tool}: risk must be one of {}", policy::RISK_CLASSES.join(", "))));
         }
     }
-    let path = e.dir.join("manifest.yaml");
     let io = |err: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"));
-    let mut manifest: Value =
-        serde_norway::from_str(&std::fs::read_to_string(&path).map_err(|e| io(e.into()))?).map_err(|e| io(e.into()))?;
-    if !manifest["risk"].is_object() {
-        manifest["risk"] = json!({});
+    if e.source.in_git() {
+        return Err(fail(StatusCode::CONFLICT, format!("{name} is kept in git: review it there with `composer pin`")));
+    }
+    let mut plugin =
+        a.registry.stored(&name).map_err(io)?.ok_or_else(|| io(anyhow::anyhow!("{name} is not stored")))?;
+    if !plugin.manifest["risk"].is_object() {
+        plugin.manifest["risk"] = json!({});
     }
     for (tool, class) in r.risk {
-        manifest["risk"][tool] = json!(class);
+        plugin.manifest["risk"][tool] = json!(class);
     }
-    std::fs::write(&path, serde_norway::to_string(&manifest).map_err(|e| io(e.into()))?).map_err(|e| io(e.into()))?;
-    registry::write_pins(&e, &tools).map_err(io)?;
-    let e = a.registry.put_plugin(&e.dir).await.map_err(io)?;
+    plugin.pins = registry::pins_of(&tools);
+    let e = a.registry.save(plugin).await.map_err(io)?;
     Ok(Json(detail(&e)))
 }
 
 /// Forgets the server, deletes its folder and the secrets named after it.
 async fn remove_server(State(a): Adm, Path(name): Path<String>) -> Reply {
     let e = entry(&a, &name)?;
-    a.registry.remove_plugin(&name);
-    std::fs::remove_dir_all(&e.dir).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    a.registry.delete(&e.name).map_err(|err| fail(StatusCode::CONFLICT, format!("{err:#}")))?;
     let prefix = secret_prefix(&name);
     for owned in [format!("{prefix}_TOKEN"), format!("OAUTH_{prefix}")] {
         let _ = a.secrets.delete(&owned);
@@ -807,13 +788,18 @@ mod tests {
         .await
     }
 
+    /// A registry with no plugins yet that keeps the ones the admin adds.
+    fn stored_registry() -> Arc<Registry> {
+        Arc::new(Registry::default().with_store(crate::memory::open("memory").unwrap()).unwrap())
+    }
+
     /// One admin over a temp plugins folder; the secrets become the process-wide ones.
     async fn admin() -> (Arc<Admin>, String, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("composer-admin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let auth = Arc::new(Auth::from_config(AuthConfig::default(), None, Some(APPROVER.into())).unwrap());
-        let admin = Arc::new(Admin::new(Arc::new(Registry::default()), shared_secrets(), dir.clone(), auth));
+        let admin = Arc::new(Admin::new(stored_registry(), shared_secrets(), auth));
         let base = serve(api(admin.clone()).merge(public(admin.clone()))).await;
         (admin, base, dir)
     }
@@ -891,7 +877,7 @@ mod tests {
         .unwrap();
         let registry = Arc::new(Registry::read(&dir).unwrap());
         let auth = Arc::new(Auth::from_config(AuthConfig::default(), None, Some(APPROVER.into())).unwrap());
-        let admin = Arc::new(Admin::new(registry.clone(), shared_secrets(), dir.clone(), auth));
+        let admin = Arc::new(Admin::new(registry.clone(), shared_secrets(), auth));
         let base = serve(api(admin.clone()).merge(public(admin.clone()))).await;
 
         let (status, started) =
@@ -952,8 +938,10 @@ mod tests {
         assert_eq!(suggested, [json!("read"), json!("write-hard")]);
         let (status, _) = call(Method::POST, format!("{base}/admin/api/servers"), Some(add)).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        let manifest = std::fs::read_to_string(dir.join("notes/manifest.yaml")).unwrap();
-        assert!(manifest.contains("token_env: NOTES_TOKEN") && !manifest.contains("k-123"), "{manifest}");
+        // Kept in the store, not on disk; the key is a secret, never part of the manifest.
+        let stored = admin.registry.stored("notes").unwrap().unwrap();
+        assert_eq!(stored.manifest["upstream"]["token_env"], "NOTES_TOKEN");
+        assert!(!stored.manifest.to_string().contains("k-123") && !dir.join("notes").exists());
 
         // Unpinned tools are refused; reviewed ones run with the stored key.
         assert!(admin.registry.call("default", "notes", "listNotes", json!({}), None).await.is_err());
@@ -973,7 +961,7 @@ mod tests {
 
         let (status, _) = call(Method::DELETE, format!("{base}/admin/api/servers/notes"), None).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(!dir.join("notes").exists() && admin.registry.entries().is_empty());
+        assert!(admin.registry.stored("notes").unwrap().is_none() && admin.registry.entries().is_empty());
         assert!(admin.secrets.get("NOTES_TOKEN").unwrap().is_none());
 
         // --- OAuth: discovery, dynamic registration, PKCE, callback, refresh-token rotation.
@@ -1055,7 +1043,8 @@ mod tests {
 
         // --- The person revokes access: the server says so, and one sign-in fixes it.
         state.lock().unwrap().revoked = true;
-        let e = admin.registry.put_plugin(&dir.join("notes-oauth")).await.unwrap();
+        let old = admin.registry.entries().into_iter().find(|e| e.name == "notes-oauth").unwrap();
+        let e = admin.registry.refresh(&old).await.unwrap();
         let (_, server) = call(Method::GET, format!("{base}/admin/api/servers/notes-oauth"), None).await;
         assert_eq!((server["signIn"].as_bool(), server["oauth"].as_bool()), (Some(true), Some(true)), "{server}");
         assert!(server["error"].as_str().unwrap().contains("needs a new sign-in"), "{server}");
@@ -1127,8 +1116,7 @@ mod tests {
         ))
         .unwrap();
         let auth = Arc::new(Auth::from_config(config, None, None).unwrap());
-        let dir = std::env::temp_dir().join(format!("composer-admin-login-{}", std::process::id()));
-        let admin = Arc::new(Admin::new(Arc::new(Registry::default()), shared_secrets(), dir, auth));
+        let admin = Arc::new(Admin::new(stored_registry(), shared_secrets(), auth));
         let app = api(admin.clone()).merge(public(admin));
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
 

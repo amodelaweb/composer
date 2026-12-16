@@ -317,7 +317,7 @@ mod tests {
         let url = served(Some(|req, next| Box::pin(older_versions_only(req, next)))).await;
         let config = json!({"url": url}).as_object().unwrap().clone();
         let setup = Setup {
-            dir: std::path::Path::new("."),
+            source: &crate::registry::Source::Store(Default::default()),
             token: None,
             env: std::sync::Arc::new(Vec::new),
             forwarder: Default::default(),
@@ -342,7 +342,7 @@ mod tests {
             let url = upstream(modern_only).await;
             let config = json!({"url": url}).as_object().unwrap().clone();
             let setup = Setup {
-                dir: std::path::Path::new("."),
+                source: &crate::registry::Source::Store(Default::default()),
                 token: None,
                 env: std::sync::Arc::new(Vec::new),
                 forwarder: Default::default(),
@@ -360,7 +360,7 @@ mod tests {
         let url = upstream(false).await;
         let config = json!({"url": url}).as_object().unwrap().clone();
         let setup = Setup {
-            dir: std::path::Path::new("."),
+            source: &crate::registry::Source::Store(Default::default()),
             token: None,
             env: std::sync::Arc::new(Vec::new),
             forwarder: Default::default(),

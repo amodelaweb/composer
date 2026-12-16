@@ -3,6 +3,7 @@ mod auth;
 mod capabilities;
 mod dts;
 mod events;
+mod import;
 mod issuer;
 mod judge;
 mod lint;
@@ -47,7 +48,8 @@ const USAGE: &str = "usage:
   composer stats [--days N]                       usage of tools and scripts from the run log (default 7 days)
   composer token create <name> --scopes a,b      mint a static token (search, execute, approve) for auth.yaml
   composer pin [plugin...]              record current tool definitions in plugins/<name>/pins.json
-  composer login <plugin> <client.json> run the OAuth login for a plugin and store its refresh token";
+  composer login <plugin> <client.json> run the OAuth login for a plugin and store its refresh token
+  composer import [--dry-run]           move plugins, scripts, triggers and the run log written as files into the store";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -78,6 +80,22 @@ async fn main() -> anyhow::Result<()> {
             _ => bail!("{USAGE}"),
         },
         Some("lint") => lint_scripts(&plugins, &args[1..]).await,
+        Some("import") => {
+            let paths = import::Paths {
+                plugins: plugins.clone(),
+                scripts: scripts_dir(&plugins),
+                triggers: triggers::dir(&plugins),
+                run_log: std::env::var("COMPOSER_RUN_LOG").unwrap_or_else(|_| "runs.jsonl".into()).into(),
+            };
+            let dry_run = args.iter().any(|a| a == "--dry-run");
+            for line in import::run(&paths, open_store()?, dry_run)? {
+                println!("{line}");
+            }
+            if !dry_run {
+                println!("restart Composer to load what was imported");
+            }
+            Ok(())
+        }
         Some("stats") => {
             let days = match args.get(1).map(String::as_str) {
                 Some("--days") => args.get(2).and_then(|d| d.parse().ok()).context("--days takes a number")?,
@@ -118,7 +136,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     }
     secrets::install(secrets.clone());
     let store_for_issuer = store.clone();
-    let mut registry = registry::Registry::load(plugins).await?;
+    let mut registry = registry::Registry::read(plugins)?.with_store(store.clone())?.connect_all().await;
     // Pending proposals live in the store, so a restart does not lose them.
     registry.approvals = policy::approvals::Approvals::with_store(store.clone()).map_err(anyhow::Error::msg)?;
     // Autonomy given from approval prompts, per workspace.
@@ -211,7 +229,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let health = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
     // Add, review and remove servers and their keys from a browser while the server runs.
     // Sign-in: a session from `login`, or a bearer token with `approve`.
-    let admin = Arc::new(admin::Admin::new(registry.clone(), secrets.clone(), plugins.to_path_buf(), auth.clone()));
+    let admin = Arc::new(admin::Admin::new(registry.clone(), secrets.clone(), auth.clone()));
     let admin_api = admin::api(admin.clone());
     // With a login, MCP clients need only this URL: the Composer registers them and issues
     // their tokens after a sign-in at the provider.

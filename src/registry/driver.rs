@@ -2,7 +2,7 @@
 //! connects, and lists tools; the session it returns runs them. The registry knows no protocol:
 //! it picks the one driver that accepts an upstream and talks to the session.
 
-use std::{ffi::OsString, path::Path, sync::Arc};
+use std::{ffi::OsString, sync::Arc};
 
 use futures::future::BoxFuture;
 use rmcp::model::Tool;
@@ -18,7 +18,7 @@ pub type ChildEnv = Arc<dyn Fn() -> Vec<(String, OsString)> + Send + Sync>;
 
 /// What the registry hands a driver to connect with.
 pub struct Setup<'a> {
-    pub dir: &'a Path,
+    pub source: &'a super::Source,
     /// Bearer token from `token_env` or `oauth`, if the upstream has one.
     pub token: Option<String>,
     /// Read at each start of a child, so a changed secret applies without a reconnect.

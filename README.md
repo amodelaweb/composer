@@ -251,19 +251,27 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | Variable | Default | |
 |---|---|---|
 | `COMPOSER_ADDR` | `127.0.0.1:8787` | bind address |
-| `COMPOSER_PLUGINS` | `plugins` | your plugins, scripts and `auth.yaml`; writable for the admin page |
-| `COMPOSER_STORE` | `sqlite:composer.db` | memory, approvals and secrets (`files:<dir>` and `memory` also work) |
+| `COMPOSER_PLUGINS` | `plugins` | your plugins, scripts and `auth.yaml` kept in git; read-only for the Composer |
+| `COMPOSER_STORE` | `sqlite:composer.db` | everything the app writes: servers added in the admin page, saved scripts and triggers, memory, approvals, secrets, events and the run log (`files:<dir>` and `memory` also work) |
 | `COMPOSER_SECRET_KEY` | none | 64 hex characters (`openssl rand -hex 32`); encrypts saved keys and sign-ins (required with `login`) |
 | `COMPOSER_AUTH` | `$COMPOSER_PLUGINS/auth.yaml` | callers, OIDC providers and the login |
 | `COMPOSER_DEV_TOKEN`, `COMPOSER_APPROVER_TOKEN` | none | static tokens: search + execute, and approve |
 | `COMPOSER_HOST_APPROVALS` | off | `1` lets approvers approve writes in the chat client |
 | `COMPOSER_MODELS` | `$COMPOSER_PLUGINS/models.yaml` | models for `judge` (keys through `key_env`, also settable in the admin page) |
 | `COMPOSER_UNSAFE_NO_SANDBOX` | unset | `1` runs snippets without an OS sandbox (development only) |
-| `COMPOSER_TRIGGERS` | `$COMPOSER_PLUGINS/triggers` | trigger files (reloaded when they or their scripts change) |
+| `COMPOSER_TRIGGERS` | `$COMPOSER_PLUGINS/triggers` | trigger files in git (reloaded when they or their scripts change) |
 | `COMPOSER_WORKSPACE` | `default` | the workspace CLI commands act in |
 | `COMPOSER_ADAPTER_<NAME>` | none | URL of a sign-in adapter, e.g. `COMPOSER_ADAPTER_BROWSER=http://127.0.0.1:8790` |
 | `COMPOSER_HOMES` | `homes` | where upstreams with `files:` get their private homes |
-| `COMPOSER_RUN_LOG`, `COMPOSER_SCRIPTS` | `runs.jsonl`, `$COMPOSER_PLUGINS/scripts` | metrics log, saved scripts |
+| `COMPOSER_SCRIPTS` | `$COMPOSER_PLUGINS/scripts` | script files in git |
+| `COMPOSER_RUN_LOG` | `runs.jsonl` | an older run log, read once by `composer import` |
+
+**Git and the store.** What you keep in git (plugin folders, scripts, triggers) is read
+from disk and never written by the Composer. What the app makes goes to the store: servers
+added in the admin page (manifest, files and pins together), and scripts and triggers saved by
+agents. When both have the same name, git wins. To move a Composer that wrote these as files,
+run `composer import --dry-run`, then `composer import`, then restart. Each imported item moves
+to `<plugins>.imported/`.
 
 ## Adding servers
 
