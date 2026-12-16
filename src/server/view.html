@@ -44,6 +44,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (m.method === "ui/notifications/tool-result") render(m.params || {});
+  if (m.method === "ui/notifications/host-context-changed") layout(m.params);
   if (m.method === "ui/notifications/tool-cancelled") document.getElementById("root").replaceChildren(el("p", { class: "muted" }, "Cancelled."));
   // Host requests: teardown (nothing to save) and ping both answer with an empty result.
   if ((m.method === "ui/resource-teardown" || m.method === "ping") && m.id !== undefined) window.parent.postMessage({ jsonrpc: "2.0", id: m.id, result: {} }, "*");
@@ -64,6 +65,15 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 const text = (v) => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+// Inline, the host gives a maxHeight; the view scrolls inside it instead of being clipped.
+function layout(context) {
+  const box = context && context.containerDimensions;
+  if (!box) return;
+  const height = box.height ?? box.maxHeight;
+  document.body.style.maxHeight = height ? height + "px" : "";
+  document.body.style.overflow = height ? "auto" : "";
+  document.body.style.boxSizing = "border-box";
+}
 function resize() { notify("ui/notifications/size-changed", { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight }); }
 
 function table(columns, rows) {
@@ -77,9 +87,10 @@ function list(items) {
     : el("li", {}, text(i))));
 }
 function choices(view) {
-  const buttons = view.options.map((o) => el("button", { type: "button", class: "primary", on: { click: async () => {
+  // ui/message takes non-blank text of at most 8,000 characters.
+  const buttons = view.options.filter((o) => o.trim()).map((o) => el("button", { type: "button", class: "primary", on: { click: async () => {
     buttons.forEach((b) => (b.disabled = true));
-    await request("ui/message", { role: "user", content: [{ type: "text", text: o }] }).catch(() => {});
+    await request("ui/message", { role: "user", content: [{ type: "text", text: o.slice(0, 8000) }] }).catch(() => {});
   } } }, o));
   return [el("p", {}, text(view.question)), el("div", { class: "row" }, buttons)];
 }
@@ -138,7 +149,8 @@ function render(params) {
 }
 (async () => {
   try {
-    await request("ui/initialize", { appCapabilities: {}, appInfo: { name: "composer-view", version: "1" }, protocolVersion: "2026-01-26" });
+    const init = await request("ui/initialize", { appCapabilities: {}, appInfo: { name: "composer-view", version: "1" }, protocolVersion: "2026-01-26" });
+    layout(init && init.hostContext);
     notify("ui/notifications/initialized", {});
     new ResizeObserver(resize).observe(document.body);
   } catch (e) {

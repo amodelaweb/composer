@@ -913,7 +913,7 @@ impl Composer {
     }
 
     #[tool(
-        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text. When the human wants to see, browse or pick from results, call `show` instead, if it is listed. Returns {result, error, logs}."
+        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. Returns {result, error, logs}."
     )]
     async fn execute(
         &self,
@@ -927,7 +927,7 @@ impl Composer {
 
     #[tool(
         meta = ui_meta(false),
-        description = "Like execute (same arguments, same sandbox and `ui.confirm`/`ui.choose`/`ui.ask`/`ui.form`), but the human sees the result in a view in the chat. Use it when the human wants to see, browse or pick from results, or when the code returns a view: `ui.table(rows, {title, columns})`, `ui.list(items, {title})`, `ui.choices(question, options)` (the human clicks one; it arrives as their next message) or `ui.approvals()` (pending writes with Approve and Reject buttons). Any other result is shown as a table or as JSON. Keep it under 64 KB. Returns {result, error, logs}."
+        description = "Like execute (same arguments, same sandbox and `ui.confirm`/`ui.choose`/`ui.ask`/`ui.form`), but the human sees the result in a view in the chat. Use it only when the human explicitly asks to see the results, or when a view is clearly the best way to act on them (picking one option, approving writes); otherwise use execute. The code may return a view: `ui.table(rows, {title, columns})`, `ui.list(items, {title})`, `ui.choices(question, options)` (the human clicks one; it arrives as their next message) or `ui.approvals()` (pending writes with Approve and Reject buttons). Any other result is shown as a table or as JSON. Keep it under 64 KB. Returns {result, error, logs}."
     )]
     async fn show(
         &self,
