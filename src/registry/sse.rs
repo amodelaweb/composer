@@ -116,7 +116,7 @@ mod tests {
     use tokio::sync::{Mutex, mpsc};
 
     use super::SseTransport;
-    use crate::registry::serve;
+    use crate::registry::mcp::serve;
 
     type Outbox = Arc<Mutex<Option<mpsc::Sender<Value>>>>;
 

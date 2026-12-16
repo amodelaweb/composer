@@ -160,6 +160,75 @@ pub async fn run(cmd: &CliCommand, args: &Value, env: &[(String, std::ffi::OsStr
     Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }
 
+/// The CLI driver: `cli: [{name, argv, params}]`.
+pub struct Cli;
+
+fn commands_of(config: &super::driver::Config) -> anyhow::Result<Vec<CliCommand>> {
+    serde_json::from_value(config.get("cli").cloned().unwrap_or_default())
+        .map_err(|e| anyhow::anyhow!("reading `cli`: {e}"))
+}
+
+impl super::driver::Driver for Cli {
+    fn accepts(&self, config: &super::driver::Config) -> bool {
+        config.contains_key("cli")
+    }
+
+    fn kind(&self, _: &super::driver::Config) -> &'static str {
+        "cli"
+    }
+
+    fn describe(&self, config: &super::driver::Config) -> String {
+        match commands_of(config) {
+            Ok(cmds) => {
+                let programs: Vec<&str> = cmds.iter().filter_map(|c| c.argv.first().map(String::as_str)).collect();
+                format!("runs: {}", programs.join(", "))
+            }
+            Err(_) => "upstream: (incomplete)".into(),
+        }
+    }
+
+    fn connect<'a>(
+        &'a self,
+        config: &'a super::driver::Config,
+        setup: super::driver::Setup<'a>,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<super::driver::Connected>> {
+        Box::pin(async move {
+            let commands = commands_of(config)?;
+            let tools = tools(&commands);
+            Ok(super::driver::Connected {
+                session: Box::new(CliSession { commands, env: setup.env }),
+                tools,
+                version: None,
+            })
+        })
+    }
+
+    fn probe<'a>(&'a self, _: &'a str) -> futures::future::BoxFuture<'a, Option<super::detect::Detected>> {
+        // Command templates are written by hand, not detected.
+        Box::pin(async { None })
+    }
+}
+
+struct CliSession {
+    commands: Vec<CliCommand>,
+    env: super::driver::ChildEnv,
+}
+
+impl super::driver::Session for CliSession {
+    fn invoke<'a>(
+        &'a self,
+        tool: &'a str,
+        args: Value,
+    ) -> futures::future::BoxFuture<'a, Result<Value, super::driver::Failure>> {
+        Box::pin(async move {
+            let Some(cmd) = self.commands.iter().find(|c| c.name == tool) else {
+                return Err(super::driver::Failure::Upstream(format!("{tool} does not exist")));
+            };
+            run(cmd, &args, &(self.env)()).await.map_err(super::driver::Failure::Upstream)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

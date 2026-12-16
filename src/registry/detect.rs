@@ -34,20 +34,37 @@ pub struct Detected {
     pub detail: String,
 }
 
+/// Asks each driver, in order, what `input` (a URL or a command) is.
 pub async fn detect(input: &str) -> Detected {
     let input = input.trim();
-    if input.starts_with("http://") || input.starts_with("https://") {
-        match Url::parse(input) {
-            Ok(url) => detect_url(url).await,
-            Err(e) => Detected { kind: "unknown".into(), detail: format!("not a URL: {e}"), ..Default::default() },
+    if is_url(input)
+        && let Err(e) = Url::parse(input)
+    {
+        return Detected { kind: "unknown".into(), detail: format!("not a URL: {e}"), ..Default::default() };
+    }
+    for driver in super::driver::all() {
+        if let Some(found) = driver.probe(input).await {
+            return found;
         }
-    } else {
-        detect_command(input).await
+    }
+    Detected {
+        kind: "unknown".into(),
+        detail: format!("{input} answered neither as MCP (Streamable HTTP or SSE) nor with an OpenAPI document"),
+        ..Default::default()
     }
 }
 
-async fn detect_url(url: Url) -> Detected {
-    let http = reqwest::Client::builder().timeout(PROBE_TIMEOUT).build().expect("http client");
+pub(super) fn is_url(input: &str) -> bool {
+    input.starts_with("http://") || input.starts_with("https://")
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().timeout(PROBE_TIMEOUT).build().expect("http client")
+}
+
+/// MCP at `url`: Streamable HTTP, then the legacy HTTP+SSE transport.
+pub(super) async fn mcp_url(url: Url) -> Option<Detected> {
+    let http = client();
     let init = json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "composer-detect", "version": "1"}}
@@ -59,19 +76,19 @@ async fn detect_url(url: Url) -> Detected {
     {
         let status = res.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            return auth_required(&http, &url, &res, "mcp-http").await;
+            return Some(auth_required(&http, &url, &res, "mcp-http").await);
         }
         if status.is_success() {
             let body = res.text().await.unwrap_or_default();
             if let Some(result) = jsonrpc_result(&body) {
-                return Detected {
+                return Some(Detected {
                     kind: "mcp-http".into(),
                     auth: "none".into(),
                     upstream: json!({"url": url.as_str()}),
                     server_name: result.pointer("/serverInfo/name").and_then(Value::as_str).map(str::to_string),
                     detail: "MCP over Streamable HTTP".into(),
                     ..Default::default()
-                };
+                });
             }
         }
     }
@@ -79,7 +96,7 @@ async fn detect_url(url: Url) -> Detected {
     // 2. Legacy HTTP+SSE: a GET that opens an event stream starting with `endpoint`.
     if let Ok(res) = http.get(url.clone()).header(header::ACCEPT, "text/event-stream").send().await {
         if res.status() == StatusCode::UNAUTHORIZED {
-            return auth_required(&http, &url, &res, "mcp-sse").await;
+            return Some(auth_required(&http, &url, &res, "mcp-sse").await);
         }
         let event_stream = res
             .headers()
@@ -89,30 +106,36 @@ async fn detect_url(url: Url) -> Detected {
         if event_stream {
             let first = first_chunk(res).await;
             if first.contains("event: endpoint") || first.contains("event:endpoint") {
-                return Detected {
+                return Some(Detected {
                     kind: "mcp-sse".into(),
                     auth: "none".into(),
                     upstream: json!({"url": url.as_str(), "transport": "sse"}),
                     detail: "MCP over the legacy HTTP+SSE transport".into(),
                     ..Default::default()
-                };
+                });
             }
         }
     }
 
+    None
+}
+
+/// An OpenAPI document at `url`, or at the usual places on its origin.
+pub(super) async fn openapi_url(url: Url) -> Option<Detected> {
+    let http = client();
     // 3. OpenAPI: the URL itself, then the usual places on its origin.
     let mut candidates = vec![url.clone()];
     candidates.extend(OPENAPI_PATHS.iter().filter_map(|p| url.join(p).ok()));
     for candidate in candidates {
         let Ok(res) = http.get(candidate.clone()).send().await else { continue };
         if res.status() == StatusCode::UNAUTHORIZED {
-            return Detected {
+            return Some(Detected {
                 kind: "openapi".into(),
                 auth: "token".into(),
                 upstream: json!({"openapi": {"spec": candidate.as_str(), "base_url": origin(&candidate)}}),
                 detail: format!("{candidate} needs a token before it can be read"),
                 ..Default::default()
-            };
+            });
         }
         if !res.status().is_success() {
             continue;
@@ -125,22 +148,18 @@ async fn detect_url(url: Url) -> Detected {
                 .and_then(Value::as_str)
                 .and_then(|s| candidate.join(s).ok())
                 .map_or_else(|| origin(&candidate), |u| u.as_str().trim_end_matches('/').to_string());
-            return Detected {
+            return Some(Detected {
                 kind: "openapi".into(),
                 auth: "none".into(),
                 upstream: json!({"openapi": {"spec": candidate.as_str(), "base_url": base}}),
                 server_name: doc.pointer("/info/title").and_then(Value::as_str).map(str::to_string),
                 detail: format!("OpenAPI document at {candidate}"),
                 ..Default::default()
-            };
+            });
         }
     }
 
-    Detected {
-        kind: "unknown".into(),
-        detail: format!("{url} answered neither as MCP (Streamable HTTP or SSE) nor with an OpenAPI document"),
-        ..Default::default()
-    }
+    None
 }
 
 /// 401: OAuth when the server names its authorization server (MCP authorization / RFC 9728),
@@ -215,7 +234,7 @@ async fn first_chunk(mut res: reqwest::Response) -> String {
 }
 
 /// A command line: started once, no secrets, to see whether it speaks MCP over stdio.
-async fn detect_command(input: &str) -> Detected {
+pub(super) async fn mcp_command(input: &str) -> Detected {
     let words = split(input);
     let Some((cmd, args)) = words.split_first() else {
         return Detected { kind: "unknown".into(), detail: "empty command".into(), ..Default::default() };

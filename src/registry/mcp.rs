@@ -1,0 +1,211 @@
+//! The MCP driver: Streamable HTTP (`url`), the legacy HTTP+SSE transport (`url` with
+//! `transport: sse`) and stdio servers (`command`, `args`).
+
+use anyhow::{Context as _, bail};
+use futures::future::BoxFuture;
+use rmcp::{
+    ClientHandler, ErrorData, RoleClient,
+    model::{
+        CallToolRequestParams, ClientCapabilities, ClientConfig, ClientRequest, CustomRequest, ElicitRequestParams,
+        ElicitResult, ElicitationAction, ElicitationCapability, ServerResult,
+    },
+    service::{RequestContext, RunningService, ServiceExt},
+    transport::{
+        IntoTransport, StreamableHttpClientTransport, TokioChildProcess,
+        streamable_http_client::StreamableHttpClientTransportConfig,
+    },
+};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::runtime::{Answer, Question};
+
+use super::{
+    CALL_TIMEOUT, CONNECT_TIMEOUT, Forwarder,
+    detect::{self, Detected},
+    driver::{Config, Connected, Driver, Failure, Session, Setup},
+    sse,
+};
+
+pub type Client = RunningService<RoleClient, Forwarder>;
+
+#[derive(Deserialize)]
+struct McpConfig {
+    url: Option<String>,
+    transport: Option<String>,
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+fn parse(config: &Config) -> anyhow::Result<McpConfig> {
+    serde_json::from_value(Value::Object(config.clone())).context("reading the MCP upstream")
+}
+
+pub struct Mcp;
+
+impl Driver for Mcp {
+    fn accepts(&self, config: &Config) -> bool {
+        config.contains_key("url") || config.contains_key("command")
+    }
+
+    fn kind(&self, config: &Config) -> &'static str {
+        match (config.contains_key("url"), config.get("transport").and_then(Value::as_str)) {
+            (true, Some("sse")) => "mcp-sse",
+            (true, _) => "mcp-http",
+            _ => "stdio",
+        }
+    }
+
+    fn describe(&self, config: &Config) -> String {
+        match parse(config) {
+            Ok(McpConfig { command: Some(cmd), args, .. }) => format!("runs: {cmd} {}", args.join(" ")),
+            Ok(McpConfig { url: Some(url), .. }) => format!("connects to: {url}"),
+            _ => "upstream: (incomplete)".into(),
+        }
+    }
+
+    fn connect<'a>(&'a self, config: &'a Config, setup: Setup<'a>) -> BoxFuture<'a, anyhow::Result<Connected>> {
+        Box::pin(async move {
+            let c = parse(config)?;
+            let client = match (&c.url, &c.command) {
+                (Some(url), _) => match c.transport.as_deref() {
+                    None | Some("streamable-http") => {
+                        let mut transport = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+                        if let Some(t) = setup.token {
+                            transport = transport.auth_header(t);
+                        }
+                        serve(setup.forwarder, StreamableHttpClientTransport::from_config(transport)).await?
+                    }
+                    Some("sse") => serve(setup.forwarder, sse::SseTransport::connect(url, setup.token).await?).await?,
+                    Some(other) => bail!("unknown transport {other:?}; use streamable-http or sse"),
+                },
+                (None, Some(cmd)) => {
+                    let mut command = tokio::process::Command::new(cmd);
+                    command.args(&c.args).env_clear().envs((setup.env)());
+                    serve(setup.forwarder, TokioChildProcess::new(command)?).await?
+                }
+                (None, None) => bail!("an MCP upstream needs url or command"),
+            };
+            let tools = tokio::time::timeout(CONNECT_TIMEOUT, client.list_all_tools())
+                .await
+                .context("tools/list timed out")??;
+            let version = client.peer_info().and_then(|i| i.server_info.as_ref().map(|s| s.version.clone()));
+            Ok(Connected { session: Box::new(McpSession(client)), tools, version })
+        })
+    }
+
+    fn probe<'a>(&'a self, input: &'a str) -> BoxFuture<'a, Option<Detected>> {
+        Box::pin(async move {
+            if detect::is_url(input) {
+                detect::mcp_url(reqwest::Url::parse(input).ok()?).await
+            } else {
+                Some(detect::mcp_command(input).await)
+            }
+        })
+    }
+}
+
+struct McpSession(Client);
+
+impl Session for McpSession {
+    fn invoke<'a>(&'a self, tool: &'a str, args: Value) -> BoxFuture<'a, Result<Value, Failure>> {
+        Box::pin(async move {
+            let arguments = match args {
+                Value::Object(map) => map,
+                Value::Null => Default::default(),
+                _ => return Err(Failure::Upstream("takes one object argument".into())),
+            };
+            let call = self.0.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(arguments));
+            let res = match tokio::time::timeout(CALL_TIMEOUT, call).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(e)) => return Err(Failure::Transport(e.to_string())),
+                Err(_) => return Err(Failure::Upstream("timed out".into())),
+            };
+            let text = || {
+                res.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n")
+            };
+            if res.is_error == Some(true) {
+                return Err(Failure::Upstream(text().lines().next().unwrap_or("upstream error").to_string()));
+            }
+            Ok(match res.structured_content {
+                Some(v) => v,
+                None => {
+                    let t = text();
+                    serde_json::from_str(&t).unwrap_or(Value::String(t))
+                }
+            })
+        })
+    }
+
+    fn custom<'a>(&'a self, method: &'a str, params: Value) -> BoxFuture<'a, Result<Value, Failure>> {
+        Box::pin(async move {
+            let mut request = CustomRequest::new(method, Some(params));
+            // Declares the extensions this client speaks, per request (protocol 2026-07-28).
+            let mut meta = rmcp::model::RequestMetaObject::new();
+            meta.0.0.insert(
+                "io.modelcontextprotocol/clientCapabilities".into(),
+                serde_json::json!({"extensions": {crate::events::EXTENSION: {}}}),
+            );
+            request.extensions.insert(meta);
+            let sent =
+                tokio::time::timeout(CALL_TIMEOUT, self.0.send_request(ClientRequest::CustomRequest(request))).await;
+            match sent {
+                Err(_) => Err(Failure::Upstream(format!("{method} timed out"))),
+                Ok(Ok(ServerResult::CustomResult(r))) => Ok(r.0),
+                Ok(Ok(other)) => Err(Failure::Upstream(format!("unexpected answer to {method}: {other:?}"))),
+                Ok(Err(rmcp::service::ServiceError::McpError(e))) => Err(Failure::Rpc(e.code.0, e.message.to_string())),
+                Ok(Err(e)) => Err(Failure::Transport(e.to_string())),
+            }
+        })
+    }
+
+    fn close(&self) {
+        self.0.cancellation_token().cancel();
+    }
+}
+
+pub async fn serve<T, E, A>(handler: Forwarder, transport: T) -> anyhow::Result<Client>
+where
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    Ok(tokio::time::timeout(CONNECT_TIMEOUT, handler.serve(transport)).await.context("upstream timed out")??)
+}
+
+/// Upstream questions (elicitation) go to whoever is asking the human for the calls in flight.
+impl ClientHandler for Forwarder {
+    fn get_info(&self) -> ClientConfig {
+        let mut caps = ClientCapabilities::default();
+        caps.elicitation = Some(ElicitationCapability::default());
+        let mut info = ClientConfig::default();
+        info.capabilities = caps;
+        info
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _ctx: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        let ask = self.asker.current();
+        let (Some(ask), ElicitRequestParams::FormElicitationParams { message, requested_schema, .. }) = (ask, request)
+        else {
+            return Ok(ElicitResult::new(ElicitationAction::Decline));
+        };
+        let question = Question {
+            // Upstream text, shown to the human with its source.
+            message: format!("{} asks: {message}", self.plugin),
+            schema: serde_json::to_value(&requested_schema).unwrap_or_default(),
+        };
+        let answer = tokio::task::spawn_blocking(move || ask(question)).await.unwrap_or_else(|_| Answer::unavailable());
+        let action = match answer.action.as_str() {
+            "accept" => ElicitationAction::Accept,
+            "decline" => ElicitationAction::Decline,
+            _ => ElicitationAction::Cancel,
+        };
+        let mut result = ElicitResult::new(action);
+        result.content = answer.content;
+        Ok(result)
+    }
+}

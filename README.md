@@ -360,7 +360,7 @@ tokens they cost. The log keeps sizes and hashes, never code or results.
 src/
   server/        MCP tools (search, execute, connect), the GraphQL catalog, views
   admin.rs       admin page: detect, add, review and remove servers; secrets; sign-in
-  registry/      upstream kinds (stdio, HTTP, SSE, OpenAPI, CLI), detection, OAuth, install
+  registry/      connections; drivers per protocol (MCP over stdio, HTTP and SSE; OpenAPI; CLI), detection, OAuth, install
   sandbox.rs     the child process and OS sandbox
   runtime/       QuickJS bridge: namespaces, questions, limits
   capabilities/  mail, calendar and tasks contracts and the fan-out
