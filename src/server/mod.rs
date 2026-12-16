@@ -1252,6 +1252,11 @@ mod wire {
     };
     use serde_json::{Value, json};
 
+    use rmcp::{
+        handler::server::tool::{InputResponses, RequestState},
+        model::{CallToolResponse, CallToolResult, InputRequiredResult},
+    };
+
     use super::{Composer, PausedRuns, catalog};
     use crate::{registry::Registry, telemetry::RunLog};
 
@@ -2057,7 +2062,13 @@ mod wire {
         (res.structured_content.unwrap(), asked)
     }
 
-    /// An upstream that asks its own question before answering, like Gmail before a sensitive action.
+    const VAULT_QUESTION: &str = r#"{
+        "mode": "form", "message": "Really read the vault?",
+        "requestedSchema": {"type": "object", "properties": {"choice": {"type": "string", "enum": ["a", "b"]}}}
+    }"#;
+
+    /// An upstream on an older protocol that asks its own question before answering, with a
+    /// server-to-client request.
     #[derive(Clone)]
     struct AskingUpstream;
 
@@ -2065,11 +2076,7 @@ mod wire {
     impl AskingUpstream {
         #[rmcp::tool(description = "Asks the human before answering")]
         async fn guarded(&self, peer: rmcp::Peer<rmcp::RoleServer>) -> String {
-            let params = serde_json::from_value(json!({
-                "mode": "form", "message": "Really read the vault?",
-                "requestedSchema": {"type": "object", "properties": {"choice": {"type": "string", "enum": ["a", "b"]}}}
-            }))
-            .unwrap();
+            let params = serde_json::from_str(VAULT_QUESTION).unwrap();
             match peer.create_elicitation(params).await {
                 Ok(r) => format!("{:?}:{}", r.action, r.content.unwrap_or_default()),
                 Err(e) => format!("error:{e}"),
@@ -2077,42 +2084,106 @@ mod wire {
         }
     }
 
+    /// The same on protocol 2026-07-28, like Gmail before a sensitive action: the question comes
+    /// back as an input-required result, and the call is retried with the answer.
+    #[derive(Clone)]
+    struct AskingModernUpstream;
+
+    #[rmcp::tool_router(server_handler)]
+    impl AskingModernUpstream {
+        #[rmcp::tool(description = "Asks the human before answering")]
+        async fn guarded(
+            &self,
+            RequestState(_): RequestState,
+            InputResponses(responses): InputResponses,
+        ) -> CallToolResponse {
+            match responses.as_ref().and_then(|r| r.get("q")) {
+                Some(r) => {
+                    let action = match r["action"].as_str() {
+                        Some("accept") => "Accept",
+                        Some("decline") => "Decline",
+                        _ => "Cancel",
+                    };
+                    let text = format!("{action}:{}", r.get("content").cloned().unwrap_or_default());
+                    CallToolResponse::Complete(CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)]))
+                }
+                None => {
+                    let ask: rmcp::model::InputRequest = serde_json::from_value(
+                        json!({"method": "elicitation/create", "params": serde_json::from_str::<Value>(VAULT_QUESTION).unwrap()}),
+                    )
+                    .unwrap();
+                    let requests = [("q".to_string(), ask)].into_iter().collect();
+                    CallToolResponse::InputRequired(InputRequiredResult::new(Some(requests), Some("s".into())))
+                }
+            }
+        }
+    }
+
+    /// Older servers know nothing of `server/discover`.
+    async fn no_discover(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+        let (parts, body) = req.into_parts();
+        let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap_or_default();
+        if let Ok(msg) = serde_json::from_slice::<Value>(&bytes)
+            && msg["method"] == "server/discover"
+        {
+            let err =
+                json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "Method not found"}});
+            return axum::response::Response::builder()
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(err.to_string()))
+                .unwrap();
+        }
+        next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))).await
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn upstream_questions_reach_the_human_labelled_with_their_source() {
-        let up = StreamableHttpService::new(
-            || Ok(AskingUpstream),
-            LocalSessionManager::default().into(),
-            StreamableHttpServerConfig::default(),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, axum::Router::new().nest_service("/mcp", up)).await.unwrap() });
+        for modern in [false, true] {
+            let app = if modern {
+                let up = StreamableHttpService::new(
+                    || Ok(AskingModernUpstream),
+                    LocalSessionManager::default().into(),
+                    StreamableHttpServerConfig::default(),
+                );
+                axum::Router::new().nest_service("/mcp", up)
+            } else {
+                let up = StreamableHttpService::new(
+                    || Ok(AskingUpstream),
+                    LocalSessionManager::default().into(),
+                    StreamableHttpServerConfig::default(),
+                );
+                axum::Router::new().nest_service("/mcp", up).layer(axum::middleware::from_fn(no_discover))
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let dir = std::env::temp_dir().join(format!("composer-upq-{}", rand_suffix()));
-        std::fs::create_dir_all(dir.join("vault")).unwrap();
-        std::fs::write(
-            dir.join("vault/manifest.yaml"),
-            format!("name: vault\nupstream: {{ url: \"http://{up_addr}/mcp\" }}\nrisk: {{ guarded: read }}\n"),
-        )
-        .unwrap();
-        let unpinned = Registry::read(&dir).unwrap();
-        let tools = unpinned.entries()[0].discover().await.unwrap();
-        crate::registry::write_pins(&unpinned.entries()[0], &tools).unwrap();
-        let registry = Arc::new(Registry::load(&dir).await.unwrap());
+            let dir = std::env::temp_dir().join(format!("composer-upq-{}", rand_suffix()));
+            std::fs::create_dir_all(dir.join("vault")).unwrap();
+            std::fs::write(
+                dir.join("vault/manifest.yaml"),
+                format!("name: vault\nupstream: {{ url: \"http://{up_addr}/mcp\" }}\nrisk: {{ guarded: read }}\n"),
+            )
+            .unwrap();
+            let unpinned = Registry::read(&dir).unwrap();
+            let tools = unpinned.entries()[0].discover().await.unwrap();
+            crate::registry::write_pins(&unpinned.entries()[0], &tools).unwrap();
+            let registry = Arc::new(Registry::load(&dir).await.unwrap());
 
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = asked.clone();
-        let ask: Arc<crate::runtime::AskFn> = Arc::new(move |q: crate::runtime::Question| {
-            seen.lock().unwrap().push(q.message);
-            crate::runtime::Answer { action: "accept".into(), content: Some(json!({"choice": "b"})) }
-        });
-        let out = registry.call("default", "vault", "guarded", json!({}), Some(ask)).await.unwrap();
-        assert_eq!(out, json!("Accept:{\"choice\":\"b\"}"));
-        assert_eq!(*asked.lock().unwrap(), ["vault asks: Really read the vault?"]);
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            let ask: Arc<crate::runtime::AskFn> = Arc::new(move |q: crate::runtime::Question| {
+                seen.lock().unwrap().push(q.message);
+                crate::runtime::Answer { action: "accept".into(), content: Some(json!({"choice": "b"})) }
+            });
+            let out = registry.call("default", "vault", "guarded", json!({}), Some(ask)).await.unwrap();
+            assert_eq!(out, json!("Accept:{\"choice\":\"b\"}"), "modern={modern}");
+            assert_eq!(*asked.lock().unwrap(), ["vault asks: Really read the vault?"], "modern={modern}");
 
-        // With nobody to ask, the upstream gets a decline instead of hanging.
-        let out = registry.call("default", "vault", "guarded", json!({}), None).await.unwrap();
-        assert_eq!(out, json!("Decline:null"));
+            // With nobody to ask, the upstream gets a decline instead of hanging.
+            let out = registry.call("default", "vault", "guarded", json!({}), None).await.unwrap();
+            assert_eq!(out, json!("Decline:null"), "modern={modern}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

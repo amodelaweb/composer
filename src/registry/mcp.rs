@@ -9,7 +9,7 @@ use rmcp::{
         CallToolRequestParams, ClientCapabilities, ClientConfig, ClientRequest, CustomRequest, ElicitRequestParams,
         ElicitResult, ElicitationAction, ElicitationCapability, ServerResult,
     },
-    service::{RequestContext, RunningService, ServiceExt},
+    service::{ClientLifecycleMode, ClientServiceExt, RequestContext, RunningService, ServiceExt},
     transport::{
         IntoTransport, StreamableHttpClientTransport, TokioChildProcess,
         streamable_http_client::StreamableHttpClientTransportConfig,
@@ -75,7 +75,17 @@ impl Driver for Mcp {
                         if let Some(t) = setup.token {
                             transport = transport.auth_header(t);
                         }
-                        serve(setup.forwarder, StreamableHttpClientTransport::from_config(transport)).await?
+                        // `server/discover` first: servers on protocol 2026-07-28 may refuse
+                        // `initialize` (Google's do). Older ones answer it with an error, and
+                        // the client falls back to `initialize`.
+                        let lifecycle = ClientLifecycleMode::Auto {
+                            preferred_versions: vec![rmcp::model::ProtocolVersion::LATEST],
+                            legacy_version: None,
+                        };
+                        let start = setup
+                            .forwarder
+                            .serve_with_lifecycle(StreamableHttpClientTransport::from_config(transport), lifecycle);
+                        tokio::time::timeout(CONNECT_TIMEOUT, start).await.context("upstream timed out")??
                     }
                     Some("sse") => serve(setup.forwarder, sse::SseTransport::connect(url, setup.token).await?).await?,
                     Some(other) => bail!("unknown transport {other:?}; use streamable-http or sse"),
@@ -207,5 +217,81 @@ impl ClientHandler for Forwarder {
         let mut result = ElicitResult::new(action);
         result.content = answer.content;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, extract::Request, middleware::Next, response::Response};
+    use rmcp::transport::{
+        StreamableHttpService,
+        streamable_http_server::{StreamableHttpServerConfig, session::local::LocalSessionManager},
+    };
+    use serde_json::{Value, json};
+
+    use super::{
+        super::driver::{Driver, Setup},
+        Mcp,
+    };
+
+    #[derive(Clone)]
+    struct Echo;
+
+    #[rmcp::tool_router(server_handler)]
+    impl Echo {
+        #[rmcp::tool(description = "Answers pong")]
+        async fn ping(&self) -> String {
+            "pong".into()
+        }
+    }
+
+    /// Like Google's MCP servers: `initialize` is "Method not supported"; only discovery works.
+    async fn no_initialize(req: Request, next: Next) -> Response {
+        let (parts, body) = req.into_parts();
+        let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap_or_default();
+        if let Ok(msg) = serde_json::from_slice::<Value>(&bytes)
+            && msg["method"] == "initialize"
+        {
+            let err = json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "Method not supported"}});
+            return Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(err.to_string()))
+                .unwrap();
+        }
+        next.run(Request::from_parts(parts, Body::from(bytes))).await
+    }
+
+    async fn upstream(modern_only: bool) -> String {
+        let svc = StreamableHttpService::new(
+            || Ok(Echo),
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default(),
+        );
+        let mut app = axum::Router::new().nest_service("/mcp", svc);
+        if modern_only {
+            app = app.layer(axum::middleware::from_fn(no_initialize));
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/mcp")
+    }
+
+    #[tokio::test]
+    async fn connects_to_servers_that_refuse_initialize_and_to_those_that_need_it() {
+        for modern_only in [true, false] {
+            let url = upstream(modern_only).await;
+            let config = json!({"url": url}).as_object().unwrap().clone();
+            let setup = Setup {
+                dir: std::path::Path::new("."),
+                token: None,
+                env: std::sync::Arc::new(Vec::new),
+                forwarder: Default::default(),
+            };
+            let c = Mcp.connect(&config, setup).await.unwrap_or_else(|e| panic!("modern_only={modern_only}: {e:#}"));
+            assert_eq!(c.tools.iter().map(|t| t.name.to_string()).collect::<Vec<_>>(), ["ping"]);
+            let out = c.session.invoke("ping", json!({})).await.ok().unwrap();
+            assert_eq!(out, json!("pong"));
+        }
     }
 }
