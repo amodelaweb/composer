@@ -261,7 +261,7 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_UNSAFE_NO_SANDBOX` | unset | `1` runs snippets without an OS sandbox (development only) |
 | `COMPOSER_TRIGGERS` | `$COMPOSER_PLUGINS/triggers` | trigger files in git (reloaded when they or their scripts change) |
 | `COMPOSER_WORKSPACE` | `default` | the workspace CLI commands act in |
-| `COMPOSER_ADAPTER_<NAME>` | none | URL of a sign-in adapter, e.g. `COMPOSER_ADAPTER_BROWSER=http://127.0.0.1:8790` |
+| `COMPOSER_ADAPTER_<NAME>` | none | URL of a sign-in adapter, e.g. `COMPOSER_ADAPTER_RELAY=http://127.0.0.1:8791` (see [docs/adapters.md](docs/adapters.md)) |
 | `COMPOSER_HOMES` | `homes` | where upstreams with `files:` get their private homes |
 | `COMPOSER_EXTENSIONS` | `$COMPOSER_PLUGINS/extensions` | extension programs to start (`<name>.yaml`) |
 | `COMPOSER_SCRIPTS` | `$COMPOSER_PLUGINS/scripts` | script files in git |
@@ -286,20 +286,26 @@ encrypted in the store, never in a file.
 A call to an upstream may take 60 s; for a slow one, set `timeout: 120` (seconds) under
 `upstream:` in its manifest.
 
-**Sites with no API login** (Rappi, Splitwise) sign in through an adapter: you open a
-link from the admin page, log in to the real site in a browser the adapter runs, and the
-adapter hands the session back. The Composer stores it encrypted, keeping only names the
-manifest's `env` lists, and reconnects. It never reads the adapter's settings; the adapter
-does:
+**Sites with no API login** (Rappi, Splitwise) sign in through an adapter: a separate
+program, reached at `COMPOSER_ADAPTER_<NAME>`, that gets the session from a person signing in
+to the real site and hands it back. Composer stores it encrypted, keeping only the names the
+manifest's `env` lists, and reconnects. Composer never reads the adapter's settings and links
+none of its code: write your own with the protocol in [docs/adapters.md](docs/adapters.md).
+Two exist:
+
+- [composer-relay](https://github.com/amodelaweb/composer-relay): you sign in in your own
+  browser and its extension hands the session over. Sites with bot checks trust it.
+- [composer-browser](https://github.com/amodelaweb/composer-browser): a Chromium on the server,
+  which you drive from the admin page. Nothing to install in your browser.
 
 ```yaml
 name: splitwise
 signin:
-  adapter: browser                     # COMPOSER_ADAPTER_BROWSER=http://127.0.0.1:8790
+  adapter: relay                       # COMPOSER_ADAPTER_RELAY=http://127.0.0.1:8791
   start: https://secure.splitwise.com/login
   capture:
     SPLITWISE_COOKIE: { cookies: https://secure.splitwise.com }
-    SPLITWISE_CSRF_TOKEN: { script: "document.querySelector('meta[name=csrf-token]')?.content" }
+    SPLITWISE_CSRF_TOKEN: { meta: csrf-token }
 upstream:
   env: [SPLITWISE_COOKIE, SPLITWISE_CSRF_TOKEN]
   cli: [...]
@@ -308,8 +314,6 @@ upstream:
 For a tool that reads its session from a file, `files:` under `upstream:` writes it into a
 home of the upstream's own (`COMPOSER_HOMES`, default `homes/<name>`), with `{{ NAME }}`
 replaced by the secret: e.g. `files: { .rappi-config.json: '{"token": "{{ RAPPI_TOKEN }}"}' }`.
-An adapter is any program that speaks the small HTTP protocol in `src/signin.rs`, so you can
-write your own.
 
 Your own plugins live in `plugins/`, which this repo ignores: keep that folder in a
 private repo. `composer add [todoist | ./folder | git-url#subdir]` installs a plugin from
