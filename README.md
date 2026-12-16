@@ -334,7 +334,8 @@ Membership is checked on every request, so a change applies at once.
 
 - **Sandbox.** Each snippet runs in its own child process with an empty environment,
   under `sandbox-exec` (macOS) or bubblewrap (Linux): no network, no file writes, no
-  secrets. Without either the Composer refuses to start (`COMPOSER_UNSAFE_NO_SANDBOX=1`
+  secrets, and nothing to read but system programs and libraries (not the data
+  directory, not your home). Without either the Composer refuses to start (`COMPOSER_UNSAFE_NO_SANDBOX=1`
   overrides that, for development only). QuickJS caps it at 64 MB, 30 s, 50 upstream
   calls and 10 questions; up to 8 calls run at once, so `Promise.all` really overlaps.
   Large arrays come back as `{count, items, truncated}`.

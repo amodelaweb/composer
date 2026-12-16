@@ -33,8 +33,21 @@ const MAX_LINE: usize = 4 * 1024 * 1024;
 /// capped at 30 s inside the child; this is the outside backstop.
 const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 35 });
 
-/// macOS Seatbelt profile: everything a process needs to start, minus network and writes.
-const MACOS_PROFILE: &str = "(version 1)(allow default)(deny network*)(deny file-write*)";
+/// What the child sees on Linux besides itself and /dev: programs and libraries, nothing with
+/// data in it. Missing ones are skipped.
+const LINUX_PATHS: [&str; 7] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/nix/store", "/etc/ld.so.cache"];
+
+/// macOS Seatbelt profile: no network, no writes, and reads only of the system, the Nix store
+/// and the executor itself. Metadata stays readable so paths resolve.
+fn macos_profile(exe: &Path) -> String {
+    let quote = |p: &Path| serde_json::to_string(&p.to_string_lossy()).unwrap_or_default();
+    format!(
+        "(version 1)(allow default)(deny network*)(deny file-write*)(deny file-read-data)\
+         (allow file-read-data (literal \"/\") (subpath \"/usr\") (subpath \"/System\") \
+         (subpath \"/private/var/db/dyld\") (subpath \"/dev\") (subpath \"/nix/store\") (literal {}))",
+        quote(exe)
+    )
+}
 
 #[derive(Serialize, Deserialize)]
 struct Job {
@@ -101,14 +114,26 @@ impl Launcher {
     fn command(&self) -> Command {
         let mut cmd = if available() == Some("/usr/bin/sandbox-exec") {
             let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(MACOS_PROFILE).arg(&self.exe);
+            c.arg("-p").arg(macos_profile(&self.exe)).arg(&self.exe);
             c
         } else if available() == Some("/usr/bin/bwrap") {
-            // bubblewrap: read-only view of the system, every namespace new (no network), a
-            // fresh /tmp, and the child dies with the server. No private /dev or /proc mounts:
-            // rootless containers refuse them, and the executor needs neither.
+            // bubblewrap: only the system's programs and libraries, the executor itself and /dev,
+            // all read-only; every namespace new (no network), a fresh /tmp, and the child dies
+            // with the server. The data directory, home and the rest of /etc are not there. No
+            // private /dev or /proc mounts: rootless containers refuse them, and the executor
+            // needs neither.
             let mut c = Command::new("/usr/bin/bwrap");
-            c.args(["--ro-bind", "/", "/", "--ro-bind", "/dev", "/dev", "--tmpfs", "/tmp"]).args([
+            for p in LINUX_PATHS {
+                let path = Path::new(p);
+                match std::fs::read_link(path) {
+                    // Merged /usr: /lib -> usr/lib and so on.
+                    Ok(target) => c.arg("--symlink").arg(target).arg(path),
+                    Err(_) if path.exists() => c.arg("--ro-bind").arg(path).arg(path),
+                    Err(_) => continue,
+                };
+            }
+            c.arg("--ro-bind").arg(&self.exe).arg(&self.exe);
+            c.args(["--ro-bind", "/dev", "/dev", "--tmpfs", "/tmp"]).args([
                 "--unshare-all",
                 "--die-with-parent",
                 "--new-session",
@@ -458,14 +483,16 @@ mod tests {
             cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
             cmd.output().unwrap()
         };
-        let curl =
-            probe("/usr/bin/curl", &["-s", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", "https://example.com"]);
-        assert_eq!(String::from_utf8_lossy(&curl.stdout), "000");
+        // A raw TCP connect: it reads no config, so only the network rule can stop it.
+        let nc = probe("/usr/bin/nc", &["-z", "-w", "3", "1.1.1.1", "80"]);
+        assert!(!nc.status.success(), "the child reached the network");
         let target = std::env::temp_dir().join(format!("composer-sandbox-write-{}", std::process::id()));
         let touch = probe("/usr/bin/touch", &[target.to_str().unwrap()]);
         assert!(!touch.status.success() && !target.exists());
         let env = probe("/usr/bin/env", &[]);
         assert_eq!(String::from_utf8_lossy(&env.stdout), "", "the child inherited environment variables");
+        // The working directory stands for the data directory: not readable.
+        assert_eq!(read_secret(|exe, args| probe(exe, args)), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -481,7 +508,8 @@ mod tests {
         let curl =
             probe("/usr/bin/curl", &["-s", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", "https://example.com"]);
         assert_eq!(String::from_utf8_lossy(&curl.stdout), "000");
-        // The working tree is visible read-only: writing next to the binary fails.
+        // Only the executor itself is visible from the working tree, read-only: writing next to
+        // it fails.
         let target = std::env::current_exe().unwrap().with_file_name("composer-sandbox-write-probe");
         let touch = probe("/usr/bin/touch", &[target.to_str().unwrap()]);
         assert!(!touch.status.success() && !target.exists(), "{}", String::from_utf8_lossy(&touch.stderr));
@@ -489,6 +517,19 @@ mod tests {
         let env = probe("/usr/bin/env", &[]);
         let vars: Vec<String> = String::from_utf8_lossy(&env.stdout).lines().map(str::to_string).collect();
         assert!(vars.iter().all(|v| v.starts_with("PWD=")), "the child inherited environment variables: {vars:?}");
+        // The working directory stands for the data directory: not even there.
+        assert_eq!(read_secret(|exe, args| probe(exe, args)), None);
+    }
+
+    /// Writes a file beside the server, as its data would be, and has `cat` in the sandbox
+    /// read it: the contents if it could, None if it could not.
+    fn read_secret(probe: impl Fn(&str, &[&str]) -> std::process::Output) -> Option<String> {
+        let secret = std::env::current_dir().unwrap().join(format!("composer-secret-{}", std::process::id()));
+        std::fs::write(&secret, "s3cret").unwrap();
+        let out =
+            probe(if cfg!(target_os = "macos") { "/bin/cat" } else { "/usr/bin/cat" }, &[secret.to_str().unwrap()]);
+        std::fs::remove_file(&secret).unwrap();
+        Some(String::from_utf8_lossy(&out.stdout).into_owned()).filter(|s| s.contains("s3cret"))
     }
 
     /// Not a test: the entry point of the child process when tests run the sandbox.

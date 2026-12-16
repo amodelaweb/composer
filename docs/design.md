@@ -35,7 +35,7 @@ Each row was checked against the source.
 | Upstream calls | Each upstream held its connection lock for the whole call | Lock held only to connect; calls overlap unless a different human would answer an upstream question |
 | Auto-write cap | Checked before the call and recorded after it, so overlapping writes could all pass | Reserved before the call, released if the write does not happen |
 | Protocols | Closed `Backend` enum (`registry/mod.rs`): MCP, OpenAPI, CLI | Phase 2 |
-| Sandbox filesystem | bubblewrap binds `/` read-only: the child cannot write or reach the network, but can read | Phase 1 (minimal mounts) |
+| Sandbox filesystem | bubblewrap bound `/` read-only and Seatbelt allowed every read | The child sees only system programs and libraries, `/dev` and itself; the data directory and home are unreadable |
 | Principals | Scopes `search`, `execute`, `approve`; one registry, one store | Workspaces and roles resolved per request; connections granted per workspace |
 | Memory and approvals | Split by namespace, not by owner | Memory, proposals, events, scripts, triggers and run log kept per workspace |
 | Outputs | Inputs are checked against the tool schema; outputs are not | Phase 3 |
