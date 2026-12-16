@@ -247,6 +247,7 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_DEV_TOKEN`, `COMPOSER_APPROVER_TOKEN` | none | static tokens: search + execute, and approve |
 | `COMPOSER_HOST_APPROVALS` | off | `1` lets approvers approve writes in the chat client |
 | `COMPOSER_MODELS` | `$COMPOSER_PLUGINS/models.yaml` | models for `judge` (keys through `key_env`, also settable in the admin page) |
+| `COMPOSER_UNSAFE_NO_SANDBOX` | unset | `1` runs snippets without an OS sandbox (development only) |
 | `COMPOSER_TRIGGERS` | `$COMPOSER_PLUGINS/triggers` | trigger files (reloaded when they or their scripts change) |
 | `COMPOSER_RUN_LOG`, `COMPOSER_SCRIPTS` | `runs.jsonl`, `$COMPOSER_PLUGINS/scripts` | metrics log, saved scripts |
 
@@ -299,8 +300,10 @@ directly and need a preconfigured client.
 
 - **Sandbox.** Each snippet runs in its own child process with an empty environment,
   under `sandbox-exec` (macOS) or bubblewrap (Linux): no network, no file writes, no
-  secrets. QuickJS caps it at 64 MB, 30 s, 50 upstream calls and 10 questions. Large
-  arrays come back as `{count, items, truncated}`.
+  secrets. Without either the Composer refuses to start (`COMPOSER_UNSAFE_NO_SANDBOX=1`
+  overrides that, for development only). QuickJS caps it at 64 MB, 30 s, 50 upstream
+  calls and 10 questions; up to 8 calls run at once, so `Promise.all` really overlaps.
+  Large arrays come back as `{count, items, truncated}`.
 - **Pins.** A tool runs only if its definition matches `pins.json`; a changed definition
   is denied until it is pinned again (`composer pin` or the admin page).
 - **Risk and autonomy.** Every tool has a class (`read`, `write-soft`, `write-hard`).

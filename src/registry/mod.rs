@@ -180,11 +180,62 @@ pub struct UpstreamSpec {
 type Client = RunningService<RoleClient, Forwarder>;
 
 /// Upstream client handler: questions an upstream asks (elicitation, either as a request or
-/// inside a multi-round-trip result) go to whoever is asking the human for the current call.
+/// inside a multi-round-trip result) go to whoever is asking the human for the calls in flight.
 #[derive(Clone, Default)]
 pub struct Forwarder {
     plugin: String,
-    asker: Arc<std::sync::Mutex<Option<Arc<AskFn>>>>,
+    asker: Arc<AskerSlot>,
+}
+
+/// Who answers an upstream's questions while its calls run. Calls to one upstream overlap only
+/// when the same human (or nobody) would answer, so a question never reaches another run's human.
+#[derive(Default)]
+pub struct AskerSlot {
+    held: std::sync::Mutex<(Option<Arc<AskFn>>, usize)>,
+    freed: tokio::sync::Notify,
+}
+
+struct AskerTurn<'a>(&'a AskerSlot);
+
+impl AskerSlot {
+    async fn enter(&self, ask: Option<Arc<AskFn>>) -> AskerTurn<'_> {
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            // Registered before the check, so a turn ending in between still wakes us.
+            freed.as_mut().enable();
+            {
+                let mut held = self.held.lock().expect("asker lock");
+                let same = match (&held.0, &ask) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                };
+                if held.1 == 0 || same {
+                    held.0 = ask.clone();
+                    held.1 += 1;
+                    return AskerTurn(self);
+                }
+            }
+            freed.await;
+        }
+    }
+
+    fn current(&self) -> Option<Arc<AskFn>> {
+        self.held.lock().expect("asker lock").0.clone()
+    }
+}
+
+impl Drop for AskerTurn<'_> {
+    fn drop(&mut self) {
+        let mut held = self.0.held.lock().expect("asker lock");
+        held.1 -= 1;
+        if held.1 == 0 {
+            held.0 = None;
+        }
+        drop(held);
+        self.0.freed.notify_waiters();
+    }
 }
 
 impl ClientHandler for Forwarder {
@@ -201,7 +252,7 @@ impl ClientHandler for Forwarder {
         request: ElicitRequestParams,
         _ctx: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, ErrorData> {
-        let ask = self.asker.lock().expect("asker lock").clone();
+        let ask = self.asker.current();
         let (Some(ask), ElicitRequestParams::FormElicitationParams { message, requested_schema, .. }) = (ask, request)
         else {
             return Ok(ElicitResult::new(ElicitationAction::Decline));
@@ -230,7 +281,8 @@ enum Backend {
 }
 
 struct Conn {
-    backend: Backend,
+    /// Shared with the calls in flight, which keep it alive past a reconnect.
+    backend: Arc<Backend>,
     expires: Option<Instant>,
 }
 
@@ -301,16 +353,8 @@ impl Entry {
         ask: Option<Arc<AskFn>>,
         gate: impl FnOnce(&Tool) -> Decision,
     ) -> Result<Outcome, String> {
-        let mut conn = self.conn.lock().await;
-        // Calls to one upstream are serialized by `conn`, so this is the asker of this call only.
-        *self.forwarder.asker.lock().expect("asker lock") = ask;
-        let stale = conn.as_ref().is_none_or(|c| c.expires.is_some_and(|e| Instant::now() + TOKEN_MARGIN > e));
-        if stale {
-            if let Some(Conn { backend: Backend::Mcp(client), .. }) = conn.take() {
-                let _ = client.cancel().await;
-            }
-            *conn = Some(self.connect().await.map_err(|e| format!("{}: {e}", self.name))?);
-        }
+        let _turn = self.forwarder.asker.enter(ask).await;
+        let backend = self.backend().await.map_err(|e| format!("{}: {e}", self.name))?;
         let def = self
             .snapshot()?
             .into_iter()
@@ -323,8 +367,7 @@ impl Entry {
             Decision::Deny(reason) => return Err(reason),
         }
 
-        let backend = &conn.as_ref().expect("connected above").backend;
-        let result = match backend {
+        let result = match &*backend {
             Backend::Mcp(client) => call_mcp(client, tool, args).await,
             Backend::OpenApi(api) => api.call(tool, &args).await.map_err(Failure::Upstream),
             Backend::Cli(commands) => {
@@ -335,7 +378,7 @@ impl Entry {
         match result {
             Ok(v) => Ok(Outcome::Done(v)),
             Err(Failure::Transport(e)) => {
-                *conn = None; // force a reconnect next time
+                self.forget(&backend).await;
                 Err(format!("{}.{tool}: {e}", self.namespace))
             }
             Err(Failure::Upstream(e)) => Err(format!("{}.{tool}: {e}", self.namespace)),
@@ -346,15 +389,8 @@ impl Entry {
     /// MCP upstream, on the same connection tool calls use. Errors carry the JSON-RPC code.
     pub async fn custom(&self, method: &str, params: Value) -> Result<Value, (i32, String)> {
         use rmcp::model::{ClientRequest, CustomRequest, ServerResult};
-        let mut conn = self.conn.lock().await;
-        let stale = conn.as_ref().is_none_or(|c| c.expires.is_some_and(|e| Instant::now() + TOKEN_MARGIN > e));
-        if stale {
-            if let Some(Conn { backend: Backend::Mcp(client), .. }) = conn.take() {
-                let _ = client.cancel().await;
-            }
-            *conn = Some(self.connect().await.map_err(|e| (0, format!("{}: {e:#}", self.name)))?);
-        }
-        let Some(Conn { backend: Backend::Mcp(client), .. }) = conn.as_ref() else {
+        let backend = self.backend().await.map_err(|e| (0, format!("{}: {e:#}", self.name)))?;
+        let Backend::Mcp(client) = &*backend else {
             return Err((-32601, format!("{} is not an MCP server", self.name)));
         };
         let mut request = CustomRequest::new(method, Some(params));
@@ -372,9 +408,34 @@ impl Entry {
             Ok(Ok(other)) => Err((0, format!("{}: unexpected answer to {method}: {other:?}", self.name))),
             Ok(Err(rmcp::service::ServiceError::McpError(e))) => Err((e.code.0, e.message.to_string())),
             Ok(Err(e)) => {
-                *conn = None; // reconnect next time
+                self.forget(&backend).await;
                 Err((0, format!("{}: {e}", self.name)))
             }
+        }
+    }
+
+    /// The live connection, made first when it is gone or its token is stale. The lock is held
+    /// only while connecting, so calls overlap.
+    async fn backend(&self) -> anyhow::Result<Arc<Backend>> {
+        let mut conn = self.conn.lock().await;
+        let stale = conn.as_ref().is_none_or(|c| c.expires.is_some_and(|e| Instant::now() + TOKEN_MARGIN > e));
+        if stale {
+            // Calls still running on the old connection keep it until they finish.
+            if let Some(old) = conn.take()
+                && let Ok(Backend::Mcp(client)) = Arc::try_unwrap(old.backend)
+            {
+                let _ = client.cancel().await;
+            }
+            *conn = Some(self.connect().await?);
+        }
+        Ok(conn.as_ref().expect("connected above").backend.clone())
+    }
+
+    /// Drops a connection that failed, unless another call already replaced it.
+    async fn forget(&self, backend: &Arc<Backend>) {
+        let mut conn = self.conn.lock().await;
+        if conn.as_ref().is_some_and(|c| Arc::ptr_eq(&c.backend, backend)) {
+            *conn = None;
         }
     }
 
@@ -485,7 +546,7 @@ impl Entry {
         };
         *self.tools.write().expect("tools lock") = Ok(tools);
         *self.version.write().expect("version lock") = version;
-        Ok(Conn { backend, expires })
+        Ok(Conn { backend: Arc::new(backend), expires })
     }
 
     /// Bearer token for HTTP kinds, and when it expires.
@@ -620,17 +681,20 @@ impl Registry {
         let entry = self.by_namespace(ns).ok_or_else(|| format!("unknown namespace {ns}"))?;
         let key = format!("{ns}.{tool}");
         let risk = entry.risk_of(tool).to_string();
-        let recent = self.approvals.recent_auto(&key);
+        // Reserved before the call, so overlapping writes cannot all pass the hourly cap.
+        let reserved = (risk != "read").then(|| self.approvals.reserve_auto(&key));
+        let recent = reserved.map_or(0, |(n, _)| n);
         let gate = |def: &Tool| {
             policy::decide(&entry.name, def, &risk, entry.pin_of(def), entry.autonomy.get(tool), &args, recent)
         };
-        match entry.call(tool, args.clone(), ask, gate).await? {
-            Outcome::Done(v) => {
-                if risk != "read" {
-                    self.approvals.record_auto(&key);
-                }
-                Ok(v)
-            }
+        let outcome = entry.call(tool, args.clone(), ask, gate).await;
+        if let Some((_, at)) = reserved
+            && !matches!(outcome, Ok(Outcome::Done(_)))
+        {
+            self.approvals.release_auto(&key, at);
+        }
+        match outcome? {
+            Outcome::Done(v) => Ok(v),
             Outcome::Pending(reason) => {
                 let p = self.approvals.propose(ns, tool, args, reason.clone());
                 tracing::info!("proposal {} for {key}: {reason}", p.id);
@@ -777,7 +841,46 @@ mod tests {
     use rmcp::model::Tool;
     use serde_json::json;
 
-    use super::{js_name, namespace, tool_hash};
+    use super::{AskFn, Registry, js_name, namespace, tool_hash, write_pins};
+    use crate::runtime::Answer;
+    use std::time::Instant;
+
+    #[tokio::test]
+    async fn calls_to_one_upstream_overlap_unless_another_human_would_answer() {
+        let dir = std::env::temp_dir().join(format!("composer-overlap-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("slow")).unwrap();
+        std::fs::write(
+            dir.join("slow/manifest.yaml"),
+            "name: slow\nupstream:\n  cli:\n    - name: wait\n      argv: [/bin/sh, -c, 'sleep 0.4; echo {}']\nrisk: { wait: read }\n",
+        )
+        .unwrap();
+        for entry in Registry::read(&dir).unwrap().entries() {
+            write_pins(&entry, &entry.discover().await.unwrap()).unwrap();
+        }
+        let registry = Arc::new(Registry::read(&dir).unwrap());
+        let timed = |asks: Vec<Option<Arc<AskFn>>>| {
+            let registry = registry.clone();
+            async move {
+                let started = Instant::now();
+                let calls = asks.into_iter().map(|ask| {
+                    let registry = registry.clone();
+                    async move { registry.call("slow", "wait", serde_json::json!({}), ask).await.unwrap() }
+                });
+                futures::future::join_all(calls).await;
+                started.elapsed().as_millis()
+            }
+        };
+        // Four calls nobody would be asked about: together, not one after another.
+        assert!(timed(vec![None, None, None, None]).await < 1200);
+        // The same run's human: still together.
+        let human: Arc<AskFn> = Arc::new(|_| Answer::unavailable());
+        assert!(timed(vec![Some(human.clone()), Some(human.clone()), Some(human)]).await < 1200);
+        // Two runs with different humans: one waits, so an upstream question finds the right one.
+        let (a, b): (Arc<AskFn>, Arc<AskFn>) =
+            (Arc::new(|_| Answer::unavailable()), Arc::new(|_| Answer::unavailable()));
+        assert!(timed(vec![Some(a), Some(b)]).await >= 800);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn names_become_identifiers() {

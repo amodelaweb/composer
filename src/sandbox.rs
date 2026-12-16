@@ -1,11 +1,14 @@
 //! Process isolation for the executor. Each snippet runs in a child process (`composer
 //! sandbox`) with an empty environment, under the OS sandbox (macOS `sandbox-exec`, Linux
-//! `unshare`): no network, no file writes, no secrets. The child talks JSON lines over
-//! stdin/stdout; every upstream call and every question comes back to the parent, so the
-//! policy gate, approvals and telemetry stay in the parent. The parent kills a child that
-//! computes too long without talking.
+//! bubblewrap): no network, no file writes, no secrets. Without an OS sandbox the Composer
+//! refuses to start unless `COMPOSER_UNSAFE_NO_SANDBOX=1` says otherwise (development only).
+//! The child talks JSON lines over stdin/stdout; every upstream call and every question comes
+//! back to the parent, so the policy gate, approvals and telemetry stay in the parent. Calls
+//! are served concurrently and answered by id. The parent kills a child that computes too
+//! long without talking.
 
 use std::{
+    collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
@@ -58,6 +61,9 @@ struct Reply {
     answer: Option<(String, Option<Value>)>,
 }
 
+/// Opt-out for machines without an OS sandbox: snippets then run as plain child processes.
+pub const UNSAFE_ENV: &str = "COMPOSER_UNSAFE_NO_SANDBOX";
+
 /// How to start the child. Production runs this binary as `composer sandbox`.
 pub struct Launcher {
     pub exe: std::path::PathBuf,
@@ -66,17 +72,38 @@ pub struct Launcher {
     pub env: Vec<(String, String)>,
 }
 
+/// The OS sandbox this machine offers, if any.
+fn available() -> Option<&'static str> {
+    if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists() {
+        Some("/usr/bin/sandbox-exec")
+    } else if cfg!(target_os = "linux") && Path::new("/usr/bin/bwrap").exists() {
+        Some("/usr/bin/bwrap")
+    } else {
+        None
+    }
+}
+
 impl Launcher {
-    pub fn current() -> std::io::Result<Self> {
+    /// Fails without an OS sandbox, unless `COMPOSER_UNSAFE_NO_SANDBOX=1`.
+    pub fn current() -> anyhow::Result<Self> {
+        if available().is_none() {
+            if std::env::var(UNSAFE_ENV).as_deref() != Ok("1") {
+                anyhow::bail!(
+                    "no OS sandbox (macOS sandbox-exec or Linux bubblewrap) found; install bubblewrap, \
+                     or set {UNSAFE_ENV}=1 to run snippets unconfined (development only)"
+                );
+            }
+            tracing::warn!("{UNSAFE_ENV}=1: snippets run as plain child processes, with no OS sandbox");
+        }
         Ok(Self { exe: std::env::current_exe()?, args: vec!["sandbox".into()], env: vec![] })
     }
 
     fn command(&self) -> Command {
-        let mut cmd = if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists() {
+        let mut cmd = if available() == Some("/usr/bin/sandbox-exec") {
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.arg("-p").arg(MACOS_PROFILE).arg(&self.exe);
             c
-        } else if cfg!(target_os = "linux") && Path::new("/usr/bin/bwrap").exists() {
+        } else if available() == Some("/usr/bin/bwrap") {
             // bubblewrap: read-only view of the system, every namespace new (no network), a
             // fresh /tmp, and the child dies with the server. No private /dev or /proc mounts:
             // rootless containers refuse them, and the executor needs neither.
@@ -93,13 +120,8 @@ impl Launcher {
             }
             c.arg("--").arg(&self.exe);
             c
-        } else if cfg!(target_os = "linux") && Path::new("/usr/bin/unshare").exists() {
-            // Fallback without bubblewrap: new user and network namespaces, so no network.
-            let mut c = Command::new("/usr/bin/unshare");
-            c.args(["--user", "--map-root-user", "--net", "--"]).arg(&self.exe);
-            c
         } else {
-            tracing::warn!("no OS sandbox available; the executor runs as a plain child process");
+            // Only reachable when `current` was allowed to proceed by the unsafe opt-out.
             Command::new(&self.exe)
         };
         cmd.args(&self.args).env_clear().envs(self.env.iter().cloned());
@@ -116,9 +138,22 @@ pub fn run(launcher: &Launcher, code: &str, bridge: &Bridge) -> RunResult {
     }
 }
 
+enum Event {
+    Line(String),
+    Broken(String),
+    Closed,
+    /// A call or question the parent served on its own thread has been answered.
+    Answered,
+}
+
+fn send(w: &Mutex<std::process::ChildStdin>, v: &impl Serialize) -> std::io::Result<()> {
+    let mut w = w.lock().map_err(|_| std::io::Error::other("stdin lock"))?;
+    w.write_all((serde_json::to_string(v).unwrap_or_default() + "\n").as_bytes()).and_then(|_| w.flush())
+}
+
 fn run_inner(launcher: &Launcher, code: &str, bridge: &Bridge) -> Result<RunResult, String> {
     let mut child = launcher.command().spawn().map_err(|e| format!("cannot start the sandbox: {e}"))?;
-    let mut stdin = child.stdin.take().expect("piped");
+    let stdin = Arc::new(Mutex::new(child.stdin.take().expect("piped")));
     let stdout = child.stdout.take().expect("piped");
     let job = Job {
         code: code.into(),
@@ -127,70 +162,87 @@ fn run_inner(launcher: &Launcher, code: &str, bridge: &Bridge) -> Result<RunResu
         prelude: bridge.prelude.clone(),
         can_ask: bridge.ask.is_some(),
     };
-    let send = |w: &mut std::process::ChildStdin, v: &dyn erased::Line| {
-        w.write_all(v.line().as_bytes()).and_then(|_| w.flush())
-    };
-    if send(&mut stdin, &job).is_err() {
+    if send(&stdin, &job).is_err() {
         return Err(kill(child, "the sandbox exited before it started"));
     }
 
-    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    let (tx, rx) = mpsc::channel::<Event>();
+    let lines = tx.clone();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         loop {
             let mut buf = Vec::new();
             // Read at most MAX_LINE + 1 bytes so a flood cannot exhaust the parent.
             match (&mut reader).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf) {
-                Ok(0) => break,
+                Ok(0) | Err(_) => break,
                 Ok(n) if n > MAX_LINE => {
-                    let _ = tx.send(Err(format!("result larger than {} MB", MAX_LINE / 1024 / 1024)));
-                    break;
+                    let _ = lines.send(Event::Broken(format!("result larger than {} MB", MAX_LINE / 1024 / 1024)));
+                    return;
                 }
                 Ok(_) => {
                     let line = String::from_utf8_lossy(&buf).into_owned();
                     if let Some(msg) = line.trim_end().strip_prefix(TAG)
-                        && tx.send(Ok(msg.to_string())).is_err()
+                        && lines.send(Event::Line(msg.to_string())).is_err()
                     {
-                        break;
+                        return;
                     }
                 }
-                Err(_) => break,
             }
         }
+        let _ = lines.send(Event::Closed);
     });
 
+    // Calls and questions in flight. While any is, the child is waiting on us, not computing.
+    let mut serving = 0usize;
     loop {
-        let msg = match rx.recv_timeout(SILENCE) {
-            Ok(Ok(m)) => m,
-            Ok(Err(e)) => return Err(kill(child, &format!("killed: {e}"))),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(kill(child, &format!("killed: no progress for {}s", SILENCE.as_secs())));
+        let event = if serving == 0 {
+            match rx.recv_timeout(SILENCE) {
+                Ok(e) => e,
+                Err(_) => return Err(kill(child, &format!("killed: no progress for {}s", SILENCE.as_secs()))),
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(kill(child, "the sandbox exited without a result"));
-            }
+        } else {
+            rx.recv().unwrap_or(Event::Closed)
         };
-        let reply = match serde_json::from_str::<ToParent>(&msg) {
+        let msg = match event {
+            Event::Line(m) => m,
+            Event::Answered => {
+                serving -= 1;
+                continue;
+            }
+            Event::Broken(e) => return Err(kill(child, &format!("killed: {e}"))),
+            Event::Closed => return Err(kill(child, "the sandbox exited without a result")),
+        };
+        let serve: Box<dyn FnOnce() -> Reply + Send> = match serde_json::from_str::<ToParent>(&msg) {
             Ok(ToParent::Done { result, error, logs, calls }) => {
                 let _ = child.wait();
                 return Ok(RunResult { result, error, logs, calls });
             }
-            Ok(ToParent::Call { id, ns, tool, args }) => match (bridge.call)(&ns, &tool, args) {
-                Ok(v) => Reply { id, ok: Some(v), err: None, answer: None },
-                Err(e) => Reply { id, ok: None, err: Some(e), answer: None },
-            },
+            Ok(ToParent::Call { id, ns, tool, args }) => {
+                let call = bridge.call.clone();
+                Box::new(move || match call(&ns, &tool, args) {
+                    Ok(v) => Reply { id, ok: Some(v), err: None, answer: None },
+                    Err(e) => Reply { id, ok: None, err: Some(e), answer: None },
+                })
+            }
             Ok(ToParent::Ask { id, message, schema }) => {
-                let a = match &bridge.ask {
-                    Some(ask) => ask(Question { message, schema }),
-                    None => Answer::unavailable(),
-                };
-                Reply { id, ok: None, err: None, answer: Some((a.action, a.content)) }
+                let ask = bridge.ask.clone();
+                Box::new(move || {
+                    let a = match ask {
+                        Some(ask) => ask(Question { message, schema }),
+                        None => Answer::unavailable(),
+                    };
+                    Reply { id, ok: None, err: None, answer: Some((a.action, a.content)) }
+                })
             }
             Err(e) => return Err(kill(child, &format!("sandbox protocol error: {e}"))),
         };
-        if send(&mut stdin, &reply).is_err() {
-            return Err(kill(child, "the sandbox exited mid-run"));
-        }
+        serving += 1;
+        let (stdin, done) = (stdin.clone(), tx.clone());
+        std::thread::spawn(move || {
+            // A child that died mid-run is noticed by the reader; the reply has nowhere to go.
+            let _ = send(&stdin, &serve());
+            let _ = done.send(Event::Answered);
+        });
     }
 }
 
@@ -208,17 +260,33 @@ pub fn child_main() {
     }
     let Ok(job) = serde_json::from_str::<Job>(&first) else { return };
     let next_id = Arc::new(AtomicU64::new(1));
-    // One request in flight at a time: the executor thread blocks until the parent replies.
-    let io = Arc::new(Mutex::new(()));
+    // Calls overlap: each waits for the reply carrying its id; one reader hands them out.
+    let waiting: Arc<Mutex<HashMap<u64, mpsc::Sender<Reply>>>> = Arc::default();
+    {
+        let waiting = waiting.clone();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines() {
+                let Ok(line) = line else { break };
+                if let Ok(reply) = serde_json::from_str::<Reply>(&line)
+                    && let Some(tx) = waiting.lock().ok().and_then(|mut w| w.remove(&reply.id))
+                {
+                    let _ = tx.send(reply);
+                }
+            }
+            // Parent gone: dropping the senders fails every waiting call.
+            if let Ok(mut w) = waiting.lock() {
+                w.clear();
+            }
+        });
+    }
     let request = {
-        let (next_id, io) = (next_id.clone(), io.clone());
+        let next_id = next_id.clone();
         move |make: &dyn Fn(u64) -> ToParent| -> Option<Reply> {
-            let _guard = io.lock().ok()?;
             let id = next_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = mpsc::channel();
+            waiting.lock().ok()?.insert(id, tx);
             emit(&make(id));
-            let mut line = String::new();
-            std::io::stdin().lock().read_line(&mut line).ok()?;
-            serde_json::from_str::<Reply>(&line).ok().filter(|r| r.id == id)
+            rx.recv().ok()
         }
     };
     let req_call = request.clone();
@@ -253,18 +321,6 @@ fn emit(msg: &ToParent) {
     );
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(line.as_bytes()).and_then(|_| out.flush());
-}
-
-/// One JSON line per message, for both directions.
-mod erased {
-    pub trait Line {
-        fn line(&self) -> String;
-    }
-    impl<T: serde::Serialize> Line for T {
-        fn line(&self) -> String {
-            serde_json::to_string(self).unwrap_or_default() + "\n"
-        }
-    }
 }
 
 #[cfg(test)]
@@ -375,6 +431,21 @@ mod tests {
         );
         assert_eq!(r.error.as_deref(), Some("call budget of 50 per run exhausted"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 50);
+    }
+
+    #[test]
+    fn calls_through_the_child_overlap() {
+        let mut b = Bridge::none();
+        b.namespaces = vec![("slow".into(), vec![("echo".into(), "echo".into())])];
+        b.call = Arc::new(|_, _, args| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            Ok(args["n"].clone())
+        });
+        let started = Instant::now();
+        let r =
+            run(&Launcher::for_tests(), "async () => Promise.all([1, 2, 3, 4, 5, 6].map(n => slow.echo({ n })))", &b);
+        assert_eq!(r.result, Some(json!([1, 2, 3, 4, 5, 6])), "{:?}", r.error);
+        assert!(started.elapsed().as_millis() < 1600, "took {:?}", started.elapsed());
     }
 
     #[cfg(target_os = "macos")]
