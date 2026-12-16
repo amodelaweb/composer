@@ -257,13 +257,8 @@ impl Triggers {
     pub fn reload(self: &Arc<Self>) {
         let (all, mut errors, files) = load(&self.dir);
         // Each workspace's scripts, for the workspaces that have triggers.
-        let scripts: BTreeMap<String, Vec<scripts::Script>> = all
-            .iter()
-            .map(|t| {
-                let dir = scripts::dir_for(&self.composer.scripts_dir, &t.workspace);
-                (t.workspace.clone(), scripts::load(&dir).0)
-            })
-            .collect();
+        let scripts: BTreeMap<String, Vec<scripts::Script>> =
+            all.iter().map(|t| (t.workspace.clone(), self.composer.scripts.shelf(&t.workspace).load().0)).collect();
         // Scripts count too: a trigger can become valid when its script gains `event`.
         let shape: Vec<Value> = scripts
             .iter()
@@ -393,7 +388,7 @@ impl Triggers {
     pub fn save(self: &Arc<Self>, workspace: &str, spec: Value, replace: bool) -> Result<Value, String> {
         let t: Trigger = serde_json::from_value(spec.clone()).map_err(|e| format!("trigger: {e}"))?;
         let t = Trigger { workspace: workspace.to_string(), ..t };
-        let scripts = scripts::load(&scripts::dir_for(&self.composer.scripts_dir, workspace)).0;
+        let scripts = self.composer.scripts.shelf(workspace).load().0;
         self.check(&t, &scripts, &self.declared_except(&t.key()))?;
         let (path, exists) = self.file_of(workspace, &t.name);
         if exists && !replace {
@@ -774,13 +769,15 @@ mod end_to_end {
         let registry = Arc::new(Registry::load(dir).await.unwrap());
         let store = crate::memory::open("memory").unwrap();
         let bus = Arc::new(Bus::new(store.clone()));
+        let library = crate::scripts::Library::new(dir.join("scripts"), store.clone());
+        let run_log = Arc::new(crate::telemetry::RunLog::new(store.clone()));
         let composer = Composer {
-            run_log: Arc::new(crate::telemetry::RunLog::new(dir.join("runs.jsonl"))),
-            catalog: crate::server::catalog::schema(registry.clone(), dir.join("scripts"), dir.join("runs.jsonl")),
+            catalog: crate::server::catalog::schema(registry.clone(), &library, run_log.clone()),
+            run_log,
             registry,
             paused: Arc::default(),
             host_approvals: false,
-            scripts_dir: dir.join("scripts"),
+            scripts: library,
             launcher: Arc::new(crate::sandbox::Launcher::for_tests()),
             store: store.clone(),
             admin_url: "https://composer.test/admin".into(),

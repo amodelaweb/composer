@@ -1,16 +1,25 @@
-//! Saved scripts: named, parameterized snippets the user keeps in their private repo. The agent
-//! runs one by name instead of writing the code again, which saves the code's tokens and its
-//! retries. Files are read on every use, so a new or edited script needs no restart.
+//! Saved scripts: named, parameterized snippets. The agent runs one by name instead of writing
+//! the code again, which saves the code's tokens and its retries. They come from two places:
+//! files kept in git (`scripts/<workspace>/*.yaml`, read-only here) and scripts saved by agents
+//! or the CLI, kept in the store. Both are read on every use, so a change needs no restart.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::{
     capabilities,
+    memory::{Item, MemoryStore, now_ms},
     registry::{Registry, cli::CliParam, js_name},
 };
+
+/// Store namespace of saved scripts; keys are `<workspace>/<name>`.
+const NS: &str = "_scripts";
 
 /// Names a script may not take, because they are the Composer's own tools.
 const RESERVED: [&str; 3] = ["search", "execute", "decide_proposal"];
@@ -70,7 +79,84 @@ pub fn dir_for(base: &Path, workspace: &str) -> std::path::PathBuf {
     if workspace == crate::auth::DEFAULT_WORKSPACE { base.to_path_buf() } else { base.join(workspace) }
 }
 
-pub fn load(dir: &Path) -> (Vec<Script>, Vec<String>) {
+/// Every script source: the git folder and the store.
+#[derive(Clone)]
+pub struct Library {
+    pub dir: PathBuf,
+    pub store: Arc<dyn MemoryStore>,
+}
+
+/// One workspace's scripts.
+#[derive(Clone)]
+pub struct Shelf {
+    lib: Library,
+    pub workspace: String,
+}
+
+impl Library {
+    pub fn new(dir: PathBuf, store: Arc<dyn MemoryStore>) -> Self {
+        Self { dir, store }
+    }
+
+    pub fn shelf(&self, workspace: &str) -> Shelf {
+        Shelf { lib: self.clone(), workspace: workspace.to_string() }
+    }
+}
+
+impl Shelf {
+    /// This workspace's folder in git.
+    pub fn dir(&self) -> PathBuf {
+        dir_for(&self.lib.dir, &self.workspace)
+    }
+
+    fn key(&self, name: &str) -> String {
+        format!("{}/{name}", self.workspace)
+    }
+
+    /// Valid scripts, and one error line per script that could not be loaded. A file in git
+    /// wins over a saved script of the same name.
+    pub fn load(&self) -> (Vec<Script>, Vec<String>) {
+        let (mut scripts, mut errors) = load_dir(&self.dir());
+        let prefix = self.key("");
+        for item in self.lib.store.list(NS, &prefix, usize::MAX).unwrap_or_default() {
+            let label = item.key.strip_prefix(&prefix).unwrap_or(&item.key).to_string();
+            if scripts.iter().any(|s| s.name == label) {
+                errors.push(format!("{label}: the saved copy is hidden by the file in git"));
+                continue;
+            }
+            let parsed = serde_json::from_value::<Script>(item.value).map_err(|e| e.to_string());
+            admit(&mut scripts, &mut errors, &label, parsed);
+        }
+        (scripts, errors)
+    }
+
+    /// Whether `name` is a file in git, which only git changes.
+    pub fn in_git(&self, name: &str) -> bool {
+        load_dir(&self.dir()).0.iter().any(|s| s.name == name)
+    }
+
+    /// The saved script `name` as stored.
+    pub fn saved(&self, name: &str) -> Result<Option<Value>, String> {
+        Ok(self.lib.store.get(NS, &self.key(name))?.map(|i| i.value))
+    }
+
+    /// Stores `script` (an object with `name`) as given, or deletes `name` when `None`.
+    pub fn put(&self, name: &str, script: Option<Value>, by: &str) -> Result<(), String> {
+        match script {
+            Some(value) => self.lib.store.put(&Item {
+                ns: NS.into(),
+                key: self.key(name),
+                value,
+                by: by.into(),
+                updated_at: now_ms(),
+            }),
+            None => self.lib.store.delete(NS, &self.key(name)).map(|_| ()),
+        }
+    }
+}
+
+/// Valid script files in `dir`, and one error line per file that could not be loaded.
+pub fn load_dir(dir: &Path) -> (Vec<Script>, Vec<String>) {
     let (mut scripts, mut errors) = (Vec::new(), Vec::new());
     let Ok(items) = std::fs::read_dir(dir) else { return (scripts, errors) };
     let mut paths: Vec<_> =
@@ -81,19 +167,21 @@ pub fn load(dir: &Path) -> (Vec<Script>, Vec<String>) {
         let parsed = std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|t| serde_norway::from_str::<Script>(&t).map_err(|e| e.to_string()));
-        match parsed {
-            Ok(s) if !valid_name(&s.name) => errors.push(format!("{file}: name {:?} must be a JS identifier", s.name)),
-            Ok(s) if RESERVED.contains(&s.name.as_str()) => {
-                errors.push(format!("{file}: name {:?} is reserved", s.name))
-            }
-            Ok(s) if scripts.iter().any(|o: &Script| o.name == s.name) => {
-                errors.push(format!("{file}: duplicate name {:?}", s.name))
-            }
-            Ok(s) => scripts.push(s),
-            Err(e) => errors.push(format!("{file}: {e}")),
-        }
+        admit(&mut scripts, &mut errors, &file, parsed);
     }
     (scripts, errors)
+}
+
+fn admit(scripts: &mut Vec<Script>, errors: &mut Vec<String>, label: &str, parsed: Result<Script, String>) {
+    match parsed {
+        Ok(s) if !valid_name(&s.name) => errors.push(format!("{label}: name {:?} must be a JS identifier", s.name)),
+        Ok(s) if RESERVED.contains(&s.name.as_str()) => errors.push(format!("{label}: name {:?} is reserved", s.name)),
+        Ok(s) if scripts.iter().any(|o| o.name == s.name) => {
+            errors.push(format!("{label}: duplicate name {:?}", s.name))
+        }
+        Ok(s) => scripts.push(s),
+        Err(e) => errors.push(format!("{label}: {e}")),
+    }
 }
 
 fn valid_name(n: &str) -> bool {
@@ -278,7 +366,7 @@ impl Script {
 mod tests {
     use serde_json::json;
 
-    use super::load;
+    use super::{Library, load_dir as load};
 
     fn dir(files: &[(&str, &str)]) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -293,6 +381,25 @@ mod tests {
     }
 
     const DEADLINES: &str = "name: deadlines\ndescription: Deadline mail from a domain.\nparams:\n  domain: { description: sender domain }\n  days: { type: integer, optional: true }\n  kind: { optional: true, enum: [exam, grades] }\ncode: |\n  async ({ domain, days = 7 }) => ({ domain, days })\n";
+
+    #[test]
+    fn saved_scripts_come_from_the_store_and_git_wins_a_clash() {
+        let d = dir(&[("deadlines.yaml", DEADLINES)]);
+        let shelf = Library::new(d, crate::memory::open("memory").unwrap()).shelf("default");
+        let saved = |name: &str| json!({"name": name, "description": "saved", "code": "() => 1"});
+        shelf.put("today", Some(saved("today")), "agent").unwrap();
+        shelf.put("deadlines", Some(saved("deadlines")), "agent").unwrap();
+        let (scripts, errors) = shelf.load();
+        let found: Vec<(&str, &str)> = scripts.iter().map(|s| (s.name.as_str(), s.description.as_str())).collect();
+        assert_eq!(found, [("deadlines", "Deadline mail from a domain."), ("today", "saved")]);
+        assert!(errors[0].contains("hidden by the file in git"), "{errors:?}");
+        assert!(shelf.in_git("deadlines") && !shelf.in_git("today"));
+        // Another workspace sees none of them.
+        let lab = Library::new("/nonexistent".into(), crate::memory::open("memory").unwrap()).shelf("research");
+        assert!(lab.load().0.is_empty());
+        shelf.put("today", None, "agent").unwrap();
+        assert_eq!(shelf.load().0.len(), 1);
+    }
 
     #[test]
     fn loads_valid_scripts_and_reports_bad_files() {

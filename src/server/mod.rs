@@ -4,7 +4,6 @@ pub mod catalog;
 
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
     sync::{Arc, Mutex, mpsc as std_mpsc},
     time::{Duration, Instant},
 };
@@ -104,7 +103,7 @@ pub struct Composer {
     pub paused: Arc<PausedRuns>,
     /// Ask the human in the chat client to approve writes, trusting the host to show it to them.
     pub host_approvals: bool,
-    pub scripts_dir: PathBuf,
+    pub scripts: scripts::Library,
     /// Starts the isolated child process each snippet runs in.
     pub launcher: Arc<sandbox::Launcher>,
     /// Backs `memory.*` in snippets.
@@ -199,8 +198,8 @@ impl Composer {
         }
     }
 
-    fn scripts_in(&self, workspace: &str) -> PathBuf {
-        scripts::dir_for(&self.scripts_dir, workspace)
+    fn scripts_in(&self, workspace: &str) -> scripts::Shelf {
+        self.scripts.shelf(workspace)
     }
 
     /// Links into the admin page: the page does the work, behind its own sign-in.
@@ -325,7 +324,7 @@ impl Composer {
     /// The snippet that runs saved script `name` and the tools it may call, after checking its
     /// arguments and that the upstreams it was written against are what is connected now.
     fn script_call(&self, workspace: &str, name: &str, args: &Value) -> Result<(String, scripts::Allowed), String> {
-        let (all, _) = scripts::load(&self.scripts_in(workspace));
+        let (all, _) = self.scripts_in(workspace).load();
         let script = all.iter().find(|s| s.name == name).ok_or_else(|| {
             let names: Vec<&str> = all.iter().filter(|s| s.enabled).map(|s| s.name.as_str()).collect();
             format!(
@@ -470,7 +469,9 @@ impl Composer {
             }),
             ask,
             prelude: capabilities::prelude(&self.registry, workspace),
-            scripts: scripts::load(&self.scripts_in(workspace))
+            scripts: self
+                .scripts_in(workspace)
+                .load()
                 .0
                 .into_iter()
                 .filter(|s| s.enabled)
@@ -1072,7 +1073,7 @@ impl ServerHandler for Composer {
             "connect" => can("search") || can("execute") || can("approve"),
             _ => true,
         });
-        let scripts = if can("execute") { scripts::load(&self.scripts_in(&workspace(&ctx))).0 } else { vec![] };
+        let scripts = if can("execute") { self.scripts_in(&workspace(&ctx)).load().0 } else { vec![] };
         for s in scripts.into_iter().filter(|s| s.tool && s.enabled) {
             let schema = s.input_schema().as_object().cloned().unwrap_or_default();
             let description = format!("{} (saved script)", s.description.trim());
@@ -1087,10 +1088,7 @@ impl ServerHandler for Composer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let exposed = !Self::tool_router().has_route(&request.name)
-            && scripts::load(&self.scripts_in(&workspace(&ctx)))
-                .0
-                .iter()
-                .any(|s| s.tool && s.enabled && s.name == request.name);
+            && self.scripts_in(&workspace(&ctx)).load().0.iter().any(|s| s.tool && s.enabled && s.name == request.name);
         if !exposed {
             return Self::tool_router().call(ToolCallContext::new(self, request, ctx)).await;
         }
@@ -1144,7 +1142,7 @@ impl Composer {
             return json!({"data": null, "errors": [{"message": e}]}).to_string();
         }
         // GraphQL response: {data, errors?}. Errors are returned to the agent, not raised.
-        let request = catalog::scoped(query, &self.scripts_dir, &workspace(&ctx));
+        let request = catalog::scoped(query, &self.scripts, &workspace(&ctx));
         serde_json::to_string(&self.catalog.execute(request).await).unwrap_or_else(|e| e.to_string())
     }
 
@@ -1298,13 +1296,11 @@ impl Composer {
     /// Writes script `a` into `workspace`'s folder if it passes lint; the old one stays otherwise.
     fn save(&self, workspace: &str, a: SaveScriptArgs) -> Result<Value, Vec<String>> {
         runtime::compiles(&a.code).map_err(|e| vec![format!("code does not compile: {e}")])?;
-        let dir = self.scripts_in(workspace);
-        std::fs::create_dir_all(&dir).map_err(|e| vec![e.to_string()])?;
-        let path = dir.join(format!("{}.yaml", a.name));
-        if a.name.contains(['/', '.', '\\']) {
-            return Err(vec![format!("name {:?} must be a JavaScript identifier", a.name)]);
+        let shelf = self.scripts_in(workspace);
+        if shelf.in_git(&a.name) {
+            return Err(vec![format!("script {} is kept in git; change it there", a.name)]);
         }
-        let previous = std::fs::read_to_string(&path).ok();
+        let previous = shelf.saved(&a.name).map_err(|e| vec![e])?;
         if previous.is_some() && !a.replace {
             return Err(vec![format!("script {} exists; pass replace: true to overwrite it", a.name)]);
         }
@@ -1316,9 +1312,8 @@ impl Composer {
             "name": a.name, "description": a.description, "params": a.params, "code": a.code,
             "tool": a.tool, "uses": uses, "scripts": scripts,
         });
-        let yaml = serde_norway::to_string(&script).map_err(|e| vec![e.to_string()])?;
-        std::fs::write(&path, yaml).map_err(|e| vec![e.to_string()])?;
-        let report = crate::lint::lint(&self.registry, workspace, &dir, std::slice::from_ref(&a.name), false);
+        shelf.put(&a.name, Some(script), "agent").map_err(|e| vec![e])?;
+        let report = crate::lint::lint(&self.registry, &shelf, std::slice::from_ref(&a.name), false);
         let (mut errors, mut warnings) = (vec![], vec![]);
         for (_, problems) in report {
             for p in problems {
@@ -1326,11 +1321,8 @@ impl Composer {
             }
         }
         if !errors.is_empty() {
-            // Not saved: the folder is left as it was.
-            let _ = match previous {
-                Some(old) => std::fs::write(&path, old),
-                None => std::fs::remove_file(&path),
-            };
+            // Not saved: the store is left as it was.
+            let _ = shelf.put(&a.name, previous, "agent");
             return Err(errors);
         }
         Ok(json!({"saved": true, "name": a.name, "uses": uses, "problems": warnings}))
@@ -1569,7 +1561,7 @@ mod wire {
         server_with_log().await.0
     }
 
-    async fn server_with_log() -> (String, std::path::PathBuf) {
+    async fn server_with_log() -> (String, Arc<RunLog>) {
         server_as(&["search", "execute", "approve"]).await
     }
 
@@ -1605,7 +1597,7 @@ mod wire {
         crate::judge::Judge::new(config).unwrap()
     }
 
-    async fn server_as(scopes: &[&str]) -> (String, std::path::PathBuf) {
+    async fn server_as(scopes: &[&str]) -> (String, Arc<RunLog>) {
         let principal = crate::auth::Principal {
             name: "token:test".into(),
             groups: Default::default(),
@@ -1704,11 +1696,12 @@ mod wire {
         }
 
         let registry = Arc::new(Registry::load(&dir).await.unwrap());
-        let catalog = catalog::schema(registry.clone(), dir.join("scripts"), dir.join("runs.jsonl"));
-        let run_log = Arc::new(RunLog::new(dir.join("runs.jsonl")));
-        let paused = Arc::new(PausedRuns::default());
-        let scripts_dir = dir.join("scripts");
         let store = crate::memory::open("memory").unwrap();
+        let library = crate::scripts::Library::new(dir.join("scripts"), store.clone());
+        let run_log = Arc::new(RunLog::new(store.clone()));
+        let catalog = catalog::schema(registry.clone(), &library, run_log.clone());
+        let paused = Arc::new(PausedRuns::default());
+        let log = run_log.clone();
         let judge = Arc::new(fake_model().await);
         let bus = Arc::new(crate::events::Bus::new(crate::memory::open("memory").unwrap()));
         bus.set_types(vec![
@@ -1727,7 +1720,7 @@ mod wire {
                     registry: registry.clone(),
                     paused: paused.clone(),
                     host_approvals: true,
-                    scripts_dir: scripts_dir.clone(),
+                    scripts: library.clone(),
                     launcher,
                     store: store.clone(),
                     admin_url: "https://composer.test/admin".into(),
@@ -1750,7 +1743,7 @@ mod wire {
             },
         ));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (format!("http://{addr}/mcp"), dir.join("runs.jsonl"))
+        (format!("http://{addr}/mcp"), log)
     }
 
     fn rand_suffix() -> u128 {
@@ -2102,7 +2095,7 @@ mod wire {
         assert!(out["error"].as_str().unwrap().contains("unknown field type"), "{out}");
 
         // Metrics name the model and count its tokens.
-        let stats = crate::telemetry::stats(&log, 1, None);
+        let stats = log.stats(1, None);
         assert_eq!(stats["tools"]["judge.local.classify"]["modelTokens"]["input"], 50 * 5);
     }
 
@@ -2391,7 +2384,7 @@ mod wire {
         let out = execute(&client, r#"async () => await notes.add_note({ text: "x" })"#).await;
         assert_eq!(out["result"]["status"], "pending", "{out}");
         assert!(asked.lock().unwrap().is_empty());
-        assert_eq!(crate::telemetry::stats(&log, 1, None)["clients"]["token:test"]["count"], 1);
+        assert_eq!(log.stats(1, None)["clients"]["token:test"]["count"], 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2418,7 +2411,7 @@ mod wire {
         // Undeclared, every provider call is refused, and the fan-out reports all three accounts.
         assert_eq!(run("nosy", json!({})).await["result"], json!(3));
 
-        let s = crate::telemetry::stats(&log, 1, None);
+        let s = log.stats(1, None);
         assert_eq!(s["tools"]["notes.add_note"]["outcomes"], json!({"denied": 1, "pending": 1}));
         assert_eq!(s["scripts"]["addnote"]["count"], 1);
     }
