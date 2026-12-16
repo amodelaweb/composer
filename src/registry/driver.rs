@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use super::{Forwarder, detect::Detected};
 
-/// A manifest's `upstream:` keys other than the shared ones (`token_env`, `oauth`, `env`).
+/// A manifest's `upstream:` keys other than the shared ones (`token_env`, `oauth`, `env`, `timeout`).
 pub type Config = Map<String, Value>;
 
 /// Child processes get only this: PATH, HOME, TMPDIR and the variables the manifest names.
@@ -25,6 +25,8 @@ pub struct Setup<'a> {
     pub env: ChildEnv,
     /// Routes an upstream's questions to the human of the calls in flight.
     pub forwarder: Forwarder,
+    /// How long one call may take.
+    pub call_timeout: std::time::Duration,
 }
 
 pub struct Connected {
