@@ -71,10 +71,13 @@ impl Driver for Mcp {
             let client = match (&c.url, &c.command) {
                 (Some(url), _) => match c.transport.as_deref() {
                     None | Some("streamable-http") => {
-                        let mut transport = StreamableHttpClientTransportConfig::with_uri(url.as_str());
-                        if let Some(t) = setup.token {
-                            transport = transport.auth_header(t);
-                        }
+                        let transport = || {
+                            let mut config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+                            if let Some(t) = &setup.token {
+                                config = config.auth_header(t.clone());
+                            }
+                            StreamableHttpClientTransport::from_config(config)
+                        };
                         // `server/discover` first: servers on protocol 2026-07-28 may refuse
                         // `initialize` (Google's do). Older ones answer it with an error, and
                         // the client falls back to `initialize`.
@@ -82,10 +85,18 @@ impl Driver for Mcp {
                             preferred_versions: vec![rmcp::model::ProtocolVersion::LATEST],
                             legacy_version: None,
                         };
-                        let start = setup
-                            .forwarder
-                            .serve_with_lifecycle(StreamableHttpClientTransport::from_config(transport), lifecycle);
-                        tokio::time::timeout(CONNECT_TIMEOUT, start).await.context("upstream timed out")??
+                        let start = setup.forwarder.clone().serve_with_lifecycle(transport(), lifecycle);
+                        match tokio::time::timeout(CONNECT_TIMEOUT, start).await.context("upstream timed out")? {
+                            Ok(client) => client,
+                            // Some servers answer discovery with the versions they speak, all
+                            // older ones: that is an invitation to `initialize`, not a refusal.
+                            Err(rmcp::service::ClientInitializeError::NoCompatibleProtocolVersion { .. }) => {
+                                let start =
+                                    setup.forwarder.serve_with_lifecycle(transport(), ClientLifecycleMode::Initialize);
+                                tokio::time::timeout(CONNECT_TIMEOUT, start).await.context("upstream timed out")??
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
                     }
                     Some("sse") => serve(setup.forwarder, sse::SseTransport::connect(url, setup.token).await?).await?,
                     Some(other) => bail!("unknown transport {other:?}; use streamable-http or sse"),
@@ -266,20 +277,63 @@ mod tests {
         next.run(Request::from_parts(parts, Body::from(bytes))).await
     }
 
-    async fn upstream(modern_only: bool) -> String {
+    /// Like agendaya's: discovery answers "unsupported protocol version" and lists older ones.
+    async fn older_versions_only(req: Request, next: Next) -> Response {
+        let (parts, body) = req.into_parts();
+        let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap_or_default();
+        if let Ok(msg) = serde_json::from_slice::<Value>(&bytes)
+            && msg["method"] == "server/discover"
+        {
+            let err = json!({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                "code": -32022, "message": "Unsupported protocol version",
+                "data": {"supported": ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]}
+            }});
+            return Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(err.to_string()))
+                .unwrap();
+        }
+        next.run(Request::from_parts(parts, Body::from(bytes))).await
+    }
+
+    async fn served(layer: Option<fn(Request, Next) -> futures::future::BoxFuture<'static, Response>>) -> String {
         let svc = StreamableHttpService::new(
             || Ok(Echo),
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default(),
         );
         let mut app = axum::Router::new().nest_service("/mcp", svc);
-        if modern_only {
-            app = app.layer(axum::middleware::from_fn(no_initialize));
+        if let Some(f) = layer {
+            app = app.layer(axum::middleware::from_fn(f));
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         format!("http://{addr}/mcp")
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_initialize_when_discovery_lists_only_older_versions() {
+        let url = served(Some(|req, next| Box::pin(older_versions_only(req, next)))).await;
+        let config = json!({"url": url}).as_object().unwrap().clone();
+        let setup = Setup {
+            dir: std::path::Path::new("."),
+            token: None,
+            env: std::sync::Arc::new(Vec::new),
+            forwarder: Default::default(),
+            call_timeout: std::time::Duration::from_secs(5),
+        };
+        let c = Mcp.connect(&config, setup).await.unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(c.tools.iter().any(|t| t.name == "ping"));
+        assert_eq!(c.session.invoke("ping", json!({})).await.ok().unwrap(), json!("pong"));
+    }
+
+    async fn upstream(modern_only: bool) -> String {
+        if modern_only {
+            served(Some(|req, next| Box::pin(no_initialize(req, next)))).await
+        } else {
+            served(None).await
+        }
     }
 
     #[tokio::test]
