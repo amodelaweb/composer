@@ -801,15 +801,24 @@ mod end_to_end {
 
         // Upstream events: followed from its cursor, each occurrence runs the script once.
         assert_eq!(emitted(&bus, "feed.item").await, vec![json!({"id": "e1", "data": {"title": "Buy milk"}})]);
+        // The script emits mid-run; a run counts once it has finished, so wait for that.
+        let runs = || -> Vec<(String, u64)> {
+            triggers.summary("default")["triggers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| (t["name"].as_str().unwrap().to_string(), t["runs"].as_u64().unwrap()))
+                .collect()
+        };
+        let want = [("items".to_string(), 1), ("prs".to_string(), 1)];
+        for _ in 0..100 {
+            if runs() == want && feed.polls.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(runs(), want);
         assert!(feed.polls.load(Ordering::SeqCst) >= 2);
-        let summary = triggers.summary("default");
-        let runs: Vec<(String, u64)> = summary["triggers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| (t["name"].as_str().unwrap().to_string(), t["runs"].as_u64().unwrap()))
-            .collect();
-        assert_eq!(runs, [("items".to_string(), 1), ("prs".to_string(), 1)]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
