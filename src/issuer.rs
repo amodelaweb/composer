@@ -70,14 +70,19 @@ fn random() -> Result<String, String> {
     Ok(oauth::random_hex().map_err(|e| e.to_string())? + &oauth::random_hex().map_err(|e| e.to_string())?)
 }
 
+/// The identity a token stands for: name, groups and default-workspace scopes. Workspace
+/// roles are resolved on every request, so membership changes apply at once.
 fn principal_json(p: &Principal) -> Value {
-    json!({"name": p.name, "scopes": p.scopes})
+    json!({"name": p.name, "groups": p.groups, "scopes": p.scopes})
 }
 
 fn principal_from(v: &Value) -> Principal {
+    let list = |k: &str| v[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     Principal {
         name: v["name"].as_str().unwrap_or_default().to_string(),
-        scopes: v["scopes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+        groups: list("groups"),
+        workspace: crate::auth::DEFAULT_WORKSPACE.into(),
+        scopes: list("scopes"),
     }
 }
 
@@ -363,7 +368,10 @@ async fn callback(State(i): Iss, Query(q): Query<CallbackArgs>) -> Response {
     let Some(code) = q.code else { return back(&[("error", "access_denied")]) };
     let signed_in = async {
         let tokens = p.login.exchange(&code).await?;
-        let who = i.auth.authenticate(&tokens.access_token).await.map_err(anyhow::Error::msg)?;
+        let who = i.auth.identify(&tokens.access_token).await.map_err(anyhow::Error::msg)?;
+        if i.auth.workspaces_of(&who).is_empty() {
+            anyhow::bail!("{} holds no Composer scope in any workspace", who.name);
+        }
         anyhow::Ok((who, tokens.refresh_token))
     };
     let (who, grant) = match signed_in.await {
@@ -467,7 +475,7 @@ async fn token(State(i): Iss, Form(t): Form<TokenArgs>) -> Response {
                 let meta = oauth::discover(provider_issuer).await?;
                 let secret = l.client_secret_env.as_deref().and_then(secrets::lookup).unwrap_or_default();
                 let tokens = oauth::refresh(&meta.token_endpoint, &l.client_id, &secret, &grant).await?;
-                let who = i.auth.authenticate(&tokens.access_token).await.map_err(anyhow::Error::msg)?;
+                let who = i.auth.identify(&tokens.access_token).await.map_err(anyhow::Error::msg)?;
                 anyhow::Ok((who, tokens.refresh_token.unwrap_or(grant.clone())))
             };
             // The old refresh token stops working once the provider has answered either way; if
@@ -477,7 +485,9 @@ async fn token(State(i): Iss, Form(t): Form<TokenArgs>) -> Response {
                 let _ = i.store.delete(NS, &key);
             }
             match result {
-                Ok((who, _)) if who.scopes.is_empty() => token_error("invalid_grant", "no longer allowed"),
+                Ok((who, _)) if i.auth.workspaces_of(&who).is_empty() => {
+                    token_error("invalid_grant", "no longer allowed")
+                }
                 Ok((who, grant)) => match i.issue(&who, &client, Some(&grant)) {
                     Ok(body) => Json(body).into_response(),
                     Err(e) => token_error("server_error", e),
@@ -603,7 +613,7 @@ mod tests {
         auth.set_issuer(issuer.clone());
         tokio::spawn(async move { axum::serve(l, router(issuer)).await.unwrap() });
         assert_eq!(
-            auth.metadata()["authorization_servers"],
+            auth.metadata("default")["authorization_servers"],
             json!([base]),
             "clients are sent here, not to the provider"
         );
@@ -709,7 +719,10 @@ mod tests {
         let q: HashMap<String, String> =
             reqwest::Url::parse(&location(&r)).unwrap().query_pairs().into_owned().collect();
         assert_eq!(q["error"], "access_denied");
-        assert!(q["error_description"].contains("no Composer scopes") && !q.contains_key("code"), "{q:?}");
+        assert!(
+            q["error_description"].contains("no Composer scope in any workspace") && !q.contains_key("code"),
+            "{q:?}"
+        );
         assert!(auth.authenticate("cmpa_forged").await.is_err());
     }
 }

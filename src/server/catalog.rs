@@ -33,6 +33,20 @@ pub struct ScriptsDir(pub PathBuf);
 /// The run log `stats` reads.
 pub struct RunLogPath(pub PathBuf);
 
+/// The workspace a catalog request reads: its connections and its scripts.
+pub struct Workspace(pub String);
+
+/// `query` as `workspace` sees it: per-request data replaces the schema's defaults.
+pub fn scoped(query: impl Into<String>, scripts: &std::path::Path, workspace: &str) -> async_graphql::Request {
+    async_graphql::Request::new(query)
+        .data(ScriptsDir(scripts::dir_for(scripts, workspace)))
+        .data(Workspace(workspace.to_string()))
+}
+
+fn workspace<'a>(ctx: &'a Context<'_>) -> &'a str {
+    ctx.data::<Workspace>().map_or(crate::auth::DEFAULT_WORKSPACE, |w| w.0.as_str())
+}
+
 pub fn schema(registry: Arc<Registry>, scripts: PathBuf, run_log: PathBuf) -> CatalogSchema {
     async_graphql::Schema::build(Query, EmptyMutation, EmptySubscription)
         .data(registry)
@@ -75,7 +89,7 @@ impl Query {
         let registry = registry(ctx);
         for c in crate::capabilities::CONTRACTS {
             let accounts: Vec<String> = registry
-                .entries()
+                .entries_in(workspace(ctx))
                 .iter()
                 .flat_map(|e| {
                     e.provides.iter().filter(|p| p.capability == c.name).map(|p| p.account.clone()).collect::<Vec<_>>()
@@ -110,7 +124,7 @@ impl Query {
                 }
             }
         }
-        for e in registry.entries() {
+        for e in registry.entries_in(workspace(ctx)) {
             let Ok(tools) = e.snapshot() else { continue };
             for t in &tools {
                 if let Some(rank) = rank(&words, &tool_fields(&e, t)) {
@@ -135,28 +149,28 @@ impl Query {
 
     /// Triggers (schedules, webhooks, upstream events) with their last runs, the event types
     /// they emit, and trigger files that failed to load.
-    async fn triggers(&self) -> Json<Value> {
+    async fn triggers(&self, ctx: &Context<'_>) -> Json<Value> {
         Json(
             crate::triggers::active()
-                .map_or_else(|| serde_json::json!({"triggers": [], "errors": []}), |t| t.summary()),
+                .map_or_else(|| serde_json::json!({"triggers": [], "errors": []}), |t| t.summary(workspace(ctx))),
         )
     }
 
     /// Capability accounts (`mail`, `calendar`, `tasks`) and the plugins behind them.
     async fn capabilities(&self, ctx: &Context<'_>) -> Json<Value> {
-        Json(crate::capabilities::summary(registry(ctx)))
+        Json(crate::capabilities::summary(registry(ctx), workspace(ctx)))
     }
 
     /// Usage over the last `days`: runs, script share, per-tool calls and outcomes, latency,
     /// estimated tokens, and raw snippets worth saving as scripts.
     async fn stats(&self, ctx: &Context<'_>, #[graphql(default = 7)] days: u32) -> Json<Value> {
-        Json(telemetry::stats(&ctx.data_unchecked::<RunLogPath>().0, days))
+        Json(telemetry::stats(&ctx.data_unchecked::<RunLogPath>().0, days, Some(workspace(ctx))))
     }
 
     /// TypeScript declarations of every callable namespace (or one upstream), from live schemas.
     async fn declarations(&self, ctx: &Context<'_>, upstream: Option<String>) -> String {
         let all = scripts::load(&ctx.data_unchecked::<ScriptsDir>().0).0;
-        let body = dts::declarations(registry(ctx), &all, upstream.as_deref());
+        let body = dts::declarations(registry(ctx), workspace(ctx), &all, upstream.as_deref());
         if upstream.is_some() { body } else { format!("{}{body}", dts::PRELUDE) }
     }
 
@@ -198,22 +212,22 @@ impl Query {
 
     /// Writes waiting for (or decided by) a human, newest first. Status: pending, running, done, failed, rejected, expired.
     async fn proposals(&self, ctx: &Context<'_>, status: Option<String>) -> Vec<ProposalInfo> {
-        registry(ctx).approvals.list(status.as_deref()).into_iter().map(ProposalInfo::from).collect()
+        registry(ctx).approvals.list(workspace(ctx), status.as_deref()).into_iter().map(ProposalInfo::from).collect()
     }
 
     async fn proposal(&self, ctx: &Context<'_>, id: String) -> Option<ProposalInfo> {
-        registry(ctx).approvals.get(&id).map(ProposalInfo::from)
+        registry(ctx).approvals.get(workspace(ctx), &id).map(ProposalInfo::from)
     }
 
     /// Every registered upstream, connected or not.
     async fn upstreams(&self, ctx: &Context<'_>) -> Vec<Upstream> {
-        registry(ctx).entries().into_iter().map(|entry| Upstream { entry }).collect()
+        registry(ctx).entries_in(workspace(ctx)).into_iter().map(|entry| Upstream { entry }).collect()
     }
 
     /// One upstream by manifest name or namespace.
     async fn upstream(&self, ctx: &Context<'_>, name: String) -> Option<Upstream> {
         registry(ctx)
-            .entries()
+            .entries_in(workspace(ctx))
             .into_iter()
             .find(|e| e.name == name || e.namespace == name)
             .map(|entry| Upstream { entry })
@@ -228,7 +242,7 @@ impl Query {
         limit: Option<i32>,
     ) -> Vec<ToolInfo> {
         let entries: Vec<Arc<Entry>> = registry(ctx)
-            .entries()
+            .entries_in(workspace(ctx))
             .into_iter()
             .filter(|e| match &upstream {
                 Some(u) => &e.name == u || &e.namespace == u,

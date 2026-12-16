@@ -64,6 +64,12 @@ pub fn version_matches(spec: &str, actual: &str) -> bool {
 pub type Allowed = std::collections::BTreeSet<(String, String)>;
 
 /// Valid scripts, and one error line per file that could not be loaded.
+/// Where `workspace`'s scripts live: the scripts folder itself for `default`, a subfolder
+/// named after the workspace otherwise.
+pub fn dir_for(base: &Path, workspace: &str) -> std::path::PathBuf {
+    if workspace == crate::auth::DEFAULT_WORKSPACE { base.to_path_buf() } else { base.join(workspace) }
+}
+
 pub fn load(dir: &Path) -> (Vec<Script>, Vec<String>) {
     let (mut scripts, mut errors) = (Vec::new(), Vec::new());
     let Ok(items) = std::fs::read_dir(dir) else { return (scripts, errors) };
@@ -97,7 +103,7 @@ fn valid_name(n: &str) -> bool {
 impl Script {
     /// Checks `uses` against what is connected now and returns the tools this script may call,
     /// including those of the scripts it calls. Errors name each mismatch.
-    pub fn preflight(&self, registry: &Registry, all: &[Script]) -> Result<Allowed, Vec<String>> {
+    pub fn preflight(&self, registry: &Registry, ws: &str, all: &[Script]) -> Result<Allowed, Vec<String>> {
         let mut allowed = Allowed::new();
         let mut errors = Vec::new();
         let mut seen = vec![self.name.clone()];
@@ -127,7 +133,7 @@ impl Script {
                 // A capability (`mail`) stands for every provider of it, through the tools each
                 // adapter declares per verb.
                 if capabilities::contract(plugin).is_some() {
-                    let all = registry.entries();
+                    let all = registry.entries_in(ws);
                     let providers: Vec<_> =
                         all.iter().filter(|e| e.provides.iter().any(|p| &p.capability == plugin)).collect();
                     if providers.is_empty() {
@@ -154,7 +160,8 @@ impl Script {
                     }
                     continue;
                 }
-                let Some(entry) = registry.entries().into_iter().find(|e| &e.name == plugin || &e.namespace == plugin)
+                let Some(entry) =
+                    registry.entries_in(ws).into_iter().find(|e| &e.name == plugin || &e.namespace == plugin)
                 else {
                     errors.push(format!("{}: uses {plugin}, which is not installed", script.name));
                     continue;

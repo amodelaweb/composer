@@ -253,6 +253,7 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_MODELS` | `$COMPOSER_PLUGINS/models.yaml` | models for `judge` (keys through `key_env`, also settable in the admin page) |
 | `COMPOSER_UNSAFE_NO_SANDBOX` | unset | `1` runs snippets without an OS sandbox (development only) |
 | `COMPOSER_TRIGGERS` | `$COMPOSER_PLUGINS/triggers` | trigger files (reloaded when they or their scripts change) |
+| `COMPOSER_WORKSPACE` | `default` | the workspace CLI commands act in |
 | `COMPOSER_RUN_LOG`, `COMPOSER_SCRIPTS` | `runs.jsonl`, `$COMPOSER_PLUGINS/scripts` | metrics log, saved scripts |
 
 ## Adding servers
@@ -299,6 +300,35 @@ the hour. The same login signs you in to `/admin`. Register `<resource>/oauth/ca
 `<resource>/admin/oauth/callback` as redirect URIs on the provider's client, and allow it
 refresh tokens (`offline_access`). Without `login`, MCP clients go to the providers
 directly and need a preconfigured client.
+
+### Workspaces
+
+Teams share one Composer without seeing each other's work. `/mcp` serves the `default`
+workspace, where the scopes above apply. `/w/<name>/mcp` serves another workspace, where
+only its members act:
+
+```yaml
+# auth.yaml
+workspaces:
+  research:
+    members:
+      - { group: lab, role: runner }              # a value of the provider's scopes claim
+      - { user: "authentik:ana", role: approver }
+      - { token: ci, role: viewer }
+```
+
+Roles: `viewer` (search), `runner` (search, execute), `approver` (runner, plus approve).
+Membership is checked on every request, so a change applies at once.
+
+- **Connections** are shared by grant: `workspaces: [default, research]` in a plugin's
+  `manifest.yaml` (absent means `default` only). A workspace sees and calls only the
+  connections granted to it.
+- **Scripts and triggers** go in `scripts/<workspace>/` and `triggers/<workspace>/`; files
+  at the top belong to `default`. Webhooks are `/w/<workspace>/hooks/<name>`.
+- **Memory, proposals, events and the run log** are kept per workspace. Only the
+  workspace's approvers see and decide its proposals.
+- **CLI:** `COMPOSER_WORKSPACE=research composer lint` (also `scripts`, `stats`,
+  `proposals`, `approve`, `reject`).
 
 ## Safety
 

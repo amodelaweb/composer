@@ -50,9 +50,9 @@ declare const ui: {
 /// Declarations for the connected upstreams (or one of them) and the enabled scripts. Each
 /// upstream is a type-only namespace of documented interfaces (`todoist.findTasksInput`) beside
 /// the callable object of the same name.
-pub fn declarations(registry: &Registry, scripts: &[Script], only: Option<&str>) -> String {
+pub fn declarations(registry: &Registry, ws: &str, scripts: &[Script], only: Option<&str>) -> String {
     let mut out = String::new();
-    for e in registry.entries() {
+    for e in registry.entries_in(ws) {
         if only.is_some_and(|o| o != e.name && o != e.namespace) {
             continue;
         }
@@ -69,7 +69,7 @@ pub fn declarations(registry: &Registry, scripts: &[Script], only: Option<&str>)
         ));
     }
     if only.is_none() {
-        out.push_str(&crate::capabilities::declarations(registry));
+        out.push_str(&crate::capabilities::declarations(registry, ws));
         out.push_str("declare const scripts: {\n");
         for s in scripts.iter().filter(|s| s.enabled) {
             out.push_str(&doc(&s.description, "  "));

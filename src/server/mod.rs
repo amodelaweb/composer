@@ -59,6 +59,7 @@ struct Run {
     code: String,
     script: Option<String>,
     client: Option<String>,
+    workspace: String,
     started: Instant,
     /// Called through `show`: the result goes to the view, not only to the model.
     view: bool,
@@ -166,7 +167,7 @@ impl Composer {
                     if !sent(notify("notifications/events/heartbeat", json!({"cursor": cursor.to_string()})).await) { break; }
                 }
                 got = live.recv() => match got {
-                    Ok(occ) if occ.name == name && occ.seq > cursor => {
+                    Ok(occ) if occ.key == name && occ.seq > cursor => {
                         cursor = occ.seq;
                         if !sent(notify("notifications/events/event", occ.wire(true)).await) { break; }
                     }
@@ -198,15 +199,19 @@ impl Composer {
         }
     }
 
+    fn scripts_in(&self, workspace: &str) -> PathBuf {
+        scripts::dir_for(&self.scripts_dir, workspace)
+    }
+
     /// Links into the admin page: the page does the work, behind its own sign-in.
-    fn connect_links(&self, add: Option<String>, server: Option<String>) -> Value {
+    fn connect_links(&self, workspace: &str, add: Option<String>, server: Option<String>) -> Value {
         if let Some(input) = add.map(|a| a.trim().to_string()).filter(|a| !a.is_empty()) {
             return json!({
                 "link": self.admin_link(&[("add", &input)]),
                 "next": "Open the link and sign in. The page detects the server, asks for a key or an OAuth sign-in, and then lists its tools to review and pin.",
             });
         }
-        let entries = self.registry.entries();
+        let entries = self.registry.entries_in(workspace);
         if let Some(name) = server {
             let Some(e) = entries.iter().find(|e| e.name == name || e.namespace == name) else {
                 let known: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
@@ -269,12 +274,23 @@ impl Composer {
         let (name, allowed) = script.unzip();
         let who = principal(&ctx);
         let may_approve = who.as_ref().is_some_and(|p| p.can("approve"));
+        let workspace = workspace(&ctx);
         let client = who.map(|p| p.name);
-        let (snippet, bridge) = (code.clone(), self.bridge(ask, allowed, may_approve, client.clone()));
+        let (snippet, bridge) = (code.clone(), self.bridge(&workspace, ask, allowed, may_approve, client.clone()));
         let launcher = self.launcher.clone();
         let handle = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge));
         self.drive(
-            Run { handle, questions, waiting: None, code, script: name, client, started: Instant::now(), view },
+            Run {
+                handle,
+                questions,
+                waiting: None,
+                code,
+                script: name,
+                client,
+                workspace,
+                started: Instant::now(),
+                view,
+            },
             channel,
         )
         .await
@@ -282,15 +298,16 @@ impl Composer {
 
     /// Runs saved script `name` with no one to ask: a trigger's run. Writes it makes go through
     /// the gate as always; those that need a human stay pending for `composer approve`.
-    pub async fn run_headless(&self, name: &str, args: Value, who: &str) -> Result<Value, String> {
-        let (code, allowed) = self.script_call(name, &args)?;
-        let bridge = self.bridge(None, Some(allowed), false, Some(who.to_string()));
+    pub async fn run_headless(&self, workspace: &str, name: &str, args: Value, who: &str) -> Result<Value, String> {
+        let (code, allowed) = self.script_call(workspace, name, &args)?;
+        let bridge = self.bridge(workspace, None, Some(allowed), false, Some(who.to_string()));
         let (launcher, snippet, started) = (self.launcher.clone(), code.clone(), Instant::now());
         let out = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge))
             .await
             .map_err(|e| format!("executor crashed: {e}"))?;
         let bytes = out.result.as_ref().map_or(0, |v| v.to_string().len());
         self.run_log.record(
+            workspace,
             &code,
             Some(name),
             Some(who),
@@ -308,8 +325,8 @@ impl Composer {
 
     /// The snippet that runs saved script `name` and the tools it may call, after checking its
     /// arguments and that the upstreams it was written against are what is connected now.
-    fn script_call(&self, name: &str, args: &Value) -> Result<(String, scripts::Allowed), String> {
-        let (all, _) = scripts::load(&self.scripts_dir);
+    fn script_call(&self, workspace: &str, name: &str, args: &Value) -> Result<(String, scripts::Allowed), String> {
+        let (all, _) = scripts::load(&self.scripts_in(workspace));
         let script = all.iter().find(|s| s.name == name).ok_or_else(|| {
             let names: Vec<&str> = all.iter().filter(|s| s.enabled).map(|s| s.name.as_str()).collect();
             format!(
@@ -321,7 +338,7 @@ impl Composer {
             return Err(format!("script {name} is disabled"));
         }
         script.check_args(args)?;
-        let allowed = script.preflight(&self.registry, &all).map_err(|e| e.join("; "))?;
+        let allowed = script.preflight(&self.registry, workspace, &all).map_err(|e| e.join("; "))?;
         Ok((script.invocation(args), allowed))
     }
 
@@ -330,6 +347,7 @@ impl Composer {
     /// Writes are offered for approval in chat only when the caller holds the approve scope.
     fn bridge(
         &self,
+        workspace: &str,
         ask: Option<Arc<AskFn>>,
         allowed: Option<scripts::Allowed>,
         may_approve: bool,
@@ -337,7 +355,7 @@ impl Composer {
     ) -> runtime::Bridge {
         let mut namespaces: Vec<(String, Vec<(String, String)>)> = self
             .registry
-            .entries()
+            .entries_in(workspace)
             .iter()
             .filter_map(|e| {
                 let tools = e.snapshot().ok()?;
@@ -348,6 +366,7 @@ impl Composer {
             })
             .collect();
         let (registry, handle) = (self.registry.clone(), tokio::runtime::Handle::current());
+        let ws = workspace.to_string();
         let (call_ask, host_approvals, run_log) =
             (ask.clone(), self.host_approvals && may_approve, self.run_log.clone());
         namespaces.push(("memory".into(), MEMORY_VERBS.iter().map(|v| (v.to_string(), v.to_string())).collect()));
@@ -368,7 +387,7 @@ impl Composer {
                 let out = (|| {
                     // Memory is the Composer's own store, not an upstream: no gate, no `uses`.
                     if ns == "memory" {
-                        return memory::call(store.as_ref(), tool, &args, &writer);
+                        return memory::call(store.as_ref(), &ws, tool, &args, &writer);
                     }
                     if allowed.as_ref().is_some_and(|a| !a.contains(&(ns.to_string(), tool.to_string()))) {
                         return Err(format!("denied: {ns}.{} is not in this script's uses", registry::js_name(tool)));
@@ -376,7 +395,8 @@ impl Composer {
                     // Wakes subscribed agents; the payload is checked against the event type.
                     if ns == "events" {
                         let name = args["name"].as_str().ok_or("events.emit: `name` must be a string")?;
-                        let emitted = bus.emit(name, args["data"].clone(), args["id"].as_str())?;
+                        let key = crate::auth::scoped(&ws, name);
+                        let emitted = bus.emit(&key, args["data"].clone(), args["id"].as_str())?;
                         return Ok(json!({"emitted": emitted}));
                     }
                     // A small model reads untrusted text; no upstream, no gate, but its own budget.
@@ -392,10 +412,10 @@ impl Composer {
                         model_usage = Some(usage);
                         return Ok(answer);
                     }
-                    let out = handle.block_on(registry.call(ns, tool, args.clone(), call_ask.clone()))?;
+                    let out = handle.block_on(registry.call(&ws, ns, tool, args.clone(), call_ask.clone()))?;
                     match (&call_ask, out.get("status").and_then(Value::as_str)) {
                         (Some(ask), Some("pending")) if host_approvals => {
-                            approve_in_chat(&registry, &handle, ask, ns, tool, &args, out)
+                            approve_in_chat(&registry, &handle, ask, &ws, ns, tool, &args, out)
                         }
                         _ => Ok(out),
                     }
@@ -414,6 +434,7 @@ impl Composer {
                 let bytes = out.as_ref().map_or(0, |v| v.to_string().len());
                 match model_usage {
                     Some(u) => run_log.record_model(
+                        &ws,
                         &format!("judge.{}.{tool}", u.model),
                         client.as_deref(),
                         outcome,
@@ -423,6 +444,7 @@ impl Composer {
                         u.output_tokens,
                     ),
                     None => run_log.record_call(
+                        &ws,
                         &format!("{ns}.{tool}"),
                         client.as_deref(),
                         outcome,
@@ -433,8 +455,8 @@ impl Composer {
                 out
             }),
             ask,
-            prelude: capabilities::prelude(&self.registry),
-            scripts: scripts::load(&self.scripts_dir)
+            prelude: capabilities::prelude(&self.registry, workspace),
+            scripts: scripts::load(&self.scripts_in(workspace))
                 .0
                 .into_iter()
                 .filter(|s| s.enabled)
@@ -460,10 +482,10 @@ impl Composer {
                     }
                     // Size of what reaches the model, after shaping.
                     let bytes = result.as_ref().map_or(0, |v| v.to_string().len());
-                    self.run_log.record(&run.code, run.script.as_deref(), run.client.as_deref(), run.started.elapsed(), error.is_none(), bytes, out.logs.len(), &out.calls);
+                    self.run_log.record(&run.workspace, &run.code, run.script.as_deref(), run.client.as_deref(), run.started.elapsed(), error.is_none(), bytes, out.logs.len(), &out.calls);
                     // An approvals view gets the live queue, so the human decides on current data.
                     if let Some(view) = result.as_mut().and_then(|r| r.get_mut("$view")).filter(|v| v["type"] == "approvals") {
-                        let queue: Vec<Value> = self.registry.approvals.list(Some("pending")).into_iter()
+                        let queue: Vec<Value> = self.registry.approvals.list(&run.workspace, Some("pending")).into_iter()
                             .map(|p| json!({"id": p.id, "tool": format!("{}.{}", p.namespace, registry::js_name(&p.tool)), "args": p.args, "reason": p.reason}))
                             .collect();
                         view["proposals"] = json!(queue);
@@ -495,10 +517,12 @@ impl Composer {
 }
 
 /// A write is pending: ask the human right here, then run or reject it.
+#[allow(clippy::too_many_arguments)]
 fn approve_in_chat(
     registry: &Arc<Registry>,
     handle: &tokio::runtime::Handle,
     ask: &Arc<AskFn>,
+    workspace: &str,
     ns: &str,
     tool: &str,
     args: &Value,
@@ -517,9 +541,9 @@ fn approve_in_chat(
     };
     let answer = ask(question);
     match (answer.action.as_str(), answer.content.as_ref().and_then(|c| c["decision"].as_str())) {
-        ("accept", Some("approve")) => handle.block_on(registry.approve(&id)),
+        ("accept", Some("approve")) => handle.block_on(registry.approve(workspace, &id)),
         ("accept", Some("reject")) => {
-            registry.approvals.reject(&id)?;
+            registry.approvals.reject(workspace, &id)?;
             Err(format!("{ns}.{tool} was rejected by the user"))
         }
         // Dismissed: the proposal stays pending for `composer approve`.
@@ -600,6 +624,11 @@ fn trim(list: &mut Value, excess: usize) -> usize {
         dropped += 1;
     }
     dropped
+}
+
+/// The caller's workspace; `default` without a caller (tests).
+fn workspace(ctx: &RequestContext<RoleServer>) -> String {
+    principal(ctx).map_or_else(|| crate::auth::DEFAULT_WORKSPACE.into(), |p| p.workspace)
 }
 
 /// The authenticated caller, set by the front door's middleware.
@@ -774,20 +803,23 @@ impl ServerHandler for Composer {
             return Err(ErrorData::new(ErrorCode(FORBIDDEN), e, None));
         }
         let p = request.params.clone().unwrap_or_default();
-        let name = p["name"].as_str().unwrap_or_default().to_string();
+        let ws = workspace(&ctx);
+        let plain = p["name"].as_str().unwrap_or_default().to_string();
+        // Another workspace's event types do not exist here.
+        let name = crate::auth::scoped(&ws, &plain);
         let known = |name: &str| {
             if self.bus.has(name) {
                 Ok(())
             } else {
                 Err(ErrorData::new(
                     ErrorCode(NOT_FOUND),
-                    format!("no event type {name}"),
+                    format!("no event type {plain}"),
                     Some(json!({"kind": "event"})),
                 ))
             }
         };
         match method {
-            "events/list" => Ok(CustomResult(json!({"events": self.bus.list()}))),
+            "events/list" => Ok(CustomResult(json!({"events": self.bus.list(&ws)}))),
             "events/poll" => {
                 known(&name)?;
                 let max = p["maxEvents"].as_u64().map(|m| m as usize);
@@ -835,7 +867,7 @@ impl ServerHandler for Composer {
             "connect" => can("search") || can("execute") || can("approve"),
             _ => true,
         });
-        let scripts = if can("execute") { scripts::load(&self.scripts_dir).0 } else { vec![] };
+        let scripts = if can("execute") { scripts::load(&self.scripts_in(&workspace(&ctx))).0 } else { vec![] };
         for s in scripts.into_iter().filter(|s| s.tool && s.enabled) {
             let schema = s.input_schema().as_object().cloned().unwrap_or_default();
             let description = format!("{} (saved script)", s.description.trim());
@@ -850,7 +882,10 @@ impl ServerHandler for Composer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let exposed = !Self::tool_router().has_route(&request.name)
-            && scripts::load(&self.scripts_dir).0.iter().any(|s| s.tool && s.enabled && s.name == request.name);
+            && scripts::load(&self.scripts_in(&workspace(&ctx)))
+                .0
+                .iter()
+                .any(|s| s.tool && s.enabled && s.name == request.name);
         if !exposed {
             return Self::tool_router().call(ToolCallContext::new(self, request, ctx)).await;
         }
@@ -859,7 +894,7 @@ impl ServerHandler for Composer {
         }
         let name = request.name.to_string();
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
-        Ok(match self.script_call(&name, &args) {
+        Ok(match self.script_call(&workspace(&ctx), &name, &args) {
             Ok((code, allowed)) => {
                 self.run_code(ctx, code, Some((name, allowed)), request.request_state, request.input_responses, false)
                     .await
@@ -904,7 +939,8 @@ impl Composer {
             return json!({"data": null, "errors": [{"message": e}]}).to_string();
         }
         // GraphQL response: {data, errors?}. Errors are returned to the agent, not raised.
-        serde_json::to_string(&self.catalog.execute(query).await).unwrap_or_else(|e| e.to_string())
+        let request = catalog::scoped(query, &self.scripts_dir, &workspace(&ctx));
+        serde_json::to_string(&self.catalog.execute(request).await).unwrap_or_else(|e| e.to_string())
     }
 
     #[tool(
@@ -915,8 +951,11 @@ impl Composer {
         ctx: RequestContext<RoleServer>,
         Parameters(ConnectArgs { add, server }): Parameters<ConnectArgs>,
     ) -> CallToolResponse {
-        let body =
-            if principal(&ctx).is_none() { json!({"error": "not signed in"}) } else { self.connect_links(add, server) };
+        let body = if principal(&ctx).is_none() {
+            json!({"error": "not signed in"})
+        } else {
+            self.connect_links(&workspace(&ctx), add, server)
+        };
         CallToolResponse::Complete(CallToolResult::structured(body))
     }
 
@@ -934,11 +973,11 @@ impl Composer {
             json!({"status": "failed", "error": "approvals in the chat client are off; use `composer approve`"})
         } else {
             match decision.as_str() {
-                "approve" => match self.registry.approve(&id).await {
+                "approve" => match self.registry.approve(&workspace(&ctx), &id).await {
                     Ok(v) => json!({"status": "done", "result": v}),
                     Err(e) => json!({"status": "failed", "error": e}),
                 },
-                "reject" => match self.registry.approvals.reject(&id) {
+                "reject" => match self.registry.approvals.reject(&workspace(&ctx), &id) {
                     Ok(()) => json!({"status": "rejected"}),
                     Err(e) => json!({"status": "failed", "error": e}),
                 },
@@ -990,10 +1029,12 @@ impl Composer {
         }
         let (code, script) = match (code, script) {
             (Some(code), None) => (code, None),
-            (None, Some(name)) => match self.script_call(&name, args.as_ref().unwrap_or(&Value::Null)) {
-                Ok((code, allowed)) => (code, Some((name, allowed))),
-                Err(e) => return failed(e),
-            },
+            (None, Some(name)) => {
+                match self.script_call(&workspace(&ctx), &name, args.as_ref().unwrap_or(&Value::Null)) {
+                    Ok((code, allowed)) => (code, Some((name, allowed))),
+                    Err(e) => return failed(e),
+                }
+            }
             // A retried call resumes by its state; its arguments are not run again.
             _ if state.is_some() => (String::new(), None),
             _ => return failed("give either `code` or `script`".into()),
@@ -1192,6 +1233,8 @@ mod wire {
     async fn server_as(scopes: &[&str]) -> (String, std::path::PathBuf) {
         let principal = crate::auth::Principal {
             name: "token:test".into(),
+            groups: Default::default(),
+            workspace: crate::auth::DEFAULT_WORKSPACE.into(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
         };
         let dir = std::env::temp_dir().join(format!("composer-wire-{}-{}", std::process::id(), rand_suffix()));
@@ -1229,13 +1272,25 @@ mod wire {
             std::fs::write(dir.join(name).join("manifest.yaml"), manifest).unwrap();
             std::fs::write(dir.join(name).join("mail.js"), adapter).unwrap();
         }
+        // A connection granted to the `research` workspace only.
+        std::fs::create_dir_all(dir.join("lab")).unwrap();
+        std::fs::write(
+            dir.join("lab/manifest.yaml"),
+            "name: lab\nworkspaces: [research]\nupstream:\n  cli:\n    - name: add\n      argv: [/bin/echo, '{\"logged\": \"{text}\"}']\n      params: { text: {} }\nrisk: { add: write-soft }\n",
+        )
+        .unwrap();
         let unpinned = Registry::read(&dir).unwrap();
         for entry in unpinned.entries() {
             let tools = entry.discover().await.unwrap();
             crate::registry::write_pins(&entry, &tools).unwrap();
         }
 
-        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::create_dir_all(dir.join("scripts/research")).unwrap();
+        std::fs::write(
+            dir.join("scripts/research/labnote.yaml"),
+            "name: labnote\ndescription: Logs a lab note.\ntool: true\nuses:\n  lab: { tools: [add] }\nparams:\n  text: {}\ncode: |\n  async ({ text }) => await lab.add({ text })\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.join("scripts/shout.yaml"),
             "name: shout\ndescription: Adds a note in capitals.\ntool: true\nparams:\n  text: {}\ncode: |\n  async ({ text }) => ({ shouted: text.toUpperCase() })\n",
@@ -1284,6 +1339,9 @@ mod wire {
         bus.set_types(vec![
             crate::events::EventType::new("mail.important", "Mail that needs a reply.", &json!({"subject": "string"}))
                 .unwrap(),
+            crate::events::EventType::new("lab.logged", "A lab note was logged.", &json!({"text": "string"}))
+                .unwrap()
+                .in_workspace("research"),
         ]);
         let mcp = StreamableHttpService::new(
             move || {
@@ -1307,9 +1365,12 @@ mod wire {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = axum::Router::new().nest_service("/mcp", mcp).layer(axum::middleware::from_fn(
+        // As the front door does: the workspace comes from the path.
+        let scoped = axum::Router::new().nest_service("/mcp", mcp);
+        let app = scoped.clone().nest("/w/{ws}", scoped).layer(axum::middleware::from_fn(
             move |mut req: axum::extract::Request, next: axum::middleware::Next| {
-                req.extensions_mut().insert(principal.clone());
+                let workspace = crate::auth::workspace_in_path(req.uri().path()).to_string();
+                req.extensions_mut().insert(crate::auth::Principal { workspace, ..principal.clone() });
                 next.run(req)
             },
         ));
@@ -1388,6 +1449,82 @@ mod wire {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn workspaces_keep_connections_scripts_memory_approvals_and_events_apart() {
+        use rmcp::model::{ClientRequest, CustomRequest, ServerResult};
+        let url = server().await;
+        let research_url = url.replace("/mcp", "/w/research/mcp");
+        let (home, _) = connect_with(url, ProtocolVersion::LATEST, true, false).await;
+        let (lab, _) = connect_with(research_url, ProtocolVersion::LATEST, true, false).await;
+
+        // Connections: each workspace sees only what is granted to it.
+        let seen = "() => [typeof notes, typeof lab]";
+        assert_eq!(execute(&home, seen).await["result"], json!(["object", "undefined"]));
+        assert_eq!(execute(&lab, seen).await["result"], json!(["undefined", "object"]));
+        let find = |c: &'static Client| async move {
+            let r = c
+                .call_tool(CallToolRequestParams::new("search").with_arguments(
+                    json!({"query": "{ find(query: \"lab note\") { name } }"}).as_object().unwrap().clone(),
+                ))
+                .await
+                .unwrap();
+            r.content[0].as_text().unwrap().text.clone()
+        };
+        let (home, lab): (&'static Client, &'static Client) = (Box::leak(Box::new(home)), Box::leak(Box::new(lab)));
+        assert!(!find(home).await.contains("lab."), "default must not find research's tools");
+        assert!(find(lab).await.contains("labnote"), "research finds its own script");
+
+        // Scripts: `labnote` is a tool in research only.
+        let names = |tools: Vec<rmcp::model::Tool>| tools.iter().map(|t| t.name.to_string()).collect::<Vec<_>>();
+        assert!(!names(home.list_all_tools().await.unwrap()).contains(&"labnote".to_string()));
+        assert!(names(lab.list_all_tools().await.unwrap()).contains(&"labnote".to_string()));
+
+        // Memory: the same namespace and key, two different values.
+        execute(home, r#"async () => memory.put({ ns: "notes", key: "k", value: "home" })"#).await;
+        execute(lab, r#"async () => memory.put({ ns: "notes", key: "k", value: "lab" })"#).await;
+        let get = r#"async () => memory.get({ ns: "notes", key: "k" })"#;
+        assert_eq!(execute(home, get).await["result"], "home");
+        assert_eq!(execute(lab, get).await["result"], "lab");
+
+        // Approvals: a write proposed in research is invisible to default and decided in research.
+        let pending = execute(lab, r#"async () => lab.add({ text: "hi" })"#).await;
+        let id = pending["result"]["proposalId"].as_str().expect("pending").to_string();
+        let decide = |c: &'static Client, id: String| async move {
+            c.call_tool(
+                CallToolRequestParams::new("decide_proposal")
+                    .with_arguments(json!({"id": id, "decision": "approve"}).as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap()
+        };
+        let queue = |c: &'static Client| async move {
+            call(c, "show", "() => ui.approvals()").await["result"]["$view"]["proposals"].clone()
+        };
+        assert_eq!(queue(home).await, json!([]));
+        assert_eq!(queue(lab).await[0]["id"], json!(id));
+        assert_eq!(decide(home, id.clone()).await["error"], format!("no proposal {id}"));
+        assert_eq!(decide(lab, id).await, json!({"status": "done", "result": {"logged": "hi"}}));
+
+        // Events: each workspace lists and polls only its own types.
+        let request = |c: &'static Client, method: &'static str, params: Value| async move {
+            match c.send_request(ClientRequest::CustomRequest(CustomRequest::new(method, Some(params)))).await {
+                Ok(ServerResult::CustomResult(r)) => Ok(r.0),
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let listed = |v: Value| v["events"].as_array().unwrap().iter().map(|e| e["name"].clone()).collect::<Vec<_>>();
+        assert_eq!(listed(request(home, "events/list", json!({})).await.unwrap()), [json!("mail.important")]);
+        assert_eq!(listed(request(lab, "events/list", json!({})).await.unwrap()), [json!("lab.logged")]);
+        assert!(request(home, "events/poll", json!({"name": "lab.logged", "cursor": "0"})).await.is_err());
+        execute(lab, r#"async () => events.emit({ name: "lab.logged", data: { text: "hi" } })"#).await;
+        let polled = request(lab, "events/poll", json!({"name": "lab.logged", "cursor": "0"})).await.unwrap();
+        assert_eq!(polled["events"][0]["name"], "lab.logged");
+        assert_eq!(polled["events"][0]["data"], json!({"text": "hi"}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn approvals_view_shows_the_live_queue_and_its_button_approves() {
         let url = server().await;
         let (apps, _) = connect(url.clone(), ProtocolVersion::LATEST, true).await;
@@ -1446,7 +1583,7 @@ mod wire {
         assert!(out["error"].as_str().unwrap().contains("unknown field type"), "{out}");
 
         // Metrics name the model and count its tokens.
-        let stats = crate::telemetry::stats(&log, 1);
+        let stats = crate::telemetry::stats(&log, 1, None);
         assert_eq!(stats["tools"]["judge.local.classify"]["modelTokens"]["input"], 50 * 5);
     }
 
@@ -1697,7 +1834,7 @@ mod wire {
         let out = execute(&client, r#"async () => await notes.add_note({ text: "x" })"#).await;
         assert_eq!(out["result"]["status"], "pending", "{out}");
         assert!(asked.lock().unwrap().is_empty());
-        assert_eq!(crate::telemetry::stats(&log, 1)["clients"]["token:test"]["count"], 1);
+        assert_eq!(crate::telemetry::stats(&log, 1, None)["clients"]["token:test"]["count"], 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1724,7 +1861,7 @@ mod wire {
         // Undeclared, every provider call is refused, and the fan-out reports all three accounts.
         assert_eq!(run("nosy", json!({})).await["result"], json!(3));
 
-        let s = crate::telemetry::stats(&log, 1);
+        let s = crate::telemetry::stats(&log, 1, None);
         assert_eq!(s["tools"]["notes.add_note"]["outcomes"], json!({"denied": 1, "pending": 1}));
         assert_eq!(s["scripts"]["addnote"]["count"], 1);
     }
@@ -1793,12 +1930,12 @@ mod wire {
             seen.lock().unwrap().push(q.message);
             crate::runtime::Answer { action: "accept".into(), content: Some(json!({"choice": "b"})) }
         });
-        let out = registry.call("vault", "guarded", json!({}), Some(ask)).await.unwrap();
+        let out = registry.call("default", "vault", "guarded", json!({}), Some(ask)).await.unwrap();
         assert_eq!(out, json!("Accept:{\"choice\":\"b\"}"));
         assert_eq!(*asked.lock().unwrap(), ["vault asks: Really read the vault?"]);
 
         // With nobody to ask, the upstream gets a decline instead of hanging.
-        let out = registry.call("vault", "guarded", json!({}), None).await.unwrap();
+        let out = registry.call("default", "vault", "guarded", json!({}), None).await.unwrap();
         assert_eq!(out, json!("Decline:null"));
     }
 

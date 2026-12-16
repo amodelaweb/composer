@@ -45,6 +45,9 @@ impl Status {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proposal {
     pub id: String,
+    /// The workspace whose run proposed it; only its approvers see and decide it.
+    #[serde(default = "default_workspace")]
+    pub workspace: String,
     pub namespace: String,
     pub tool: String,
     pub args: Value,
@@ -54,6 +57,10 @@ pub struct Proposal {
     pub error: Option<String>,
     /// Unix milliseconds.
     pub created_at: u64,
+}
+
+fn default_workspace() -> String {
+    crate::auth::DEFAULT_WORKSPACE.into()
 }
 
 /// Proposals in memory, written through to the store when there is one, so they survive a
@@ -88,9 +95,10 @@ impl Approvals {
         }
     }
 
-    pub fn propose(&self, namespace: &str, tool: &str, args: Value, reason: String) -> Proposal {
+    pub fn propose(&self, workspace: &str, namespace: &str, tool: &str, args: Value, reason: String) -> Proposal {
         let p = Proposal {
             id: random_id(),
+            workspace: workspace.into(),
             namespace: namespace.into(),
             tool: tool.into(),
             args,
@@ -105,10 +113,10 @@ impl Approvals {
         p
     }
 
-    /// Moves a pending, unexpired proposal to running and hands it out. Single use.
-    pub fn start(&self, id: &str) -> Result<Proposal, String> {
+    /// Moves a pending, unexpired proposal of `workspace` to running and hands it out. Single use.
+    pub fn start(&self, workspace: &str, id: &str) -> Result<Proposal, String> {
         let mut all = self.proposals.lock().expect("approvals lock");
-        let p = all.get_mut(id).ok_or_else(|| format!("no proposal {id}"))?;
+        let p = all.get_mut(id).filter(|p| p.workspace == workspace).ok_or_else(|| format!("no proposal {id}"))?;
         expire(p);
         if p.status != Status::Pending {
             return Err(format!("proposal {id} is {}", p.status.as_str()));
@@ -128,9 +136,9 @@ impl Approvals {
         }
     }
 
-    pub fn reject(&self, id: &str) -> Result<(), String> {
+    pub fn reject(&self, workspace: &str, id: &str) -> Result<(), String> {
         let mut all = self.proposals.lock().expect("approvals lock");
-        let p = all.get_mut(id).ok_or_else(|| format!("no proposal {id}"))?;
+        let p = all.get_mut(id).filter(|p| p.workspace == workspace).ok_or_else(|| format!("no proposal {id}"))?;
         expire(p);
         if p.status != Status::Pending {
             return Err(format!("proposal {id} is {}", p.status.as_str()));
@@ -140,19 +148,22 @@ impl Approvals {
         Ok(())
     }
 
-    /// Newest first, optionally filtered by status.
-    pub fn list(&self, status: Option<&str>) -> Vec<Proposal> {
+    /// Proposals of `workspace`, newest first, optionally filtered by status.
+    pub fn list(&self, workspace: &str, status: Option<&str>) -> Vec<Proposal> {
         let mut all = self.proposals.lock().expect("approvals lock");
         all.values_mut().for_each(expire);
-        let mut out: Vec<Proposal> =
-            all.values().filter(|p| status.is_none_or(|s| p.status.as_str() == s)).cloned().collect();
+        let mut out: Vec<Proposal> = all
+            .values()
+            .filter(|p| p.workspace == workspace && status.is_none_or(|s| p.status.as_str() == s))
+            .cloned()
+            .collect();
         out.sort_by_key(|p| std::cmp::Reverse(p.created_at));
         out
     }
 
-    pub fn get(&self, id: &str) -> Option<Proposal> {
+    pub fn get(&self, workspace: &str, id: &str) -> Option<Proposal> {
         let mut all = self.proposals.lock().expect("approvals lock");
-        let p = all.get_mut(id)?;
+        let p = all.get_mut(id).filter(|p| p.workspace == workspace)?;
         expire(p);
         Some(p.clone())
     }
@@ -216,40 +227,47 @@ mod tests {
     #[test]
     fn approval_is_single_use_and_rejection_is_final() {
         let a = Approvals::default();
-        let p = a.propose("gmail", "reply", json!({"to": "x"}), "needs approval".into());
-        let started = a.start(&p.id).unwrap();
+        let p = a.propose("default", "gmail", "reply", json!({"to": "x"}), "needs approval".into());
+        let started = a.start("default", &p.id).unwrap();
         assert_eq!(started.args, json!({"to": "x"}));
-        assert!(a.start(&p.id).unwrap_err().contains("running"));
+        assert!(a.start("default", &p.id).unwrap_err().contains("running"));
         a.finish(&p.id, &Ok(json!({"id": "m1"})));
-        assert_eq!(a.get(&p.id).unwrap().status, Status::Done);
-        assert!(a.reject(&p.id).is_err());
+        assert_eq!(a.get("default", &p.id).unwrap().status, Status::Done);
+        assert!(a.reject("default", &p.id).is_err());
 
-        let q = a.propose("gmail", "reply", json!({}), "r".into());
-        a.reject(&q.id).unwrap();
-        assert!(a.start(&q.id).unwrap_err().contains("rejected"));
-        assert_eq!(a.list(Some("rejected")).len(), 1);
+        let q = a.propose("default", "gmail", "reply", json!({}), "r".into());
+        a.reject("default", &q.id).unwrap();
+        assert!(a.start("default", &q.id).unwrap_err().contains("rejected"));
+        assert_eq!(a.list("default", Some("rejected")).len(), 1);
+        // Another workspace sees none of them and cannot decide them.
+        assert!(a.list("research", None).is_empty());
+        let r = a.propose("research", "gmail", "reply", json!({}), "r".into());
+        assert!(a.get("default", &r.id).is_none());
+        assert_eq!(a.start("default", &r.id).unwrap_err(), format!("no proposal {}", r.id));
+        assert!(a.reject("default", &r.id).is_err());
+        assert!(a.start("research", &r.id).is_ok());
     }
 
     #[test]
     fn stale_proposals_expire() {
         let a = Approvals::default();
-        let p = a.propose("gmail", "reply", json!({}), "r".into());
+        let p = a.propose("default", "gmail", "reply", json!({}), "r".into());
         a.proposals.lock().unwrap().get_mut(&p.id).unwrap().created_at -= 25 * 3600 * 1000;
-        assert!(a.start(&p.id).unwrap_err().contains("expired"));
+        assert!(a.start("default", &p.id).unwrap_err().contains("expired"));
     }
 
     #[test]
     fn proposals_survive_a_restart_and_interrupted_ones_fail() {
         let store = memory::open("memory").unwrap();
         let a = Approvals::with_store(store.clone()).unwrap();
-        let waiting = a.propose("gmail", "reply", json!({"to": "dean"}), "needs approval".into());
-        let running = a.propose("todoist", "add-tasks", json!({}), "r".into());
-        a.start(&running.id).unwrap();
+        let waiting = a.propose("default", "gmail", "reply", json!({"to": "dean"}), "needs approval".into());
+        let running = a.propose("default", "todoist", "add-tasks", json!({}), "r".into());
+        a.start("default", &running.id).unwrap();
 
         let b = Approvals::with_store(store).unwrap();
-        assert_eq!(b.get(&waiting.id).unwrap().status, Status::Pending);
-        assert_eq!(b.start(&waiting.id).unwrap().args, json!({"to": "dean"}));
-        let interrupted = b.get(&running.id).unwrap();
+        assert_eq!(b.get("default", &waiting.id).unwrap().status, Status::Pending);
+        assert_eq!(b.start("default", &waiting.id).unwrap().args, json!({"to": "dean"}));
+        let interrupted = b.get("default", &running.id).unwrap();
         assert_eq!(interrupted.status, Status::Failed);
         assert!(interrupted.error.unwrap().contains("restart"));
     }
