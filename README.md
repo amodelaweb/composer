@@ -343,10 +343,15 @@ Membership is checked on every request, so a change applies at once.
   is denied until it is pinned again (`composer pin` or the admin page).
 - **Risk and autonomy.** Every tool has a class (`read`, `write-soft`, `write-hard`).
   Reads run; writes wait for approval unless the manifest says `auto` (capped per hour)
-  or `auto_when` an argument is on an allowlist; `deny` never runs.
+  or `auto_when` an argument is on an allowlist; `deny` never runs. Per server,
+  `defaults: { write-soft: auto }` lets every write-soft tool run while deletes
+  (write-hard) still ask.
 - **Approvals.** A held write returns `{status: "pending", proposalId}`. Approve it with
   `composer approve <id>`, in the chat (`COMPOSER_HOST_APPROVALS=1`), or in the
-  `ui.approvals()` view. Approving runs the stored arguments exactly once.
+  `ui.approvals()` view. Approving runs the stored arguments exactly once. In the chat and
+  the view you can also *always allow* the tool, or every write-soft tool of that
+  server, in this workspace from then on. `composer grants` lists those and
+  `composer revoke <id>` takes one back; a manifest `deny` still wins over any of them.
 
 ## Metrics
 

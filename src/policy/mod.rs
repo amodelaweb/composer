@@ -1,6 +1,7 @@
 //! Policy gate: every upstream call is decided here before it leaves the Composer.
 
 pub mod approvals;
+pub mod grants;
 
 use std::collections::BTreeMap;
 
