@@ -2,8 +2,9 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -20,6 +21,8 @@ const STACK_LIMIT: usize = 1024 * 1024;
 /// those waits have their own limits.
 const WALL_TIME: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 const MAX_CALLS: usize = 50;
+/// Upstream calls one run keeps in flight; more wait their turn. `Promise.all` overlaps up to this many.
+const MAX_PARALLEL: usize = 8;
 const MAX_QUESTIONS: usize = 10;
 const MAX_LOG_LINES: usize = 100;
 const MAX_LOG_LINE: usize = 1000;
@@ -36,6 +39,7 @@ pub struct RunResult {
 }
 
 /// Host side of the sandbox: `call(namespace, tool, args)` runs on the host, behind the policy gate.
+/// Calls of one run may overlap, each on its own thread.
 pub type CallFn = dyn Fn(&str, &str, serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync;
 
 /// A question for the human: an elicitation form (flat object schema of primitives).
@@ -124,10 +128,25 @@ fn eval(
 
     ctx.with(|ctx| {
         install_console(&ctx, logs).map_err(|e| e.to_string())?;
-        install_host(&ctx, bridge, calls, deadline).map_err(|e| describe(&ctx, e))?;
+        let pump = install_host(&ctx, bridge, calls, deadline.clone()).map_err(|e| describe(&ctx, e))?;
         // The snippet is a function expression, e.g. `async () => { ... }`.
         let src = format!("Promise.resolve(({}\n)())", code.trim().trim_end_matches(';'));
-        let value = ctx.eval::<Promise, _>(src).and_then(|p| p.finish::<Value>()).map_err(|e| describe(&ctx, e))?;
+        let settled = ctx.eval::<Promise, _>(src).and_then(|p| {
+            loop {
+                match p.finish::<Value>() {
+                    // Waiting on upstream calls is off the JavaScript clock.
+                    Err(rquickjs::Error::WouldBlock) => match off_the_clock(&deadline, || pump.settle_next(&ctx)) {
+                        Ok(true) => continue,
+                        Ok(false) => break Err(rquickjs::Error::WouldBlock),
+                        Err(e) => break Err(e),
+                    },
+                    other => break other,
+                }
+            }
+        });
+        // Resolvers of calls still in flight would outlive the context.
+        pump.clear();
+        let value = settled.map_err(|e| describe(&ctx, e))?;
         let json = ctx
             .json_stringify(value)
             .map_err(|e| describe(&ctx, e))?
@@ -139,6 +158,76 @@ fn eval(
             None => Ok(serde_json::Value::Null), // undefined
         }
     })
+}
+
+type Settled = (u64, Result<serde_json::Value, String>);
+
+/// Upstream calls of one run: each runs on its own thread, at most `MAX_PARALLEL` at once, and
+/// settles its promise when the JavaScript side next waits.
+struct Pump<'js> {
+    call: Arc<CallFn>,
+    state: RefCell<PumpState<'js>>,
+    tx: mpsc::Sender<Settled>,
+    rx: mpsc::Receiver<Settled>,
+}
+
+#[derive(Default)]
+struct PumpState<'js> {
+    next: u64,
+    running: usize,
+    queued: VecDeque<(u64, String, String, serde_json::Value)>,
+    waiting: HashMap<u64, (Function<'js>, Function<'js>)>,
+}
+
+impl<'js> Pump<'js> {
+    fn submit(&self, ns: String, tool: String, args: serde_json::Value, settle: (Function<'js>, Function<'js>)) {
+        let mut s = self.state.borrow_mut();
+        let id = s.next;
+        s.next += 1;
+        s.waiting.insert(id, settle);
+        s.queued.push_back((id, ns, tool, args));
+        drop(s);
+        self.start();
+    }
+
+    fn start(&self) {
+        let mut s = self.state.borrow_mut();
+        while s.running < MAX_PARALLEL {
+            let Some((id, ns, tool, args)) = s.queued.pop_front() else { break };
+            s.running += 1;
+            let (call, tx) = (self.call.clone(), self.tx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send((id, call(&ns, &tool, args)));
+            });
+        }
+    }
+
+    /// Blocks until a call returns and settles its promise; false when none is in flight.
+    fn settle_next(&self, ctx: &Ctx<'js>) -> rquickjs::Result<bool> {
+        if self.state.borrow().running == 0 {
+            return Ok(false);
+        }
+        let Ok((id, out)) = self.rx.recv() else { return Ok(false) };
+        let settle = {
+            let mut s = self.state.borrow_mut();
+            s.running -= 1;
+            s.waiting.remove(&id)
+        };
+        self.start();
+        if let Some((resolve, reject)) = settle {
+            match out {
+                Ok(v) => resolve.call::<_, ()>((ctx.json_parse(v.to_string())?,))?,
+                Err(msg) => reject.call::<_, ()>((Exception::from_message(ctx.clone(), &msg)?,))?,
+            }
+        }
+        Ok(true)
+    }
+
+    fn clear(&self) {
+        let mut s = self.state.borrow_mut();
+        s.waiting.clear();
+        s.queued.clear();
+    }
 }
 
 fn install_console<'js>(ctx: &Ctx<'js>, logs: Rc<RefCell<Vec<String>>>) -> rquickjs::Result<()> {
@@ -183,12 +272,13 @@ fn install_host<'js>(
     bridge: &Bridge,
     calls: Rc<RefCell<Vec<String>>>,
     deadline: Rc<Cell<Instant>>,
-) -> rquickjs::Result<()> {
-    let call = bridge.call.clone();
-    let call_clock = deadline.clone();
+) -> rquickjs::Result<Rc<Pump<'js>>> {
+    let (tx, rx) = mpsc::channel();
+    let pump = Rc::new(Pump { call: bridge.call.clone(), state: RefCell::default(), tx, rx });
+    let submit = pump.clone();
     let host_call = Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, ns: String, tool: String, args: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        move |ctx: Ctx<'js>, ns: String, tool: String, args: Opt<Value<'js>>| -> rquickjs::Result<Promise<'js>> {
             let mut made = calls.borrow_mut();
             if made.len() >= MAX_CALLS {
                 return Err(Exception::throw_message(&ctx, &format!("call budget of {MAX_CALLS} per run exhausted")));
@@ -196,10 +286,9 @@ fn install_host<'js>(
             made.push(format!("{ns}.{tool}"));
             drop(made);
             let json = to_json(&ctx, args.0)?;
-            match off_the_clock(&call_clock, || call(&ns, &tool, json)) {
-                Ok(v) => ctx.json_parse(v.to_string()),
-                Err(msg) => Err(Exception::throw_message(&ctx, &msg)),
-            }
+            let (promise, resolve, reject) = ctx.promise()?;
+            submit.submit(ns, tool, json, (resolve, reject));
+            Ok(promise)
         },
     )?;
 
@@ -256,7 +345,7 @@ fn install_host<'js>(
     if !bridge.prelude.is_empty() {
         ctx.eval::<(), _>(bridge.prelude.clone())?;
     }
-    Ok(())
+    Ok(pump)
 }
 
 /// `ui.*` builds elicitation forms; each resolves to null when the human declines, cancels or cannot be asked.
@@ -458,6 +547,26 @@ mod tests {
     fn without_a_host_questions_resolve_to_null() {
         let r = run(r#"async () => [await ui.choose("x", ["a"]), await ui.confirm("y")]"#, &Bridge::none());
         assert_eq!(r.result, Some(json!([null, false])));
+    }
+
+    #[test]
+    fn independent_calls_overlap_and_settle_in_order() {
+        let mut b = Bridge::none();
+        b.namespaces = vec![("slow".into(), vec![("echo".into(), "echo".into())])];
+        b.call = Arc::new(|_, _, args| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if args["n"] == 3 { Err("three failed".into()) } else { Ok(args["n"].clone()) }
+        });
+        let started = std::time::Instant::now();
+        // Ten calls, eight at a time: two waves of 300 ms, not ten.
+        let r = run(
+            r#"async () => Promise.all([...Array(10).keys()].map(n => slow.echo({ n }).catch(e => e.message)))"#,
+            &b,
+        );
+        let took = started.elapsed();
+        assert_eq!(r.result, Some(json!([0, 1, 2, "three failed", 4, 5, 6, 7, 8, 9])), "{:?}", r.error);
+        assert!(took.as_millis() >= 600 && took.as_millis() < 1500, "took {took:?}");
+        assert_eq!(r.calls.len(), 10);
     }
 
     #[test]

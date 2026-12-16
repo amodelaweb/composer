@@ -158,17 +158,26 @@ impl Approvals {
     }
 
     /// Auto writes by this key in the last hour.
-    pub fn recent_auto(&self, key: &str) -> usize {
+    /// Counts one auto write of `key` against the hourly cap before it runs, and returns how
+    /// many came before it in the last hour. Overlapping calls each see the others.
+    pub fn reserve_auto(&self, key: &str) -> (usize, Instant) {
         let mut all = self.auto_writes.lock().expect("rate lock");
         let q = all.entry(key.to_string()).or_default();
         while q.front().is_some_and(|t| t.elapsed() > HOUR) {
             q.pop_front();
         }
-        q.len()
+        let (before, at) = (q.len(), Instant::now());
+        q.push_back(at);
+        (before, at)
     }
 
-    pub fn record_auto(&self, key: &str) {
-        self.auto_writes.lock().expect("rate lock").entry(key.to_string()).or_default().push_back(Instant::now());
+    /// Takes back a reservation whose write did not happen (failed, refused or held for approval).
+    pub fn release_auto(&self, key: &str, at: Instant) {
+        if let Some(q) = self.auto_writes.lock().expect("rate lock").get_mut(key)
+            && let Some(i) = q.iter().position(|t| *t == at)
+        {
+            q.remove(i);
+        }
     }
 }
 
@@ -248,9 +257,12 @@ mod tests {
     #[test]
     fn auto_write_counter_counts_per_key() {
         let a = Approvals::default();
-        a.record_auto("gmail.trash_message");
-        a.record_auto("gmail.trash_message");
-        assert_eq!(a.recent_auto("gmail.trash_message"), 2);
-        assert_eq!(a.recent_auto("gmail.reply"), 0);
+        assert_eq!(a.reserve_auto("gmail.trash_message").0, 0);
+        let (before, second) = a.reserve_auto("gmail.trash_message");
+        assert_eq!(before, 1);
+        assert_eq!(a.reserve_auto("gmail.reply").0, 0);
+        // A write that did not happen gives its place back.
+        a.release_auto("gmail.trash_message", second);
+        assert_eq!(a.reserve_auto("gmail.trash_message").0, 1);
     }
 }
