@@ -55,6 +55,12 @@ pub struct Script {
     /// Seconds of JavaScript each run may take; left out, the deployment default.
     #[serde(default)]
     pub timeout: Option<u64>,
+    /// JSON Schema of its argument, for arguments `params` cannot describe (arrays of objects,
+    /// nested objects). Give `params` or `input`, not both.
+    pub input: Option<Value>,
+    /// JSON Schema of what it returns. Callers see it as a TypeScript type, and every run's
+    /// result is checked against it, so scripts compose: one's output is another's input.
+    pub output: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -184,6 +190,12 @@ fn admit(scripts: &mut Vec<Script>, errors: &mut Vec<String>, label: &str, parse
     match parsed {
         Ok(s) if !valid_name(&s.name) => errors.push(format!("{label}: name {:?} must be a JS identifier", s.name)),
         Ok(s) if RESERVED.contains(&s.name.as_str()) => errors.push(format!("{label}: name {:?} is reserved", s.name)),
+        Ok(s) if s.input.is_some() && !s.params.is_empty() => {
+            errors.push(format!("{label}: give params or input, not both"))
+        }
+        Ok(s) if [&s.input, &s.output].into_iter().flatten().any(|v| !v.is_object()) => {
+            errors.push(format!("{label}: input and output must be JSON Schema objects"))
+        }
         Ok(s) if scripts.iter().any(|o| o.name == s.name) => {
             errors.push(format!("{label}: duplicate name {:?}", s.name))
         }
@@ -306,6 +318,9 @@ impl Script {
     }
 
     pub fn input_schema(&self) -> Value {
+        if let Some(input) = &self.input {
+            return input.clone();
+        }
         let props: Map<String, Value> = self
             .params
             .iter()
@@ -321,11 +336,20 @@ impl Script {
             })
             .collect();
         let required: Vec<&String> = self.params.iter().filter(|(_, p)| !p.optional).map(|(k, _)| k).collect();
-        json!({"type": "object", "properties": props, "required": required})
+        json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
+    }
+
+    /// What it returns as a TypeScript type; `any` when it declares no output.
+    pub fn output_type(&self) -> String {
+        self.output.as_ref().map_or("any".into(), |o| crate::dts::ts(o, 1))
     }
 
     /// Arguments must match the declared parameters: types, required, choices, nothing extra.
     pub fn check_args(&self, args: &Value) -> Result<(), String> {
+        if let Some(input) = &self.input {
+            let args = if args.is_null() { &json!({}) } else { args };
+            return crate::registry::args::conforms(input, args).map_err(|e| format!("{}: {e}", self.name));
+        }
         let empty = Map::new();
         let obj = match args {
             Value::Object(o) => o,
@@ -436,5 +460,28 @@ mod tests {
         assert!(s.check_args(&json!({"domain": "a", "kind": "party"})).unwrap_err().contains("one of exam, grades"));
         assert!(s.check_args(&json!({"domain": "a", "x": 1})).unwrap_err().contains("unknown argument x"));
         assert_eq!(s.input_schema()["required"], json!(["domain"]));
+    }
+
+    #[test]
+    fn scripts_declare_their_input_and_output_types() {
+        let d = dir(&[
+            (
+                "ranked.yaml",
+                "name: ranked\ncode: 'async ({ ids }) => ids.map((id, i) => ({ id, rank: i }))'\n\
+                 input: {type: object, properties: {ids: {type: array, items: {type: string}}}, required: [ids]}\n\
+                 output: {type: array, items: {type: object, properties: {id: {type: string}, rank: {type: integer}}, required: [id, rank]}}\n",
+            ),
+            ("both.yaml", "name: both\ncode: '() => 1'\nparams: {n: {type: integer}}\ninput: {type: object}\n"),
+            ("loose.yaml", "name: loose\ncode: '() => 1'\noutput: number\n"),
+        ]);
+        let (scripts, errors) = load(&d);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().any(|e| e.starts_with("both.yaml: give params or input")));
+        assert!(errors.iter().any(|e| e.starts_with("loose.yaml: input and output must be JSON Schema")));
+        let s = &scripts[0];
+        assert_eq!(s.output_type(), "Array<{ id: string; rank: number }>");
+        assert_eq!(s.check_args(&json!({"ids": ["a"]})), Ok(()));
+        assert_eq!(s.check_args(&json!({"ids": [1]})).unwrap_err(), "ranked: ids[0] must be string, not number");
+        assert_eq!(s.input_schema()["required"], json!(["ids"]));
     }
 }

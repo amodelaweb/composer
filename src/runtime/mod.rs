@@ -143,13 +143,23 @@ pub type CallFn = dyn Fn(&str, &str, serde_json::Value) -> Result<serde_json::Va
 /// Questions for the human, shared with extensions.
 pub use composer_sdk::{Answer, AskFn, Question};
 
+/// A saved script as the sandbox runs it. Its argument and its result are checked against
+/// `input` and `output` on every call, also when another script calls it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScriptCode {
+    pub name: String,
+    pub code: String,
+    pub input: Option<serde_json::Value>,
+    pub output: Option<serde_json::Value>,
+}
+
 pub struct Bridge {
     /// namespace -> [(property name in JS, upstream tool name)]
     pub namespaces: Vec<(String, Vec<(String, String)>)>,
     pub call: Arc<CallFn>,
     pub ask: Option<Arc<AskFn>>,
-    /// Saved scripts as (name, code), callable as `scripts.<name>(args)`.
-    pub scripts: Vec<(String, String)>,
+    /// Saved scripts, callable as `scripts.<name>(args)`.
+    pub scripts: Vec<ScriptCode>,
     /// JavaScript run after the namespaces exist (capability objects such as `mail`).
     pub prelude: String,
     pub limits: Limits,
@@ -425,8 +435,17 @@ fn install_host<'js>(
         },
     )?;
 
+    // Checks a value against a JSON Schema: null when it fits, else where it does not.
+    let host_conforms = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, schema: Value<'js>, value: Opt<Value<'js>>| -> rquickjs::Result<Option<String>> {
+            let (schema, value) = (to_json(&ctx, Some(schema))?, to_json(&ctx, value.0)?);
+            Ok(crate::registry::args::conforms(&schema, &value).err())
+        },
+    )?;
+
     let q = |s: &str| serde_json::Value::String(s.to_string()).to_string();
-    let mut prelude = String::from("((call, ask) => {\n");
+    let mut prelude = String::from("((call, ask, conforms) => {\n");
     for (ns, tools) in &bridge.namespaces {
         let props: Vec<String> = tools
             .iter()
@@ -439,17 +458,36 @@ fn install_host<'js>(
     let scripts: Vec<String> = bridge
         .scripts
         .iter()
-        .map(|(name, code)| format!("[{}, {}]", q(name), q(code.trim().trim_end_matches(';'))))
+        .map(|s| {
+            let schema = |v: &Option<serde_json::Value>| v.as_ref().map_or("null".into(), serde_json::Value::to_string);
+            format!(
+                "[{}, {}, {}, {}]",
+                q(&s.name),
+                q(s.code.trim().trim_end_matches(';')),
+                schema(&s.input),
+                schema(&s.output)
+            )
+        })
         .collect();
     prelude.push_str(&format!(
-        "globalThis.scripts = Object.freeze(Object.fromEntries([{}].map(([name, code]) => {{\n\
-           try {{ const fn = (0, eval)(\"(\" + code + \"\\n)\"); return [name, async (args) => fn(args || {{}})]; }}\n\
+        "globalThis.scripts = Object.freeze(Object.fromEntries([{}].map(([name, code, input, output]) => {{\n\
+           let fn;\n\
+           try {{ fn = (0, eval)(\"(\" + code + \"\\n)\"); }}\n\
            catch (e) {{ return [name, async () => {{ throw new Error(\"script \" + name + \" does not compile: \" + e.message); }}]; }}\n\
+           return [name, async (args) => {{\n\
+             args = args || {{}};\n\
+             const bad = input && conforms(input, args);\n\
+             if (bad) throw new Error(name + \": \" + bad);\n\
+             const out = await fn(args);\n\
+             const wrong = output && conforms(output, out);\n\
+             if (wrong) throw new Error(\"script \" + name + \" returned what its output type does not allow: \" + wrong);\n\
+             return out;\n\
+           }}];\n\
          }})));\n",
         scripts.join(", ")
     ));
     prelude.push_str("})");
-    ctx.eval::<Function, _>(prelude)?.call::<_, ()>((host_call, host_ask))?;
+    ctx.eval::<Function, _>(prelude)?.call::<_, ()>((host_call, host_ask, host_conforms))?;
     if !bridge.prelude.is_empty() {
         ctx.eval::<(), _>(bridge.prelude.clone())?;
     }
@@ -540,7 +578,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Answer, Bridge, Limits, Question, run};
+    use super::{Answer, Bridge, Limits, Question, ScriptCode, run};
 
     fn fake() -> Bridge {
         Bridge {
@@ -554,8 +592,22 @@ mod tests {
             }),
             ask: None,
             scripts: vec![
-                ("twice".into(), "async ({ n }) => (await todoist.findTasks({ n })).got.n * 2".into()),
-                ("broken".into(), "async () => {".into()),
+                ScriptCode {
+                    name: "twice".into(),
+                    code: "async ({ n }) => (await todoist.findTasks({ n })).got.n * 2".into(),
+                    ..Default::default()
+                },
+                ScriptCode { name: "broken".into(), code: "async () => {".into(), ..Default::default() },
+                ScriptCode {
+                    name: "typed".into(),
+                    code: "async ({ n }) => n > 0 ? { ok: true, n } : { ok: \"no\" }".into(),
+                    input: Some(
+                        json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"], "additionalProperties": false}),
+                    ),
+                    output: Some(
+                        json!({"type": "object", "properties": {"ok": {"type": "boolean"}, "n": {"type": "integer"}}, "required": ["ok"]}),
+                    ),
+                },
             ],
             prelude: String::new(),
             limits: Limits::default(),
@@ -579,6 +631,28 @@ mod tests {
         let out = r.result.unwrap();
         assert_eq!(out[0], json!(42));
         assert!(out[1].as_str().unwrap().starts_with("script broken does not compile"), "{out}");
+    }
+
+    #[test]
+    fn script_arguments_and_results_are_checked_against_their_types() {
+        let r = run(
+            r#"async () => {
+                const err = (p) => p.then(() => "no error", e => e.message);
+                return [await scripts.typed({ n: 2 }), await err(scripts.typed({ n: "2" })), await err(scripts.typed({ n: 1, m: 2 })), await err(scripts.typed({ n: 0 }))];
+            }"#,
+            &fake(),
+        );
+        assert_eq!(
+            r.result,
+            Some(json!([
+                {"ok": true, "n": 2},
+                "typed: n must be integer, not string",
+                "typed: unknown field m (did you mean n?)",
+                "script typed returned what its output type does not allow: ok must be boolean, not string"
+            ])),
+            "{:?}",
+            r.error
+        );
     }
 
     #[test]

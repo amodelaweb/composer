@@ -65,6 +65,9 @@ fn check(s: &Script, all: &[Script], registry: &Registry, ws: &str) -> Vec<Probl
     if s.description.trim().is_empty() {
         out.push(warning("no description; the agent finds scripts by it"));
     }
+    if s.output.is_none() {
+        out.push(warning("no output type; callers get `any` and its result is not checked"));
+    }
     for (name, p) in &s.params {
         if !["string", "integer", "number", "boolean", "array", "object"].contains(&p.ty.as_str()) {
             out.push(error(format!("param {name} has unknown type {}", p.ty)));
@@ -255,9 +258,10 @@ fn mentions(code: &str, word: &str) -> bool {
 /// Typechecks the script against the generated declarations with the TypeScript compiler,
 /// the way Code Mode gives models a typed API. Needs `npx`; skipped with a warning otherwise.
 fn typecheck(s: &Script, all: &[Script], registry: &Registry, ws: &str) -> Vec<Problem> {
-    let params = dts::ts(&s.input_schema(), 1);
+    // The code must take what `input` declares and return what `output` declares.
+    let (params, output) = (dts::ts(&s.input_schema(), 1), s.output_type());
     let source = format!(
-        "/** @type {{(args: {params}) => unknown}} */ const __script = (\n{}\n);\nexport {{}};\n",
+        "/** @type {{(args: {params}) => {output} | Promise<{output}>}} */ const __script = (\n{}\n);\nexport {{}};\n",
         s.code.trim().trim_end_matches(';')
     );
     tsc(&format!("script-{}", s.name), registry, ws, all, &source)

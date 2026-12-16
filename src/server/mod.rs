@@ -500,7 +500,12 @@ impl Composer {
                 .0
                 .into_iter()
                 .filter(|s| s.enabled)
-                .map(|s| (s.name, s.code))
+                .map(|s| runtime::ScriptCode {
+                    input: Some(s.input_schema()),
+                    output: s.output.clone(),
+                    name: s.name,
+                    code: s.code,
+                })
                 .collect(),
         }
     }
@@ -910,6 +915,14 @@ pub struct SaveScriptArgs {
     /// Its arguments: name → `{type: string|integer|number|boolean, description?, optional?, enum?}`.
     #[serde(default)]
     pub params: BTreeMap<String, Value>,
+    /// Instead of `params`: a JSON Schema of its one object argument, for nested arguments such
+    /// as `{type: "object", properties: {ids: {type: "array", items: {type: "string"}}}}`.
+    pub input: Option<Value>,
+    /// JSON Schema of what it returns, e.g. `{type: "array", items: {type: "object", properties:
+    /// {id: {type: "string"}}, required: ["id"]}}`. Callers see it as a TypeScript type; a result
+    /// that does not match fails the run. A write awaiting approval returns `{status: "pending",
+    /// proposalId}`: allow that shape too if the script returns it. `{}` allows anything.
+    pub output: Value,
     /// Upstreams it calls, e.g. `{todoist: {tools: [findTasks]}}`. Left out, it is read from the code.
     pub uses: Option<BTreeMap<String, Value>>,
     /// Also list it as its own tool (costs its definition in every request).
@@ -1133,7 +1146,7 @@ impl ServerHandler for Composer {
         let scripts = if can("execute") { self.scripts_in(&workspace(&ctx)).load().0 } else { vec![] };
         for s in scripts.into_iter().filter(|s| s.tool && s.enabled) {
             let schema = s.input_schema().as_object().cloned().unwrap_or_default();
-            let description = format!("{} (saved script)", s.description.trim());
+            let description = format!("{} (saved script; returns {})", s.description.trim(), s.output_type());
             tools.push(Tool::new(s.name, description, Arc::new(schema)));
         }
         Ok(ListToolsResult::with_all_items(tools))
@@ -1220,7 +1233,7 @@ impl Composer {
     }
 
     #[tool(
-        description = "Save a script in this workspace, so later runs send only its name: `execute({script: name, args})`, or a routine runs it by name. Checked like `composer lint` before it is saved: it must compile, and it may call only the upstreams in `uses` (read from the code when you leave it out). Replacing an existing one needs `replace: true`. Returns {saved, uses, problems}."
+        description = "Save a script in this workspace, so later runs send only its name: `execute({script: name, args})`, or a routine runs it by name. It is typed: `params` or `input` say what it takes, `output` what it returns, so other scripts and agents can build on it (`scripts.<name>(args)` is typed and checked both ways). Checked like `composer lint` before it is saved: it must compile, and it may call only the upstreams in `uses` (read from the code when you leave it out). Replacing an existing one needs `replace: true`. Returns {saved, uses, problems}."
     )]
     async fn save_script(
         &self,
@@ -1368,8 +1381,15 @@ impl Composer {
             Some(u) => (u, vec![]),
             None => self.uses_of(workspace, &a.code),
         };
+        if a.input.is_some() && !a.params.is_empty() {
+            return Err(vec!["give params or input, not both".into()]);
+        }
+        if [a.input.as_ref(), Some(&a.output)].into_iter().flatten().any(|v| !v.is_object()) {
+            return Err(vec!["input and output must be JSON Schema objects".into()]);
+        }
         let script = json!({
             "name": a.name, "description": a.description, "params": a.params, "code": a.code,
+            "input": a.input, "output": a.output,
             "tool": a.tool, "uses": uses, "scripts": scripts, "tags": a.tags, "timeout": a.timeout,
         });
         shelf.put(&a.name, Some(script), "agent").map_err(|e| vec![e])?;
@@ -2082,7 +2102,7 @@ mod wire {
         };
         let code = "async ({ text }) => (await notes.add_note({ text })).added";
         let saved =
-            save(json!({"name": "jot", "description": "Adds a note.", "code": code, "params": {"text": {}}})).await;
+            save(json!({"name": "jot", "description": "Adds a note.", "code": code, "params": {"text": {}}, "output": {"type": "string"}})).await;
         assert_eq!(saved["saved"], true, "{saved}");
         assert_eq!(saved["uses"], json!({"notes": {"tools": ["add_note"]}}), "read from the code");
 
@@ -2100,18 +2120,73 @@ mod wire {
 
         // No silent overwrite; a script that calls what it does not declare is refused and the
         // saved one stays.
-        let again = save(json!({"name": "jot", "description": "x", "code": "async () => 1"})).await;
+        let again = save(json!({"name": "jot", "description": "x", "code": "async () => 1", "output": {}})).await;
         assert!(again["problems"][0].as_str().unwrap().contains("replace: true"), "{again}");
         let sneaky = save(json!({
             "name": "jot", "description": "x", "replace": true,
-            "code": "async () => notes.add_note({ text: 'x' })", "uses": {"notes": {"tools": []}},
+            "code": "async () => notes.add_note({ text: 'x' })", "uses": {"notes": {"tools": []}}, "output": {},
         }))
         .await;
         assert_eq!(sneaky["saved"], false, "{sneaky}");
-        let broken = save(json!({"name": "oops", "description": "x", "code": "async () => {"})).await;
+        let broken = save(json!({"name": "oops", "description": "x", "code": "async () => {", "output": {}})).await;
         assert!(broken["problems"][0].as_str().unwrap().starts_with("code does not compile"), "{broken}");
         let still = execute(&client, r#"async () => typeof scripts.jot"#).await;
         assert_eq!(still["result"], "function");
+
+        // Typed both ways: nested input, a declared output, and a result that breaks it fails.
+        let ranked = save(json!({
+            "name": "ranked", "description": "Ranks ids.",
+            "code": "async ({ ids }) => ids.map((id, i) => ({ id, rank: i === 2 ? 'last' : i }))",
+            "input": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}}}, "required": ["ids"]},
+            "output": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "rank": {"type": "integer"}}, "required": ["id", "rank"]}},
+        }))
+        .await;
+        assert_eq!(ranked["saved"], true, "{ranked}");
+        let run = |args: Value| {
+            let client = &client;
+            async move {
+                let req = CallToolRequestParams::new("execute")
+                    .with_arguments(json!({"script": "ranked", "args": args}).as_object().unwrap().clone());
+                client.call_tool(req).await.unwrap().structured_content.unwrap()
+            }
+        };
+        assert_eq!(
+            run(json!({"ids": ["a", "b"]})).await["result"],
+            json!([{"id": "a", "rank": 0}, {"id": "b", "rank": 1}])
+        );
+        assert_eq!(run(json!({"ids": [1]})).await["error"], "ranked: ids[0] must be string, not number");
+        assert_eq!(
+            run(json!({"ids": ["a", "b", "c"]})).await["error"],
+            "script ranked returned what its output type does not allow: [2].rank must be integer, not string"
+        );
+        let found = client
+            .call_tool(
+                CallToolRequestParams::new("search").with_arguments(
+                    json!({"query": "{ scripts(match: \"ranked\") { signature outputSchema } }"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap()
+            .content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .clone();
+        let found: Value = serde_json::from_str(&found).unwrap();
+        assert_eq!(
+            found["data"]["scripts"][0]["signature"],
+            "scripts.ranked({ ids: string[] }): Promise<Array<{ id: string; rank: number }>>",
+            "{found}"
+        );
+        let untyped = client
+            .call_tool(CallToolRequestParams::new("save_script").with_arguments(
+                json!({"name": "loose", "description": "x", "code": "async () => 1"}).as_object().unwrap().clone(),
+            ))
+            .await;
+        assert!(format!("{untyped:?}").contains("output"), "output is required: {untyped:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
