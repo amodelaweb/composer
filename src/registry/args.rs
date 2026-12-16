@@ -45,6 +45,89 @@ pub fn check(tool: &str, schema: &Map<String, Value>, args: &Value) -> Result<()
     Ok(())
 }
 
+/// Whether `v` has the shape `schema` declares, all the way down: types, required and unknown
+/// keys, enums, consts, array items and `anyOf`/`oneOf`. Keywords it does not know are ignored.
+/// The error names where the value went wrong, e.g. `items[2].id must be string`.
+pub fn conforms(schema: &Value, v: &Value) -> Result<(), String> {
+    walk(schema, v, "", 0)
+}
+
+fn walk(schema: &Value, v: &Value, at: &str, depth: usize) -> Result<(), String> {
+    let here = if at.is_empty() { "the value" } else { at };
+    if depth > 32 {
+        return Ok(());
+    }
+    for k in ["anyOf", "oneOf"] {
+        if let Some(variants) = schema.get(k).and_then(Value::as_array) {
+            if variants.iter().any(|s| walk(s, v, at, depth + 1).is_ok()) {
+                return Ok(());
+            }
+            let first = variants.iter().find_map(|s| walk(s, v, at, depth + 1).err()).unwrap_or_default();
+            return Err(format!("{here} matches none of its {} shapes ({first})", variants.len()));
+        }
+    }
+    if let Some(c) = schema.get("const")
+        && c != v
+    {
+        return Err(format!("{here} must be {c}"));
+    }
+    if let Some(choices) = schema.get("enum").and_then(Value::as_array)
+        && !choices.contains(v)
+    {
+        let list: Vec<String> = choices.iter().map(Value::to_string).collect();
+        return Err(format!("{here} must be one of {}", list.join(", ")));
+    }
+    let types =
+        types_of(schema).or_else(|| schema.get("properties").map(|_| vec!["object".to_string()])).unwrap_or_default();
+    if !types.is_empty() && !types.iter().any(|t| fits(t, v)) {
+        return Err(format!("{here} must be {}, not {}", types.join(" or "), kind(v)));
+    }
+    match v {
+        Value::Array(items) => {
+            if let Some(item) = schema.get("items") {
+                for (i, x) in items.iter().enumerate() {
+                    walk(item, x, &format!("{at}[{i}]"), depth + 1)?;
+                }
+            }
+        }
+        Value::Object(obj) => {
+            let field = |k: &str| if at.is_empty() { k.to_string() } else { format!("{at}.{k}") };
+            let empty = Map::new();
+            let props = schema.get("properties").and_then(Value::as_object).unwrap_or(&empty);
+            for k in schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                if !obj.contains_key(k) {
+                    return Err(format!("missing {}", field(k)));
+                }
+            }
+            for (k, x) in obj {
+                match (props.get(k), schema.get("additionalProperties")) {
+                    (Some(p), _) => walk(p, x, &field(k), depth + 1)?,
+                    (None, Some(Value::Bool(false))) => {
+                        let hint =
+                            closest(k, props.keys()).map(|c| format!(" (did you mean {c}?)")).unwrap_or_default();
+                        return Err(format!("unknown field {}{hint}", field(k)));
+                    }
+                    (None, Some(extra @ Value::Object(_))) => walk(extra, x, &field(k), depth + 1)?,
+                    (None, _) => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 fn types_of(prop: &Value) -> Option<Vec<String>> {
     match prop.get("type") {
         Some(Value::String(t)) => Some(vec![t.clone()]),
@@ -92,7 +175,47 @@ fn distance(a: &str, b: &str) -> usize {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::check;
+    use super::{check, conforms};
+
+    #[test]
+    fn values_are_checked_all_the_way_down() {
+        let s = json!({
+            "type": "object",
+            "properties": {
+                "total": {"type": "number"},
+                "items": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}, "state": {"enum": ["open", "done"]}},
+                    "required": ["id"],
+                    "additionalProperties": false
+                }},
+                "next": {"type": ["string", "null"]}
+            },
+            "required": ["total", "items"]
+        });
+        let ok = json!({"total": 2, "items": [{"id": "a"}, {"id": "b", "state": "done"}], "next": null});
+        assert_eq!(conforms(&s, &ok), Ok(()));
+        let bad = |v: Value| conforms(&s, &v).unwrap_err();
+        assert_eq!(bad(json!({"items": []})), "missing total");
+        assert_eq!(bad(json!({"total": "2", "items": []})), "total must be number, not string");
+        assert_eq!(
+            bad(json!({"total": 1, "items": [{"id": "a"}, {"id": 3}]})),
+            "items[1].id must be string, not number"
+        );
+        assert_eq!(
+            bad(json!({"total": 1, "items": [{"id": "a", "state": "x"}]})),
+            r#"items[0].state must be one of "open", "done""#
+        );
+        assert_eq!(
+            bad(json!({"total": 1, "items": [{"id": "a", "sate": "x"}]})),
+            "unknown field items[0].sate (did you mean state?)"
+        );
+        assert_eq!(conforms(&json!({"type": "array"}), &json!({})).unwrap_err(), "the value must be array, not object");
+        assert_eq!(conforms(&json!({}), &json!([1, "x"])), Ok(()), "an empty schema takes anything");
+        let either = json!({"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]});
+        assert_eq!(conforms(&either, &json!(["a"])), Ok(()));
+        assert!(conforms(&either, &json!(1)).unwrap_err().starts_with("the value matches none of its 2 shapes"));
+    }
 
     fn schema(extra: Value) -> serde_json::Map<String, Value> {
         let mut s = json!({

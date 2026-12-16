@@ -175,8 +175,10 @@ retries a write blindly.
 
 ### Contracts in scripts
 
-- `lint` already type-checks scripts with `checkJs --strict`. New saved scripts declare
-  `input` and `output` schemas; the host validates both at run time.
+- Saved scripts declare `params` or `input`, and `output`, as JSON Schemas; they render as
+  TypeScript for callers, `lint` type-checks the code against them with `checkJs --strict`,
+  and the sandbox's `scripts.<name>` wrapper validates the argument and the result on
+  every call. `save_script` requires `output`.
 - Saved scripts call each other with `scripts.<name>(args)` under one shared budget,
   bounded depth and the caller's rights. This already works in a basic form; the change is
   typing, budget sharing and depth limits.

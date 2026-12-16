@@ -51,7 +51,7 @@ fn macos_profile(exe: &Path) -> String {
 struct Job {
     code: String,
     namespaces: Vec<(String, Vec<(String, String)>)>,
-    scripts: Vec<(String, String)>,
+    scripts: Vec<runtime::ScriptCode>,
     prelude: String,
     can_ask: bool,
     limits: runtime::Limits,

@@ -25,7 +25,7 @@ pub const SEARCH_DESCRIPTION: &str = "Query the catalog of upstream MCP servers,
 type Query { find(query: String!, tag: String, limit: Int = 5): [Hit!]!  tags: [Tag!]!  triggers: JSON!  grants: JSON!  capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, tag: String, limit: Int = 20): [Tool!]! }
 type Tag { name: String!  count: Int!  description: String!  source: String! }
 type Upstream { name: String!  namespace: String!  connected: Boolean!  error: String  toolCount: Int!  tags: [String!]!  tools(match: String, tag: String, limit: Int = 20): [Tool!]! }
-type Script { name: String!  description: String!  signature: String!  enabled: Boolean!  tool: Boolean!  tags: [String!]!  uses: JSON!  inputSchema: JSON! }
+type Script { name: String!  description: String!  signature: String!  enabled: Boolean!  tool: Boolean!  tags: [String!]!  uses: JSON!  inputSchema: JSON!  outputSchema: JSON }
 type Proposal { id: String!  tool: String!  args: JSON!  reason: String!  status: String!  result: JSON  error: String  createdAt: Int! }
 type Hit { kind: String!  name: String!  summary: String!  typescript: String!  tags: [String!]!  risk: String  mode: String }
 type Tool { typescript: String!  name: String!  upstream: String!  tags: [String!]!  risk: String!  suggestedRisk: String!  pin: String!  mode: String!  summary: String!  description: String!  signature: String!  inputSchema: JSON!  outputSchema: JSON }";
@@ -82,8 +82,12 @@ impl Query {
             if let Some(mut rank) = rank(&words, &fields) {
                 rank.1 += 1; // a saved script sends no code: prefer it on a tie
                 let doc = s.description.split_whitespace().collect::<Vec<_>>().join(" ");
-                let typescript =
-                    format!("/** {doc} */\nscripts.{}(args?: {}): Promise<any>", s.name, dts::ts(&s.input_schema(), 1));
+                let typescript = format!(
+                    "/** {doc} */\nscripts.{}(args?: {}): Promise<{}>",
+                    s.name,
+                    dts::ts(&s.input_schema(), 1),
+                    s.output_type()
+                );
                 hits.push((
                     rank,
                     Hit {
@@ -226,7 +230,8 @@ impl Query {
                     .map(|(k, u)| (k.clone(), serde_json::json!({"version": u.version, "tools": u.tools})))
                     .collect();
                 ScriptInfo {
-                    signature: format!("scripts.{}({})", s.name, ts_type(&schema)),
+                    signature: format!("scripts.{}({}): Promise<{}>", s.name, ts_type(&schema), s.output_type()),
+                    output_schema: s.output.clone().map(Json),
                     name: s.name,
                     description: s.description.trim().to_string(),
                     enabled: s.enabled,
@@ -387,6 +392,8 @@ pub struct ScriptInfo {
     /// Upstream versions and tools it depends on and may call.
     uses: Json<Value>,
     input_schema: Json<Value>,
+    /// What it returns; null when it declares nothing.
+    output_schema: Option<Json<Value>>,
 }
 
 #[derive(SimpleObject)]

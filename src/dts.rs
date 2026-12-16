@@ -75,7 +75,12 @@ pub fn declarations(registry: &Registry, ws: &str, scripts: &[Script], only: Opt
         out.push_str("declare const scripts: {\n");
         for s in scripts.iter().filter(|s| s.enabled) {
             out.push_str(&doc(&s.description, "  "));
-            out.push_str(&format!("  {}(args?: {}): Promise<any>;\n", key(&s.name), ts(&s.input_schema(), 1)));
+            out.push_str(&format!(
+                "  {}(args?: {}): Promise<{}>;\n",
+                key(&s.name),
+                ts(&s.input_schema(), 1),
+                s.output_type()
+            ));
         }
         out.push_str("};\n");
     }

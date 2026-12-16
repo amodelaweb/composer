@@ -177,6 +177,13 @@ uses:
   tasks: { tools: [create] }
 params:
   pattern: { type: string, description: "regular expression matched against the subject" }
+output:
+  type: object
+  properties:
+    checked: { type: integer }
+    created: { type: array, items: { type: string } }
+    failed: { type: array }
+  required: [checked, created]
 code: |
   async ({ pattern }) => {
     const inbox = await mail.all.list({ unread: true, limit: 50 });
@@ -194,6 +201,14 @@ call nothing it did not declare, and `version: "24.2"` on an upstream fails fast
 connected server changes. `composer lint` checks every script against what is connected
 and typechecks it with TypeScript against the live tool schemas, so a misspelled method or
 a wrong argument fails before anything runs.
+
+Scripts are typed so they compose. `params` (or `input`, a JSON Schema for nested
+arguments) says what a script takes and `output` what it returns. Callers see both as
+TypeScript: `scripts.followups(args: { pattern: string }): Promise<{ checked: number; … }>`
+in search and in the declarations, and `lint` checks that the code returns what `output`
+says. Every call, also from another script, checks the argument and the result at run
+time, so a result of the wrong shape fails where it was produced, not three scripts later.
+`save_script` requires `output`; a script in git without one gets a lint warning.
 
 **Wake an agent when something happens.** The Composer speaks [MCP Events](https://modelcontextprotocol.io/extensions/events/overview)
 (`io.modelcontextprotocol/events`, protocol 2026-07-28): clients list event types with
