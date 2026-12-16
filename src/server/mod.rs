@@ -42,6 +42,13 @@ use crate::{
 pub const VIEW_URI: &str = "ui://composer/view";
 const VIEW_MIME: &str = "text/html;profile=mcp-app";
 const VIEW_HTML: &str = include_str!("view.html");
+/// The snippet formatter the view shows code with (tested on its own in `tests/code.test.js`).
+const CODE_JS: &str = include_str!("code.js");
+
+/// The view, with the formatter inlined: a view loads nothing from elsewhere.
+fn view_html() -> String {
+    VIEW_HTML.replace("/* code.js */", CODE_JS)
+}
 const UI_EXTENSION: &str = "io.modelcontextprotocol/ui";
 
 /// How long a human may take to answer before the question counts as cancelled.
@@ -512,7 +519,14 @@ impl Composer {
                     if run.view {
                         fit_view(&mut body);
                     }
-                    return CallToolResponse::Complete(run_result(body));
+                    let mut out_result = run_result(body);
+                    // For the view only (hosts hand `_meta` to it, not to the model): how long the
+                    // run took and which upstream tools it called, how often.
+                    let mut calls: BTreeMap<&str, u32> = BTreeMap::new();
+                    out.calls.iter().for_each(|c| *calls.entry(c.as_str()).or_default() += 1);
+                    let run_info = json!({"composer/run": {"ms": run.started.elapsed().as_millis() as u64, "calls": calls}});
+                    out_result.meta = run_info.as_object().cloned().map(MetaObject);
+                    return CallToolResponse::Complete(out_result);
                 }
                 Some((question, reply)) = run.questions.recv() => match &channel {
                     Channel::Request(peer) => {
@@ -1073,6 +1087,11 @@ impl ServerHandler for Composer {
             "connect" => can("search") || can("execute") || can("approve"),
             _ => true,
         });
+        // execute shows its code and result in the view where the client draws views; elsewhere
+        // it answers in text only.
+        if !views {
+            tools.iter_mut().filter(|t| t.name == "execute").for_each(|t| t.meta = None);
+        }
         let scripts = if can("execute") { self.scripts_in(&workspace(&ctx)).load().0 } else { vec![] };
         for s in scripts.into_iter().filter(|s| s.tool && s.enabled) {
             let schema = s.input_schema().as_object().cloned().unwrap_or_default();
@@ -1123,7 +1142,7 @@ impl ServerHandler for Composer {
             return Err(ErrorData::resource_not_found(format!("no resource {}", request.uri), None));
         }
         let result: ReadResourceResult = serde_json::from_value(json!({
-            "contents": [{"uri": VIEW_URI, "mimeType": VIEW_MIME, "text": VIEW_HTML, "_meta": {"ui": {"prefersBorder": true}}}]
+            "contents": [{"uri": VIEW_URI, "mimeType": VIEW_MIME, "text": view_html(), "_meta": {"ui": {"prefersBorder": true}}}]
         }))
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(result.into())
@@ -1265,6 +1284,7 @@ impl Composer {
     }
 
     #[tool(
+        meta = ui_meta(false),
         description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (60 s at most; setTimeout works too). To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. Returns {result, error, logs}."
     )]
     async fn execute(
@@ -1813,19 +1833,35 @@ mod wire {
             let tools = apps.list_all_tools().await.unwrap();
             let meta = |name: &str| serde_json::to_value(&tools.iter().find(|t| t.name == name).unwrap().meta).unwrap();
             assert_eq!(meta("decide_proposal")["ui"]["visibility"], json!(["app"]));
-            // Only `show` renders the view; `execute` and script tools answer in text.
+            // `show` and `execute` render the view; script tools answer in text.
             let show = meta("show");
             assert_eq!(
                 (show["ui"]["resourceUri"].clone(), show["ui/resourceUri"].clone()),
                 (json!(super::VIEW_URI), json!(super::VIEW_URI))
             );
             assert!(show["ui"].get("visibility").is_none(), "the model calls show");
-            assert_eq!((meta("execute"), meta("shout")), (Value::Null, Value::Null));
+            assert_eq!(meta("execute"), show, "execute's code and result show in the view");
+            assert_eq!(meta("shout"), Value::Null);
+
+            let plain_tools = plain.list_all_tools().await.unwrap();
+            let plain_execute = plain_tools.iter().find(|t| t.name == "execute").unwrap();
+            assert!(plain_execute.meta.is_none(), "a client that draws no views gets text only");
+            // What the view shows beside the result: the run's time and its upstream calls.
+            let run = apps
+                .call_tool(CallToolRequestParams::new("execute").with_arguments(
+                    json!({"code": "async () => (await fakeGmail.search({})).length"}).as_object().unwrap().clone(),
+                ))
+                .await
+                .unwrap();
+            let info = serde_json::to_value(&run.meta).unwrap()["composer/run"].clone();
+            assert_eq!(info["calls"], json!({"fakeGmail.search": 1}), "{info}");
+            assert!(info["ms"].is_u64());
 
             let page = apps.read_resource(rmcp::model::ReadResourceRequestParams::new(super::VIEW_URI)).await.unwrap();
             let page = serde_json::to_value(&page).unwrap();
             assert_eq!(page["contents"][0]["mimeType"], "text/html;profile=mcp-app");
-            assert!(page["contents"][0]["text"].as_str().unwrap().contains("ui/initialize"));
+            let html = page["contents"][0]["text"].as_str().unwrap();
+            assert!(html.contains("ui/initialize") && html.contains("function tokenize"), "the formatter is inlined");
         }
     }
 

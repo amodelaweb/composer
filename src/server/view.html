@@ -27,10 +27,25 @@
   pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
   .card { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 8px; }
   .status-done { color: var(--ok); } .status-failed, .status-rejected { color: var(--bad); }
+  /* The run's code: line numbers, colours, collapsed when long. */
+  .code { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 10px; overflow: hidden; }
+  .code-head { display: flex; justify-content: space-between; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+  .code-body { padding: 6px 0; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-x: auto; }
+  .code.collapsed .code-body { max-height: 13.5em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
+  .line { display: flex; white-space: pre-wrap; word-break: break-word; }
+  .ln { flex: none; width: 3ch; padding: 0 10px 0 6px; text-align: right; color: var(--muted); user-select: none; }
+  .tk-keyword { color: #8b3fc7; } .tk-string { color: #1f7a3d; } .tk-number { color: #b35a00; } .tk-regex { color: #b3261e; } .tk-comment { color: var(--muted); font-style: italic; }
+  :root[data-theme="dark"] .tk-keyword { color: #c792ea; } :root[data-theme="dark"] .tk-string { color: #9ece6a; } :root[data-theme="dark"] .tk-number { color: #ff9e64; } :root[data-theme="dark"] .tk-regex { color: #f7768e; }
+  .more { display: block; width: 100%; border: 0; border-top: 1px solid var(--line); border-radius: 0; font-size: 12px; color: var(--accent); }
+  .runinfo { margin-top: 8px; font-size: 12px; color: var(--muted); }
 </style>
 </head>
 <body>
+<section id="input"></section>
 <main id="root" aria-live="polite"><p class="muted">Waiting for the result…</p></main>
+<script>
+/* code.js */
+</script>
 <script>
 // MCP Apps view (io.modelcontextprotocol/ui). Everything shown comes from tool results and may hold
 // untrusted text (mail, tasks), so it is only ever inserted as text nodes.
@@ -45,6 +60,7 @@ window.addEventListener("message", (event) => {
     if (m.error) reject(new Error(m.error.message || "request failed")); else resolve(m.result);
     return;
   }
+  if (m.method === "ui/notifications/tool-input") showInput((m.params || {}).arguments || {});
   if (m.method === "ui/notifications/tool-result") render(m.params || {});
   if (m.method === "ui/notifications/host-context-changed") applyContext(m.params);
   if (m.method === "ui/notifications/tool-cancelled") document.getElementById("root").replaceChildren(el("p", { class: "muted" }, "Cancelled."));
@@ -149,13 +165,49 @@ function body(result) {
   }
   return el("pre", {}, JSON.stringify(result, null, 2));
 }
+// What the run was asked to do: its code, formatted, or the saved script and its arguments.
+const COLLAPSED_LINES = 12;
+function showInput(args) {
+  const box = document.getElementById("input");
+  if (typeof args.code === "string" && args.code.trim()) {
+    const lines = ComposerCode.format(args.code);
+    const body = el("div", { class: "code-body" }, ...lines.map((line, i) =>
+      el("div", { class: "line" }, el("span", { class: "ln" }, String(i + 1)),
+        el("span", {}, ...line.map((t) => el("span", { class: "tk-" + t.type }, text(t.text)))))));
+    const card = el("div", { class: "code" }, el("div", { class: "code-head" }, el("span", {}, "Code"), el("span", {}, `${lines.length} lines`)), body);
+    if (lines.length > COLLAPSED_LINES) {
+      card.classList.add("collapsed");
+      const more = el("button", { type: "button", class: "more" }, `Show all ${lines.length} lines`);
+      more.addEventListener("click", () => {
+        const collapsed = card.classList.toggle("collapsed");
+        more.textContent = collapsed ? `Show all ${lines.length} lines` : "Show less";
+        resize();
+      });
+      card.append(more);
+    }
+    box.replaceChildren(card);
+  } else if (args.script) {
+    box.replaceChildren(el("div", { class: "code" },
+      el("div", { class: "code-head" }, el("span", {}, "Saved script"), el("strong", {}, text(args.script))),
+      args.args && Object.keys(args.args).length ? el("pre", { class: "code-body", style: "padding: 6px 10px" }, JSON.stringify(args.args, null, 2)) : null));
+  }
+  resize();
+}
+function runInfo(meta) {
+  const run = meta && meta["composer/run"];
+  if (!run) return null;
+  const calls = Object.entries(run.calls || {}).map(([name, n]) => (n > 1 ? `${name} ×${n}` : name));
+  const took = run.ms >= 1000 ? `${(run.ms / 1000).toFixed(1)} s` : `${run.ms} ms`;
+  return el("p", { class: "runinfo" }, text(`Ran in ${took}` + (calls.length ? ` · called ${calls.join(", ")}` : " · no upstream calls")));
+}
 function render(params) {
   // Errors raised before the snippet ran (scope, bad arguments) may carry only text content.
   const out = params.structuredContent || { error: (params.content || []).map((c) => c.text).filter(Boolean).join("\n") || "No result." };
   const root = document.getElementById("root");
   root.replaceChildren(
     out.error ? el("p", { class: "error" }, text(out.error)) : body(out.result),
-    out.logs && out.logs.length ? el("details", {}, el("summary", { class: "muted" }, `${out.logs.length} log lines`), el("pre", {}, out.logs.join("\n"))) : null,
+    out.logs && out.logs.length ? el("details", {}, el("summary", { class: "muted" }, `${out.logs.length} log ${out.logs.length === 1 ? "line" : "lines"}`), el("pre", {}, out.logs.join("\n"))) : null,
+    runInfo(params._meta),
   );
 }
 (async () => {
