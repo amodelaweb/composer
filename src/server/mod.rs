@@ -121,6 +121,8 @@ pub struct Composer {
     pub judge: Arc<crate::judge::Judge>,
     /// Events triggers emit and clients subscribe to (`events/poll`, `events/stream`).
     pub bus: Arc<crate::events::Bus>,
+    /// What each run may use, set at deploy time.
+    pub limits: runtime::Limits,
 }
 
 impl Composer {
@@ -245,11 +247,13 @@ impl Composer {
     }
 
     /// Runs a snippet, or resumes the paused run named by `state` with the human's answer.
+    #[allow(clippy::too_many_arguments)]
     async fn run_code(
         &self,
         ctx: RequestContext<RoleServer>,
         code: String,
         script: Option<(String, scripts::Allowed)>,
+        timeout: Option<u64>,
         state: Option<String>,
         responses: Option<rmcp::model::InputResponses>,
         view: bool,
@@ -281,7 +285,12 @@ impl Composer {
         let may_approve = who.as_ref().is_some_and(|p| p.can("approve"));
         let workspace = workspace(&ctx);
         let client = who.map(|p| p.name);
-        let (snippet, bridge) = (code.clone(), self.bridge(&workspace, ask, allowed, may_approve, client.clone()));
+        let limits = match self.limits.with_timeout(timeout) {
+            Ok(l) => l,
+            Err(e) => return failed(e),
+        };
+        let bridge = self.bridge(&workspace, ask, allowed, may_approve, client.clone(), limits);
+        let snippet = code.clone();
         let launcher = self.launcher.clone();
         let handle = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge));
         self.drive(
@@ -304,8 +313,9 @@ impl Composer {
     /// Runs saved script `name` with no one to ask: a trigger's run. Writes it makes go through
     /// the gate as always; those that need a human stay pending for `composer approve`.
     pub async fn run_headless(&self, workspace: &str, name: &str, args: Value, who: &str) -> Result<Value, String> {
-        let (code, allowed) = self.script_call(workspace, name, &args)?;
-        let bridge = self.bridge(workspace, None, Some(allowed), false, Some(who.to_string()));
+        let (code, allowed, timeout) = self.script_call(workspace, name, &args)?;
+        let limits = self.limits.with_timeout(timeout).map_err(|e| format!("script {name}: {e}"))?;
+        let bridge = self.bridge(workspace, None, Some(allowed), false, Some(who.to_string()), limits);
         let (launcher, snippet, started) = (self.launcher.clone(), code.clone(), Instant::now());
         let out = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge))
             .await
@@ -330,7 +340,13 @@ impl Composer {
 
     /// The snippet that runs saved script `name` and the tools it may call, after checking its
     /// arguments and that the upstreams it was written against are what is connected now.
-    fn script_call(&self, workspace: &str, name: &str, args: &Value) -> Result<(String, scripts::Allowed), String> {
+    /// Also returns the timeout the script was saved with, if any.
+    fn script_call(
+        &self,
+        workspace: &str,
+        name: &str,
+        args: &Value,
+    ) -> Result<(String, scripts::Allowed, Option<u64>), String> {
         let (all, _) = self.scripts_in(workspace).load();
         let script = all.iter().find(|s| s.name == name).ok_or_else(|| {
             let names: Vec<&str> = all.iter().filter(|s| s.enabled).map(|s| s.name.as_str()).collect();
@@ -344,7 +360,7 @@ impl Composer {
         }
         script.check_args(args)?;
         let allowed = script.preflight(&self.registry, workspace, &all).map_err(|e| e.join("; "))?;
-        Ok((script.invocation(args), allowed))
+        Ok((script.invocation(args), allowed, script.timeout))
     }
 
     /// Stubs for every connected upstream; whether a call may proceed is decided per call by the gate.
@@ -357,6 +373,7 @@ impl Composer {
         allowed: Option<scripts::Allowed>,
         may_approve: bool,
         client: Option<String>,
+        limits: runtime::Limits,
     ) -> runtime::Bridge {
         let mut namespaces: Vec<(String, Vec<(String, String)>)> = self
             .registry
@@ -391,12 +408,12 @@ impl Composer {
                 // `sleep` and `setTimeout`: waits on this thread, within the run's allowance.
                 if ns == runtime::HOST_NS {
                     let ms = args["ms"].as_u64().unwrap_or(0);
-                    if tool != "sleep" || ms > MAX_SLEEP_MS {
-                        return Err(format!("sleep takes at most {} s at a time", MAX_SLEEP_MS / 1000));
+                    if tool != "sleep" || ms > limits.sleep * 1000 {
+                        return Err(format!("sleep takes at most {} s at a time", limits.sleep));
                     }
                     let total = slept.fetch_add(ms, std::sync::atomic::Ordering::Relaxed) + ms;
-                    if total > MAX_SLEEP_PER_RUN_MS {
-                        return Err(format!("a run may wait {} s in all", MAX_SLEEP_PER_RUN_MS / 1000));
+                    if total > limits.sleep_total * 1000 {
+                        return Err(format!("a run may wait {} s in all", limits.sleep_total));
                     }
                     std::thread::sleep(Duration::from_millis(ms));
                     return Ok(Value::Null);
@@ -476,6 +493,7 @@ impl Composer {
             }),
             ask,
             prelude: capabilities::prelude(&self.registry, workspace),
+            limits,
             scripts: self
                 .scripts_in(workspace)
                 .load()
@@ -678,9 +696,6 @@ fn approve_in_chat(
 }
 
 const MEMORY_VERBS: [&str; 5] = ["get", "put", "delete", "list", "search"];
-/// Longest single `sleep` or `setTimeout`, and all of a run's waits together.
-const MAX_SLEEP_MS: u64 = 60_000;
-const MAX_SLEEP_PER_RUN_MS: u64 = 120_000;
 
 /// Most array items returned to the model; the rest are counted, not sent.
 const MAX_ITEMS: usize = 50;
@@ -878,6 +893,9 @@ pub struct ExecuteArgs {
     pub script: Option<String>,
     /// Arguments for the saved script.
     pub args: Option<Value>,
+    /// Seconds of JavaScript this run may take: more for long-running work, less to stop a
+    /// runaway loop sooner. Left out: the script's own timeout, else the deployment default.
+    pub timeout: Option<u64>,
 }
 
 /// A script to save in the caller's workspace.
@@ -903,6 +921,9 @@ pub struct SaveScriptArgs {
     /// Groups it belongs to, for discovery: lower-case words like `finance`.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Seconds of JavaScript each run of it may take, for long-running scripts. Left out: the
+    /// deployment default.
+    pub timeout: Option<u64>,
 }
 
 /// A trigger to save in the caller's workspace: when it fires, the saved script `run` runs.
@@ -1104,6 +1125,11 @@ impl ServerHandler for Composer {
                 t.description = Some(format!("{}{line}", t.description.as_deref().unwrap_or_default()).into());
             }
         }
+        // The limits are the deployment's, so the description states them as configured.
+        for t in tools.iter_mut().filter(|t| t.name == "execute" || t.name == "show") {
+            t.description =
+                Some(format!("{} {}", t.description.as_deref().unwrap_or(""), self.limits.describe()).into());
+        }
         let scripts = if can("execute") { self.scripts_in(&workspace(&ctx)).load().0 } else { vec![] };
         for s in scripts.into_iter().filter(|s| s.tool && s.enabled) {
             let schema = s.input_schema().as_object().cloned().unwrap_or_default();
@@ -1129,9 +1155,9 @@ impl ServerHandler for Composer {
         let name = request.name.to_string();
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
         Ok(match self.script_call(&workspace(&ctx), &name, &args) {
-            Ok((code, allowed)) => {
-                self.run_code(ctx, code, Some((name, allowed)), request.request_state, request.input_responses, false)
-                    .await
+            Ok((code, allowed, timeout)) => {
+                let (state, responses) = (request.request_state, request.input_responses);
+                self.run_code(ctx, code, Some((name, allowed)), timeout, state, responses, false).await
             }
             Err(e) => failed(e),
         })
@@ -1297,7 +1323,7 @@ impl Composer {
 
     #[tool(
         meta = ui_meta(false),
-        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (60 s at most; setTimeout works too). To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. Returns {result, error, logs}."
+        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. Returns {result, error, logs}."
     )]
     async fn execute(
         &self,
@@ -1337,13 +1363,14 @@ impl Composer {
         if previous.is_some() && !a.replace {
             return Err(vec![format!("script {} exists; pass replace: true to overwrite it", a.name)]);
         }
+        self.limits.with_timeout(a.timeout).map_err(|e| vec![e])?;
         let (uses, scripts) = match a.uses {
             Some(u) => (u, vec![]),
             None => self.uses_of(workspace, &a.code),
         };
         let script = json!({
             "name": a.name, "description": a.description, "params": a.params, "code": a.code,
-            "tool": a.tool, "uses": uses, "scripts": scripts, "tags": a.tags,
+            "tool": a.tool, "uses": uses, "scripts": scripts, "tags": a.tags, "timeout": a.timeout,
         });
         shelf.put(&a.name, Some(script), "agent").map_err(|e| vec![e])?;
         let report = crate::lint::lint(&self.registry, &shelf, std::slice::from_ref(&a.name), false);
@@ -1418,7 +1445,7 @@ impl Composer {
     async fn execute_as(
         &self,
         ctx: RequestContext<RoleServer>,
-        ExecuteArgs { code, script, args }: ExecuteArgs,
+        ExecuteArgs { code, script, args, timeout }: ExecuteArgs,
         state: Option<String>,
         responses: Option<rmcp::model::InputResponses>,
         view: bool,
@@ -1426,19 +1453,19 @@ impl Composer {
         if let Err(e) = require(&ctx, "execute") {
             return failed(e);
         }
-        let (code, script) = match (code, script) {
-            (Some(code), None) => (code, None),
+        let (code, script, timeout) = match (code, script) {
+            (Some(code), None) => (code, None, timeout),
             (None, Some(name)) => {
                 match self.script_call(&workspace(&ctx), &name, args.as_ref().unwrap_or(&Value::Null)) {
-                    Ok((code, allowed)) => (code, Some((name, allowed))),
+                    Ok((code, allowed, saved)) => (code, Some((name, allowed)), timeout.or(saved)),
                     Err(e) => return failed(e),
                 }
             }
             // A retried call resumes by its state; its arguments are not run again.
-            _ if state.is_some() => (String::new(), None),
+            _ if state.is_some() => (String::new(), None, None),
             _ => return failed("give either `code` or `script`".into()),
         };
-        self.run_code(ctx, code, script, state, responses, view).await
+        self.run_code(ctx, code, script, timeout, state, responses, view).await
     }
 }
 
@@ -1759,6 +1786,7 @@ mod wire {
                     admin_url: "https://composer.test/admin".into(),
                     judge: judge.clone(),
                     bus: bus.clone(),
+                    limits: crate::runtime::Limits::default(),
                 })
             },
             LocalSessionManager::default().into(),
@@ -2030,8 +2058,9 @@ mod wire {
         )
         .await;
         assert_eq!(out["result"], json!([true, true, false]), "{out}");
-        let too_long = execute(&client, "async () => sleep(61000)").await;
-        assert_eq!(too_long["error"], "sleep takes at most 60 s at a time");
+        let most = crate::runtime::Limits::default().sleep;
+        let too_long = execute(&client, &format!("async () => sleep({})", most * 1000 + 1)).await;
+        assert_eq!(too_long["error"], format!("sleep takes at most {most} s at a time"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2325,6 +2354,23 @@ mod wire {
         assert!(err.contains("saved scripts: ") && err.contains("count") && !err.contains("off"), "{err}");
         let out = client.call_tool(call(json!({}))).await.unwrap();
         assert_eq!(out.structured_content.unwrap()["error"], "give either `code` or `script`");
+
+        // Each run picks its timeout within the deployment's maximum, and the description says so.
+        let max = crate::runtime::Limits::default().max_timeout;
+        let out =
+            client.call_tool(call(json!({"script": "count", "args": {"n": 1}, "timeout": max + 1}))).await.unwrap();
+        assert_eq!(
+            out.structured_content.unwrap()["error"],
+            format!("timeout must be 1 to {max} seconds, not {}", max + 1)
+        );
+        let spin = "() => { const end = Date.now() + 2500; while (Date.now() < end) {} return 'long'; }";
+        let out = client.call_tool(call(json!({"code": spin}))).await.unwrap();
+        assert!(out.structured_content.unwrap()["error"].is_string(), "2.5 s outruns the 2 s test default");
+        let out = client.call_tool(call(json!({"code": spin, "timeout": 5}))).await.unwrap();
+        assert_eq!(out.structured_content.unwrap()["result"], "long");
+        let tools = client.list_all_tools().await.unwrap();
+        let described = tools.iter().find(|t| t.name == "execute").unwrap().description.as_deref().unwrap_or("");
+        assert!(described.contains(&format!("at most {max} s")), "{described}");
 
         // Snippets compose scripts, and an opted-in script is its own tool.
         let out = execute(&client, r#"async () => (await scripts.count({ n: 4 })).length"#).await;

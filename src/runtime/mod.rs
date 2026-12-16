@@ -13,18 +13,117 @@ use rquickjs::{
     prelude::{Opt, Rest},
 };
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
-const STACK_LIMIT: usize = 1024 * 1024;
-/// Time spent running JavaScript. Waiting on upstream calls and on the human does not count;
-/// those waits have their own limits.
-const WALL_TIME: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
-/// Upstream calls one run keeps in flight; more wait their turn. `Promise.all` overlaps up to this many.
-const MAX_PARALLEL: usize = 8;
-const MAX_QUESTIONS: usize = 10;
-const MAX_LOG_LINES: usize = 100;
-const MAX_LOG_LINE: usize = 1000;
+/// What one run may use. Every value is set at deploy time (`COMPOSER_RUN_*`, see
+/// [`Limits::from_env`]); a run may ask for its own timeout up to `max_timeout`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Limits {
+    pub memory_mb: usize,
+    pub stack_kb: usize,
+    /// Seconds of JavaScript a run gets when it names no timeout. Waiting on upstream calls,
+    /// on `sleep` and on the human does not count.
+    pub timeout: u64,
+    /// Longest timeout a run may ask for.
+    pub max_timeout: u64,
+    /// Upstream calls one run keeps in flight; more wait their turn.
+    pub parallel: usize,
+    pub questions: usize,
+    pub log_lines: usize,
+    pub log_line_chars: usize,
+    /// Largest result a run may hand back.
+    pub result_mb: usize,
+    /// Longest single `sleep` or `setTimeout`, and all of a run's waits together.
+    pub sleep: u64,
+    pub sleep_total: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            memory_mb: 256,
+            stack_kb: 4096,
+            timeout: if cfg!(test) { 2 } else { 60 },
+            max_timeout: 1800,
+            parallel: 16,
+            questions: 20,
+            log_lines: 500,
+            log_line_chars: 4000,
+            result_mb: 16,
+            sleep: 300,
+            sleep_total: 3600,
+        }
+    }
+}
+
+impl Limits {
+    /// The deployment's limits: each `COMPOSER_RUN_*` variable set replaces its default.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let mut l = Self::default();
+        let read = |name: &str, into: &mut u64| -> Result<(), String> {
+            if let Some(v) = var(name) {
+                *into = v
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or(format!("{name} must be a positive integer, not {v:?}"))?;
+            }
+            Ok(())
+        };
+        let size = |name: &str, into: &mut usize| -> Result<(), String> {
+            let mut n = *into as u64;
+            read(name, &mut n)?;
+            *into = usize::try_from(n).map_err(|_| format!("{name} is too large"))?;
+            Ok(())
+        };
+        size("COMPOSER_RUN_MEMORY_MB", &mut l.memory_mb)?;
+        size("COMPOSER_RUN_STACK_KB", &mut l.stack_kb)?;
+        read("COMPOSER_RUN_TIMEOUT", &mut l.timeout)?;
+        read("COMPOSER_RUN_MAX_TIMEOUT", &mut l.max_timeout)?;
+        size("COMPOSER_RUN_PARALLEL", &mut l.parallel)?;
+        size("COMPOSER_RUN_QUESTIONS", &mut l.questions)?;
+        size("COMPOSER_RUN_LOG_LINES", &mut l.log_lines)?;
+        size("COMPOSER_RUN_LOG_LINE_CHARS", &mut l.log_line_chars)?;
+        size("COMPOSER_RUN_RESULT_MB", &mut l.result_mb)?;
+        read("COMPOSER_RUN_SLEEP", &mut l.sleep)?;
+        read("COMPOSER_RUN_SLEEP_TOTAL", &mut l.sleep_total)?;
+        if l.timeout > l.max_timeout {
+            return Err(format!(
+                "COMPOSER_RUN_TIMEOUT ({}) is above COMPOSER_RUN_MAX_TIMEOUT ({})",
+                l.timeout, l.max_timeout
+            ));
+        }
+        if l.sleep > l.sleep_total {
+            return Err(format!(
+                "COMPOSER_RUN_SLEEP ({}) is above COMPOSER_RUN_SLEEP_TOTAL ({})",
+                l.sleep, l.sleep_total
+            ));
+        }
+        Ok(l)
+    }
+
+    /// These limits with the timeout a run asked for, if any.
+    pub fn with_timeout(self, timeout: Option<u64>) -> Result<Self, String> {
+        match timeout {
+            None => Ok(self),
+            Some(t) if (1..=self.max_timeout).contains(&t) => Ok(Self { timeout: t, ..self }),
+            Some(t) => Err(format!("timeout must be 1 to {} seconds, not {t}", self.max_timeout)),
+        }
+    }
+
+    /// One line for tool descriptions, so agents know what they may ask for.
+    pub fn describe(&self) -> String {
+        format!(
+            "Limits here: {} s of JavaScript per run unless it passes `timeout` (at most {} s); waits on upstream calls, sleep and the human do not count; sleep {} s at a time, {} s per run; {} MB of memory; {} calls at once.",
+            self.timeout, self.max_timeout, self.sleep, self.sleep_total, self.memory_mb, self.parallel
+        )
+    }
+}
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RunResult {
@@ -53,6 +152,7 @@ pub struct Bridge {
     pub scripts: Vec<(String, String)>,
     /// JavaScript run after the namespaces exist (capability objects such as `mail`).
     pub prelude: String,
+    pub limits: Limits,
 }
 
 impl Bridge {
@@ -64,6 +164,7 @@ impl Bridge {
             ask: None,
             scripts: vec![],
             prelude: String::new(),
+            limits: Limits::default(),
         }
     }
 }
@@ -82,14 +183,33 @@ pub fn compiles(code: &str) -> Result<(), String> {
 // Runs inside the sandbox child (see `sandbox`), which the parent kills from outside if the
 // cooperative interrupt below does not stop it.
 pub fn run(code: &str, bridge: &Bridge) -> RunResult {
-    let logs = Rc::new(RefCell::new(Vec::new()));
-    let calls = Rc::new(RefCell::new(Vec::new()));
-    let outcome = eval(code, bridge, logs.clone(), calls.clone());
-    let (logs, calls) = (logs.take(), calls.take());
-    match outcome {
-        Ok(result) => RunResult { result: Some(result), error: None, logs, calls },
-        Err(error) => RunResult { result: None, error: Some(error), logs, calls },
-    }
+    // QuickJS checks its stack limit against the native stack, so the thread gets that much
+    // and room to spare: a deep recursion then throws instead of crashing the process.
+    let stack = bridge.limits.stack_kb * 1024 * 2 + 8 * 1024 * 1024;
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().stack_size(stack).spawn_scoped(scope, || {
+            let logs = Rc::new(RefCell::new(Vec::new()));
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let outcome = eval(code, bridge, logs.clone(), calls.clone());
+            let (logs, calls) = (logs.take(), calls.take());
+            match outcome {
+                Ok(result) => RunResult { result: Some(result), error: None, logs, calls },
+                Err(error) => RunResult { result: None, error: Some(error), logs, calls },
+            }
+        });
+        match worker.map(|w| w.join()) {
+            Ok(Ok(out)) => out,
+            Ok(Err(_)) => {
+                RunResult { result: None, error: Some("the executor crashed".into()), logs: vec![], calls: vec![] }
+            }
+            Err(e) => RunResult {
+                result: None,
+                error: Some(format!("cannot start the executor: {e}")),
+                logs: vec![],
+                calls: vec![],
+            },
+        }
+    })
 }
 
 fn eval(
@@ -99,15 +219,16 @@ fn eval(
     calls: Rc<RefCell<Vec<String>>>,
 ) -> Result<serde_json::Value, String> {
     let rt = Runtime::new().map_err(|e| e.to_string())?;
-    rt.set_memory_limit(MEMORY_LIMIT);
-    rt.set_max_stack_size(STACK_LIMIT);
-    let deadline = Rc::new(Cell::new(Instant::now() + WALL_TIME));
+    let limits = bridge.limits;
+    rt.set_memory_limit(limits.memory_mb * 1024 * 1024);
+    rt.set_max_stack_size(limits.stack_kb * 1024);
+    let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_secs(limits.timeout)));
     let watched = deadline.clone();
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > watched.get())));
     let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
 
     ctx.with(|ctx| {
-        install_console(&ctx, logs).map_err(|e| e.to_string())?;
+        install_console(&ctx, logs, limits).map_err(|e| e.to_string())?;
         let pump = install_host(&ctx, bridge, calls, deadline.clone()).map_err(|e| describe(&ctx, e))?;
         // The snippet is a function expression, e.g. `async () => { ... }`.
         let src = format!("Promise.resolve(({}\n)())", code.trim().trim_end_matches(';'));
@@ -142,10 +263,11 @@ fn eval(
 
 type Settled = (u64, Result<serde_json::Value, String>);
 
-/// Upstream calls of one run: each runs on its own thread, at most `MAX_PARALLEL` at once, and
+/// Upstream calls of one run: each runs on its own thread, at most `Limits::parallel` at once, and
 /// settles its promise when the JavaScript side next waits.
 struct Pump<'js> {
     call: Arc<CallFn>,
+    parallel: usize,
     state: RefCell<PumpState<'js>>,
     tx: mpsc::Sender<Settled>,
     rx: mpsc::Receiver<Settled>,
@@ -172,7 +294,7 @@ impl<'js> Pump<'js> {
 
     fn start(&self) {
         let mut s = self.state.borrow_mut();
-        while s.running < MAX_PARALLEL {
+        while s.running < self.parallel {
             let Some((id, ns, tool, args)) = s.queued.pop_front() else { break };
             s.running += 1;
             let (call, tx) = (self.call.clone(), self.tx.clone());
@@ -210,17 +332,17 @@ impl<'js> Pump<'js> {
     }
 }
 
-fn install_console<'js>(ctx: &Ctx<'js>, logs: Rc<RefCell<Vec<String>>>) -> rquickjs::Result<()> {
+fn install_console<'js>(ctx: &Ctx<'js>, logs: Rc<RefCell<Vec<String>>>, limits: Limits) -> rquickjs::Result<()> {
     let console = Object::new(ctx.clone())?;
     for name in ["log", "info", "warn", "error"] {
         let logs = logs.clone();
         let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             let mut logs = logs.borrow_mut();
-            if logs.len() >= MAX_LOG_LINES {
+            if logs.len() >= limits.log_lines {
                 return;
             }
             let line: Vec<String> = args.0.into_iter().map(|v| show(&ctx, v)).collect();
-            logs.push(line.join(" ").chars().take(MAX_LOG_LINE).collect());
+            logs.push(line.join(" ").chars().take(limits.log_line_chars).collect());
         })?;
         console.set(name, f)?;
     }
@@ -254,7 +376,13 @@ fn install_host<'js>(
     deadline: Rc<Cell<Instant>>,
 ) -> rquickjs::Result<Rc<Pump<'js>>> {
     let (tx, rx) = mpsc::channel();
-    let pump = Rc::new(Pump { call: bridge.call.clone(), state: RefCell::default(), tx, rx });
+    let pump = Rc::new(Pump {
+        call: bridge.call.clone(),
+        parallel: bridge.limits.parallel,
+        state: RefCell::default(),
+        tx,
+        rx,
+    });
     let submit = pump.clone();
     let host_call = Function::new(
         ctx.clone(),
@@ -273,13 +401,14 @@ fn install_host<'js>(
 
     let ask = bridge.ask.clone();
     let asked = Rc::new(Cell::new(0usize));
+    let max_questions = bridge.limits.questions;
     let host_ask = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, message: String, schema: Value<'js>| -> rquickjs::Result<Value<'js>> {
-            if asked.get() >= MAX_QUESTIONS {
+            if asked.get() >= max_questions {
                 return Err(Exception::throw_message(
                     &ctx,
-                    &format!("question budget of {MAX_QUESTIONS} per run exhausted"),
+                    &format!("question budget of {max_questions} per run exhausted"),
                 ));
             }
             asked.set(asked.get() + 1);
@@ -411,7 +540,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Answer, Bridge, Question, run};
+    use super::{Answer, Bridge, Limits, Question, run};
 
     fn fake() -> Bridge {
         Bridge {
@@ -429,6 +558,7 @@ mod tests {
                 ("broken".into(), "async () => {".into()),
             ],
             prelude: String::new(),
+            limits: Limits::default(),
         }
     }
 
@@ -523,11 +653,12 @@ mod tests {
 
     #[test]
     fn questions_are_labelled_budgeted_and_off_the_clock() {
-        let b = asking(|m| {
+        let mut b = asking(|m| {
             assert!(m.starts_with("The agent asks: "));
             std::thread::sleep(std::time::Duration::from_millis(300));
             Answer { action: "cancel".into(), content: None }
         });
+        b.limits.questions = 10;
         // 11 questions x 300 ms waiting exceeds the 2 s test clock; only JS time counts.
         let r = run(
             r#"async () => { let n = 0; try { for (;;) { await ui.ask("q"); n++; } } catch (e) { return [n, e.message]; } }"#,
@@ -546,6 +677,7 @@ mod tests {
     fn independent_calls_overlap_and_settle_in_order() {
         let mut b = Bridge::none();
         b.namespaces = vec![("slow".into(), vec![("echo".into(), "echo".into())])];
+        b.limits.parallel = 8;
         b.call = Arc::new(|_, _, args| {
             std::thread::sleep(std::time::Duration::from_millis(300));
             if args["n"] == 3 { Err("three failed".into()) } else { Ok(args["n"].clone()) }
@@ -591,6 +723,48 @@ mod tests {
     fn infinite_loop_is_interrupted() {
         let r = run("() => { while (true) {} }", &Bridge::none());
         assert!(r.error.is_some());
+    }
+
+    #[test]
+    fn each_run_gets_the_timeout_it_asks_for() {
+        let mut b = Bridge::none();
+        b.limits = Limits::default().with_timeout(Some(1)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(run("() => { while (true) {} }", &b).error.is_some());
+        let took = started.elapsed().as_millis();
+        assert!((1000..1900).contains(&took), "a 1 s run stopped after {took} ms");
+        // A long run may last longer than the default, never longer than the deployment allows.
+        b.limits = Limits::default().with_timeout(Some(4)).unwrap();
+        let r = run("() => { const end = Date.now() + 3000; while (Date.now() < end) {} return 'done'; }", &b);
+        assert_eq!((r.result, r.error), (Some(json!("done")), None));
+        let max = Limits::default().max_timeout;
+        assert_eq!(
+            Limits::default().with_timeout(Some(max + 1)),
+            Err(format!("timeout must be 1 to {max} seconds, not {}", max + 1))
+        );
+        assert!(Limits::default().with_timeout(Some(0)).is_err());
+    }
+
+    #[test]
+    fn limits_come_from_the_deployment() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        assert_eq!(Limits::from_vars(vars(&[])), Ok(Limits::default()));
+        let l = Limits::from_vars(vars(&[
+            ("COMPOSER_RUN_MEMORY_MB", "1024"),
+            ("COMPOSER_RUN_TIMEOUT", "120"),
+            ("COMPOSER_RUN_MAX_TIMEOUT", "7200"),
+            ("COMPOSER_RUN_PARALLEL", "32"),
+        ]))
+        .unwrap();
+        assert_eq!((l.memory_mb, l.timeout, l.max_timeout, l.parallel), (1024, 120, 7200, 32));
+        assert_eq!(l.questions, Limits::default().questions, "unset values keep their default");
+        assert!(Limits::from_vars(vars(&[("COMPOSER_RUN_MEMORY_MB", "lots")])).is_err());
+        assert!(Limits::from_vars(vars(&[("COMPOSER_RUN_PARALLEL", "0")])).is_err());
+        assert!(
+            Limits::from_vars(vars(&[("COMPOSER_RUN_TIMEOUT", "100"), ("COMPOSER_RUN_MAX_TIMEOUT", "50")])).is_err()
+        );
     }
 
     #[test]

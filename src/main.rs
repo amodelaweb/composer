@@ -175,6 +175,9 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let judge = Arc::new(judge::Judge::load(&models)?);
     // Events triggers emit and agents subscribe to.
     let bus = Arc::new(events::Bus::new(store.clone()));
+    // Run limits are deployment settings (`COMPOSER_RUN_*`); a bad value stops startup.
+    let limits = runtime::Limits::from_env().map_err(anyhow::Error::msg)?;
+    tracing::info!("{}", limits.describe());
     if !judge.config.models.is_empty() {
         tracing::info!("judge models: {}", judge.names().join(", "));
     }
@@ -193,6 +196,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         admin_url,
         judge,
         bus: bus.clone(),
+        limits,
     };
     // Triggers: schedules, webhooks and upstream events that run scripts and wake agents.
     let triggers = triggers::Triggers::new(triggers::dir(plugins), composer.clone(), bus, store.clone());

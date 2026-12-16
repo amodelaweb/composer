@@ -52,6 +52,9 @@ pub struct Script {
     /// Groups it belongs to, for discovery: `[finance]`.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Seconds of JavaScript each run may take; left out, the deployment default.
+    #[serde(default)]
+    pub timeout: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
