@@ -279,12 +279,17 @@ fn install_host<'js>(
     let host_call = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, ns: String, tool: String, args: Opt<Value<'js>>| -> rquickjs::Result<Promise<'js>> {
-            let mut made = calls.borrow_mut();
-            if made.len() >= MAX_CALLS {
-                return Err(Exception::throw_message(&ctx, &format!("call budget of {MAX_CALLS} per run exhausted")));
+            // Waits (`sleep`, `setTimeout`) are not upstream calls: no budget, no run-log entry.
+            if ns != HOST_NS {
+                let mut made = calls.borrow_mut();
+                if made.len() >= MAX_CALLS {
+                    return Err(Exception::throw_message(
+                        &ctx,
+                        &format!("call budget of {MAX_CALLS} per run exhausted"),
+                    ));
+                }
+                made.push(format!("{ns}.{tool}"));
             }
-            made.push(format!("{ns}.{tool}"));
-            drop(made);
             let json = to_json(&ctx, args.0)?;
             let (promise, resolve, reject) = ctx.promise()?;
             submit.submit(ns, tool, json, (resolve, reject));
@@ -349,7 +354,21 @@ fn install_host<'js>(
 }
 
 /// `ui.*` builds elicitation forms; each resolves to null when the human declines, cancels or cannot be asked.
+/// Namespace of the Composer's own host functions (`sleep`), served by the bridge.
+pub const HOST_NS: &str = "__composer";
+
 const UI_PRELUDE: &str = r#"
+// Waiting happens on the host, off the JavaScript clock (see the bridge's `sleep`).
+const pause = (ms) => call("__composer", "sleep", { ms: Math.max(0, Number(ms) || 0) });
+globalThis.sleep = async (ms) => { await pause(ms); };
+let timers = 0;
+const cancelled = new Set();
+globalThis.setTimeout = (fn, ms, ...args) => {
+  const id = ++timers;
+  pause(ms).then(() => { if (!cancelled.delete(id)) fn(...args); });
+  return id;
+};
+globalThis.clearTimeout = (id) => { cancelled.add(id); };
 const answer = (message, properties, required) => {
   const r = ask(String(message), { type: "object", properties, required });
   return r.action === "accept" ? (r.content || {}) : null;

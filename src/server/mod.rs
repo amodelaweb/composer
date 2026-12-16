@@ -376,10 +376,24 @@ impl Composer {
         let bus = self.bus.clone();
         let (store, writer) = (self.store.clone(), client.clone().unwrap_or_else(|| "agent".into()));
         let (judge, judged) = (self.judge.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let slept = Arc::new(std::sync::atomic::AtomicU64::new(0));
         runtime::Bridge {
             namespaces,
             // The executor runs on a blocking thread, so it may block on the async call.
             call: Arc::new(move |ns, tool, args| {
+                // `sleep` and `setTimeout`: waits on this thread, within the run's allowance.
+                if ns == runtime::HOST_NS {
+                    let ms = args["ms"].as_u64().unwrap_or(0);
+                    if tool != "sleep" || ms > MAX_SLEEP_MS {
+                        return Err(format!("sleep takes at most {} s at a time", MAX_SLEEP_MS / 1000));
+                    }
+                    let total = slept.fetch_add(ms, std::sync::atomic::Ordering::Relaxed) + ms;
+                    if total > MAX_SLEEP_PER_RUN_MS {
+                        return Err(format!("a run may wait {} s in all", MAX_SLEEP_PER_RUN_MS / 1000));
+                    }
+                    std::thread::sleep(Duration::from_millis(ms));
+                    return Ok(Value::Null);
+                }
                 let started = Instant::now();
                 let mut model_usage: Option<crate::judge::Usage> = None;
                 let out = (|| {
@@ -648,6 +662,9 @@ fn approve_in_chat(
 }
 
 const MEMORY_VERBS: [&str; 5] = ["get", "put", "delete", "list", "search"];
+/// Longest single `sleep` or `setTimeout`, and all of a run's waits together.
+const MAX_SLEEP_MS: u64 = 60_000;
+const MAX_SLEEP_PER_RUN_MS: u64 = 120_000;
 
 /// Most array items returned to the model; the rest are counted, not sent.
 const MAX_ITEMS: usize = 50;
@@ -1116,7 +1133,7 @@ impl Composer {
     }
 
     #[tool(
-        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. Returns {result, error, logs}."
+        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (60 s at most; setTimeout works too). To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. Returns {result, error, logs}."
     )]
     async fn execute(
         &self,
@@ -1708,6 +1725,29 @@ mod wire {
         let args = super::describe_args(&json!({"to": "a@x.com", "body": "line 1\nline 2", "n": 3}));
         assert_eq!(args, "  body: line 1 ⏎ line 2\n  n: 3\n  to: a@x.com");
         assert_eq!(super::describe_args(&json!({})), "  (no arguments)");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scripts_can_wait_with_sleep_and_timers() {
+        let url = server().await;
+        let (client, _) = connect(url, ProtocolVersion::LATEST, false).await;
+        let out = execute(
+            &client,
+            r#"async () => {
+                const t = Date.now();
+                await sleep(300);
+                let fired = false, cancelled = false;
+                setTimeout(() => { fired = true; }, 100);
+                const c = setTimeout(() => { cancelled = true; }, 50);
+                clearTimeout(c);
+                await sleep(200);
+                return [Date.now() - t >= 500, fired, cancelled];
+            }"#,
+        )
+        .await;
+        assert_eq!(out["result"], json!([true, true, false]), "{out}");
+        let too_long = execute(&client, "async () => sleep(61000)").await;
+        assert_eq!(too_long["error"], "sleep takes at most 60 s at a time");
     }
 
     #[tokio::test(flavor = "multi_thread")]
