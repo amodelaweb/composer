@@ -58,8 +58,12 @@ fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
     if RESERVED.contains(&namespace(&m.name).as_str()) {
         anyhow::bail!("plugin {} would shadow the built-in `{}` namespace; rename it", m.name, namespace(&m.name));
     }
+    if let Some(bad) = m.workspaces.iter().find(|w| !crate::auth::valid_workspace(w)) {
+        anyhow::bail!("plugin {}: workspace {bad:?} is not a valid name", m.name);
+    }
     let (provides, provides_calls) = load_provides(&m, plugin_dir)?;
     Ok(Some(Entry {
+        workspaces: m.workspaces,
         provides,
         provides_calls,
         namespace: namespace(&m.name),
@@ -139,6 +143,13 @@ pub struct Manifest {
     /// Capabilities this plugin implements for an account, through an adapter file.
     #[serde(default)]
     pub provides: Vec<ProvidesSpec>,
+    /// Workspaces that may see and call this connection. Absent: `default` only.
+    #[serde(default = "default_grants")]
+    pub workspaces: Vec<String>,
+}
+
+fn default_grants() -> Vec<String> {
+    vec![crate::auth::DEFAULT_WORKSPACE.into()]
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -288,6 +299,8 @@ struct Conn {
 
 pub struct Entry {
     pub name: String,
+    /// Workspaces granted this connection.
+    pub workspaces: Vec<String>,
     pub namespace: String,
     pub dir: PathBuf,
     pub risk: BTreeMap<String, String>,
@@ -310,6 +323,10 @@ pub struct Entry {
 
 impl Entry {
     /// Risk class from the manifest; anything outside the known classes is unclassified.
+    pub fn granted(&self, workspace: &str) -> bool {
+        self.workspaces.iter().any(|w| w == workspace)
+    }
+
     pub fn risk_of(&self, tool: &str) -> &str {
         match self.risk.get(tool) {
             Some(r) if policy::RISK_CLASSES.contains(&r.as_str()) => r,
@@ -477,6 +494,7 @@ impl Entry {
             env: vec![],
         };
         Entry {
+            workspaces: vec![crate::auth::DEFAULT_WORKSPACE.into()],
             namespace: namespace(name),
             name: name.into(),
             dir: PathBuf::new(),
@@ -672,13 +690,26 @@ impl Registry {
         Ok(registry)
     }
 
-    pub fn by_namespace(&self, ns: &str) -> Option<Arc<Entry>> {
-        self.entries().into_iter().find(|e| e.namespace == ns)
+    /// The connections granted to `workspace`.
+    pub fn entries_in(&self, workspace: &str) -> Vec<Arc<Entry>> {
+        self.entries().into_iter().filter(|e| e.granted(workspace)).collect()
+    }
+
+    /// A connection by namespace, if granted to `workspace`.
+    pub fn by_namespace(&self, workspace: &str, ns: &str) -> Option<Arc<Entry>> {
+        self.entries().into_iter().find(|e| e.namespace == ns && e.granted(workspace))
     }
 
     /// The gate for agent calls: runs, becomes a proposal (returned as `{status: "pending"}`), or is refused.
-    pub async fn call(&self, ns: &str, tool: &str, args: Value, ask: Option<Arc<AskFn>>) -> Result<Value, String> {
-        let entry = self.by_namespace(ns).ok_or_else(|| format!("unknown namespace {ns}"))?;
+    pub async fn call(
+        &self,
+        workspace: &str,
+        ns: &str,
+        tool: &str,
+        args: Value,
+        ask: Option<Arc<AskFn>>,
+    ) -> Result<Value, String> {
+        let entry = self.by_namespace(workspace, ns).ok_or_else(|| format!("unknown namespace {ns}"))?;
         let key = format!("{ns}.{tool}");
         let risk = entry.risk_of(tool).to_string();
         // Reserved before the call, so overlapping writes cannot all pass the hourly cap.
@@ -696,7 +727,7 @@ impl Registry {
         match outcome? {
             Outcome::Done(v) => Ok(v),
             Outcome::Pending(reason) => {
-                let p = self.approvals.propose(ns, tool, args, reason.clone());
+                let p = self.approvals.propose(workspace, ns, tool, args, reason.clone());
                 tracing::info!("proposal {} for {key}: {reason}", p.id);
                 Ok(serde_json::json!({"status": "pending", "proposalId": p.id, "reason": reason}))
             }
@@ -705,10 +736,13 @@ impl Registry {
 
     /// Runs an approved proposal with its stored arguments. Pin and class are re-checked: an
     /// approval never covers a tool whose definition changed since.
-    pub async fn approve(&self, id: &str) -> Result<Value, String> {
-        let p = self.approvals.start(id)?;
+    pub async fn approve(&self, workspace: &str, id: &str) -> Result<Value, String> {
+        let p = self.approvals.start(workspace, id)?;
         let outcome = async {
-            let entry = self.by_namespace(&p.namespace).ok_or_else(|| format!("unknown namespace {}", p.namespace))?;
+            // A grant withdrawn since the proposal was made withdraws the write too.
+            let entry = self
+                .by_namespace(workspace, &p.namespace)
+                .ok_or_else(|| format!("unknown namespace {}", p.namespace))?;
             let risk = entry.risk_of(&p.tool).to_string();
             let gate = |def: &Tool| match policy::decide(&entry.name, def, &risk, entry.pin_of(def), None, &p.args, 0) {
                 Decision::Deny(r) => Decision::Deny(r),
@@ -864,7 +898,7 @@ mod tests {
                 let started = Instant::now();
                 let calls = asks.into_iter().map(|ask| {
                     let registry = registry.clone();
-                    async move { registry.call("slow", "wait", serde_json::json!({}), ask).await.unwrap() }
+                    async move { registry.call("default", "slow", "wait", serde_json::json!({}), ask).await.unwrap() }
                 });
                 futures::future::join_all(calls).await;
                 started.elapsed().as_millis()

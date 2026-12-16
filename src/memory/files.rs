@@ -1,4 +1,5 @@
-//! Files backend: `<dir>/<ns>/<key>.json`, one readable JSON file per item, for material
+//! Files backend: `<dir>/<ns>/<key>.json` (`<dir>/<workspace>/<ns>/…` outside `default`), one
+//! readable JSON file per item, for material
 //! kept by hand and in git. Search scans the files; fine for the small sets this is meant for.
 
 use std::path::{Path, PathBuf};
@@ -56,13 +57,24 @@ impl FileStore {
         out
     }
 
+    /// Folders, and the folders inside them: another workspace's namespaces are
+    /// `<workspace>/<ns>`.
     fn namespaces(&self) -> Vec<String> {
-        std::fs::read_dir(&self.0)
+        let dirs = |d: &Path| -> Vec<String> {
+            std::fs::read_dir(d)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        };
+        dirs(&self.0)
             .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_dir())
-            .filter_map(|e| e.file_name().into_string().ok())
+            .flat_map(|top| {
+                let inner: Vec<String> = dirs(&self.0.join(&top)).into_iter().map(|n| format!("{top}/{n}")).collect();
+                std::iter::once(top).chain(inner)
+            })
             .collect()
     }
 }
@@ -95,9 +107,9 @@ impl MemoryStore for FileStore {
         Ok(self.items(ns).into_iter().filter(|i| i.key.starts_with(prefix)).take(limit).collect())
     }
 
-    fn search(&self, ns: Option<&str>, query: &str, limit: usize) -> Result<Vec<Item>, String> {
+    fn search(&self, ns: &dyn Fn(&str) -> bool, query: &str, limit: usize) -> Result<Vec<Item>, String> {
         let w = words(query);
-        let spaces = ns.map_or_else(|| self.namespaces(), |n| vec![n.to_string()]);
+        let spaces: Vec<String> = self.namespaces().into_iter().filter(|n| ns(n)).collect();
         Ok(spaces
             .iter()
             .flat_map(|n| self.items(n))

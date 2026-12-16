@@ -33,7 +33,9 @@ pub trait MemoryStore: Send + Sync {
     /// Keys in `ns` starting with `prefix`, sorted by key.
     fn list(&self, ns: &str, prefix: &str, limit: usize) -> Result<Vec<Item>, String>;
     /// Every word of `query` must appear in the key or value. Best matches first.
-    fn search(&self, ns: Option<&str>, query: &str, limit: usize) -> Result<Vec<Item>, String>;
+    /// Items whose namespace `ns` accepts and whose key or value holds every word of `query`;
+    /// the namespace filter applies before `limit`.
+    fn search(&self, ns: &dyn Fn(&str) -> bool, query: &str, limit: usize) -> Result<Vec<Item>, String>;
 }
 
 pub fn open(spec: &str) -> anyhow::Result<Arc<dyn MemoryStore>> {
@@ -69,55 +71,69 @@ pub fn check_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `memory.*` from snippets: `get`, `put`, `delete`, `list`, `search`, all in agent namespaces.
-pub fn call(store: &dyn MemoryStore, verb: &str, args: &Value, by: &str) -> Result<Value, String> {
+/// `memory.*` from snippets: `get`, `put`, `delete`, `list`, `search`, all in agent namespaces
+/// of `workspace`. Namespaces are stored scoped (`auth::scoped`) and shown plain.
+pub fn call(store: &dyn MemoryStore, workspace: &str, verb: &str, args: &Value, by: &str) -> Result<Value, String> {
     let s = |k: &str| args.get(k).and_then(Value::as_str);
     let need = |k: &str| s(k).ok_or_else(|| format!("memory.{verb}: missing {k}"));
+    // The agent's namespace `n`, checked, as stored.
+    let stored = |k: &str| -> Result<String, String> {
+        let n = need(k)?;
+        check_ns(n, false)?;
+        Ok(crate::auth::scoped(workspace, n))
+    };
+    let mine = |stored_ns: &str| -> Option<String> {
+        let plain = if workspace == crate::auth::DEFAULT_WORKSPACE {
+            Some(stored_ns).filter(|n| !n.contains('/'))
+        } else {
+            stored_ns.strip_prefix(workspace).and_then(|r| r.strip_prefix('/'))
+        };
+        plain.map(str::to_string)
+    };
     let limit = args.get("limit").and_then(Value::as_u64).map_or(20, |l| (l as usize).min(MAX_LIST));
     let shown = |items: Vec<Item>| {
         json!(
             items
                 .into_iter()
-                .map(|i| json!({"ns": i.ns, "key": i.key, "value": i.value, "updatedAt": i.updated_at}))
+                .map(|i| json!({"ns": mine(&i.ns), "key": i.key, "value": i.value, "updatedAt": i.updated_at}))
                 .collect::<Vec<_>>()
         )
     };
     match verb {
         "get" => {
-            let (ns, key) = (need("ns")?, need("key")?);
-            check_ns(ns, false)?;
-            Ok(store.get(ns, key)?.map_or(Value::Null, |i| i.value))
+            let (ns, key) = (stored("ns")?, need("key")?);
+            Ok(store.get(&ns, key)?.map_or(Value::Null, |i| i.value))
         }
         "put" => {
-            let (ns, key) = (need("ns")?, need("key")?);
-            check_ns(ns, false)?;
+            let (ns, key) = (stored("ns")?, need("key")?);
             check_key(key)?;
             let value = args.get("value").cloned().ok_or("memory.put: missing value")?;
             let size = value.to_string().len();
             if size > MAX_VALUE_BYTES {
                 return Err(format!("memory.put: value is {size} bytes, over {MAX_VALUE_BYTES}"));
             }
-            store.put(&Item { ns: ns.into(), key: key.into(), value, by: by.into(), updated_at: now_ms() })?;
+            store.put(&Item { ns, key: key.into(), value, by: by.into(), updated_at: now_ms() })?;
             Ok(json!({"saved": true}))
         }
         "delete" => {
-            let (ns, key) = (need("ns")?, need("key")?);
-            check_ns(ns, false)?;
-            Ok(json!({"deleted": store.delete(ns, key)?}))
+            let (ns, key) = (stored("ns")?, need("key")?);
+            Ok(json!({"deleted": store.delete(&ns, key)?}))
         }
         "list" => {
-            let ns = need("ns")?;
-            check_ns(ns, false)?;
-            Ok(shown(store.list(ns, s("prefix").unwrap_or(""), limit)?))
+            let ns = stored("ns")?;
+            Ok(shown(store.list(&ns, s("prefix").unwrap_or(""), limit)?))
         }
         "search" => {
             let query = need("query")?;
-            if let Some(ns) = s("ns") {
-                check_ns(ns, false)?;
-            }
-            let found = store.search(s("ns"), query, limit)?;
-            // Agent searches never see the Composer's own namespaces.
-            Ok(shown(found.into_iter().filter(|i| !i.ns.starts_with('_')).collect()))
+            let found = match s("ns") {
+                Some(_) => {
+                    let ns = stored("ns")?;
+                    store.search(&|n| n == ns, query, limit)?
+                }
+                // This workspace's namespaces only, never the Composer's own (`_`).
+                None => store.search(&|n| mine(n).is_some_and(|p| !p.starts_with('_')), query, limit)?,
+            };
+            Ok(shown(found))
         }
         _ => Err(format!("memory has no {verb}")),
     }
@@ -146,12 +162,12 @@ impl MemoryStore for InMemory {
         let all = self.0.lock().expect("store lock");
         Ok(all.values().filter(|i| i.ns == ns && i.key.starts_with(prefix)).take(limit).cloned().collect())
     }
-    fn search(&self, ns: Option<&str>, query: &str, limit: usize) -> Result<Vec<Item>, String> {
+    fn search(&self, ns: &dyn Fn(&str) -> bool, query: &str, limit: usize) -> Result<Vec<Item>, String> {
         let w = words(query);
         let all = self.0.lock().expect("store lock");
         Ok(all
             .values()
-            .filter(|i| ns.is_none_or(|n| i.ns == n))
+            .filter(|i| ns(&i.ns))
             .filter(|i| {
                 let text = format!("{} {}", i.key, i.value).to_lowercase();
                 w.iter().all(|w| text.contains(w))
@@ -171,7 +187,7 @@ pub(crate) mod tests {
     /// The same behaviour from every backend.
     pub fn contract(store: &dyn MemoryStore) {
         let put = |ns: &str, key: &str, v: serde_json::Value| {
-            call(store, "put", &json!({"ns": ns, "key": key, "value": v}), "token:test")
+            call(store, "default", "put", &json!({"ns": ns, "key": key, "value": v}), "token:test")
         };
         put("notes", "prof:smith", json!({"text": "Grades due Friday for the algebra course"})).unwrap();
         put("notes", "prof:jones", json!({"text": "Lab report deadline moved"})).unwrap();
@@ -179,37 +195,58 @@ pub(crate) mod tests {
         put("notes", "prof:smith", json!({"text": "Grades due Monday for the algebra course"})).unwrap();
 
         assert_eq!(
-            call(store, "get", &json!({"ns": "notes", "key": "prof:smith"}), "x").unwrap()["text"],
+            call(store, "default", "get", &json!({"ns": "notes", "key": "prof:smith"}), "x").unwrap()["text"],
             "Grades due Monday for the algebra course"
         );
-        assert_eq!(call(store, "get", &json!({"ns": "notes", "key": "nope"}), "x").unwrap(), json!(null));
-        let listed = call(store, "list", &json!({"ns": "notes", "prefix": "prof:"}), "x").unwrap();
+        assert_eq!(call(store, "default", "get", &json!({"ns": "notes", "key": "nope"}), "x").unwrap(), json!(null));
+        let listed = call(store, "default", "list", &json!({"ns": "notes", "prefix": "prof:"}), "x").unwrap();
         assert_eq!(
             listed.as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap()).collect::<Vec<_>>(),
             ["prof:jones", "prof:smith"]
         );
 
         // Updated text is what search sees; words match in any order and case.
-        let hits = call(store, "search", &json!({"query": "ALGEBRA monday"}), "x").unwrap();
+        let hits = call(store, "default", "search", &json!({"query": "ALGEBRA monday"}), "x").unwrap();
         assert_eq!(hits.as_array().unwrap().len(), 1);
-        assert!(call(store, "search", &json!({"query": "friday"}), "x").unwrap().as_array().unwrap().is_empty());
-        let scoped = call(store, "search", &json!({"query": "deadline", "ns": "rules"}), "x").unwrap();
+        assert!(
+            call(store, "default", "search", &json!({"query": "friday"}), "x").unwrap().as_array().unwrap().is_empty()
+        );
+        let scoped = call(store, "default", "search", &json!({"query": "deadline", "ns": "rules"}), "x").unwrap();
         assert_eq!(scoped.as_array().unwrap().len(), 1);
         // Query syntax is data, not FTS operators.
-        assert!(call(store, "search", &json!({"query": "\"unbalanced OR ( NEAR*"}), "x").is_ok());
+        assert!(call(store, "default", "search", &json!({"query": "\"unbalanced OR ( NEAR*"}), "x").is_ok());
 
-        assert_eq!(call(store, "delete", &json!({"ns": "notes", "key": "prof:jones"}), "x").unwrap()["deleted"], true);
-        assert_eq!(call(store, "get", &json!({"ns": "notes", "key": "prof:jones"}), "x").unwrap(), json!(null));
+        // Another workspace has its own `notes`, and neither sees the other's.
+        let research = |verb: &str, args: serde_json::Value| call(store, "research", verb, &args, "x").unwrap();
+        research("put", json!({"ns": "notes", "key": "prof:smith", "value": {"text": "algebra seminar Monday"}}));
+        assert_eq!(research("get", json!({"ns": "notes", "key": "prof:smith"}))["text"], "algebra seminar Monday");
+        assert_eq!(research("list", json!({"ns": "notes"})).as_array().unwrap().len(), 1);
+        let found = research("search", json!({"query": "algebra monday"}));
+        assert_eq!(found.as_array().unwrap().len(), 1);
+        assert_eq!(found[0]["ns"], "notes", "namespaces are shown without the workspace");
+        let mine = call(store, "default", "search", &json!({"query": "algebra monday"}), "x").unwrap();
+        assert_eq!(mine.as_array().unwrap().len(), 1);
+        assert_eq!(mine[0]["value"]["text"], "Grades due Monday for the algebra course");
+        assert!(research("get", json!({"ns": "rules", "key": "deadline"})).is_null());
+
+        assert_eq!(
+            call(store, "default", "delete", &json!({"ns": "notes", "key": "prof:jones"}), "x").unwrap()["deleted"],
+            true
+        );
+        assert_eq!(
+            call(store, "default", "get", &json!({"ns": "notes", "key": "prof:jones"}), "x").unwrap(),
+            json!(null)
+        );
 
         assert!(
-            call(store, "put", &json!({"ns": "_proposals", "key": "k", "value": 1}), "x")
+            call(store, "default", "put", &json!({"ns": "_proposals", "key": "k", "value": 1}), "x")
                 .unwrap_err()
                 .contains("reserved")
         );
-        assert!(call(store, "put", &json!({"ns": "Bad NS", "key": "k", "value": 1}), "x").is_err());
-        assert!(call(store, "put", &json!({"ns": "n", "key": "a/b", "value": 1}), "x").is_err());
+        assert!(call(store, "default", "put", &json!({"ns": "Bad NS", "key": "k", "value": 1}), "x").is_err());
+        assert!(call(store, "default", "put", &json!({"ns": "n", "key": "a/b", "value": 1}), "x").is_err());
         assert!(
-            call(store, "put", &json!({"ns": "n", "key": "big", "value": "x".repeat(70_000)}), "x")
+            call(store, "default", "put", &json!({"ns": "n", "key": "big", "value": "x".repeat(70_000)}), "x")
                 .unwrap_err()
                 .contains("over")
         );
@@ -231,7 +268,7 @@ pub(crate) mod tests {
         contract(open(&spec).unwrap().as_ref());
         let again = open(&spec).unwrap();
         assert_eq!(
-            call(again.as_ref(), "get", &json!({"ns": "rules", "key": "deadline"}), "x").unwrap(),
+            call(again.as_ref(), "default", "get", &json!({"ns": "rules", "key": "deadline"}), "x").unwrap(),
             json!("subject contains deadline")
         );
     }

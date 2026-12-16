@@ -34,6 +34,8 @@ pub const NEXT_POLL_MS: u64 = 30_000;
 
 /// An event type a trigger declared.
 pub struct EventType {
+    /// The workspace whose agents may subscribe.
+    pub workspace: String,
     pub name: String,
     pub description: String,
     fields: BTreeMap<String, Field>,
@@ -48,7 +50,21 @@ impl EventType {
             return Err(format!("event name {name:?} must be letters, digits and . _ -"));
         }
         let fields = judge::parse_fields(payload, &format!("event {name}"))?;
-        Ok(Self { name: name.into(), description: description.trim().into(), fields })
+        Ok(Self {
+            workspace: crate::auth::DEFAULT_WORKSPACE.into(),
+            name: name.into(),
+            description: description.trim().into(),
+            fields,
+        })
+    }
+
+    pub fn in_workspace(self, workspace: &str) -> Self {
+        Self { workspace: workspace.into(), ..self }
+    }
+
+    /// Where its occurrences are kept and how the bus knows it: see `auth::scoped`.
+    pub fn key(&self) -> String {
+        crate::auth::scoped(&self.workspace, &self.name)
     }
 
     /// As `events/list` describes it.
@@ -68,6 +84,8 @@ impl EventType {
 pub struct Occurrence {
     pub seq: u64,
     pub event_id: String,
+    /// The type's key (workspace-scoped); `name` is what subscribers see.
+    pub key: String,
     pub name: String,
     pub timestamp: String,
     pub data: Value,
@@ -99,15 +117,27 @@ impl Bus {
 
     /// Replaces the declared event types (triggers are reloaded as a set).
     pub fn set_types(&self, types: Vec<EventType>) {
-        *self.types.write().expect("types lock") = types.into_iter().map(|t| (t.name.clone(), t)).collect();
+        *self.types.write().expect("types lock") = types.into_iter().map(|t| (t.key(), t)).collect();
     }
 
-    pub fn list(&self) -> Vec<Value> {
-        self.types.read().expect("types lock").values().map(EventType::describe).collect()
+    /// The event types of `workspace`.
+    pub fn list(&self, workspace: &str) -> Vec<Value> {
+        self.types
+            .read()
+            .expect("types lock")
+            .values()
+            .filter(|t| t.workspace == workspace)
+            .map(EventType::describe)
+            .collect()
     }
 
-    pub fn has(&self, name: &str) -> bool {
-        self.types.read().expect("types lock").contains_key(name)
+    /// Below, `key` is a type's key (`auth::scoped(workspace, name)`).
+    pub fn has(&self, key: &str) -> bool {
+        self.types.read().expect("types lock").contains_key(key)
+    }
+
+    fn name_of(&self, key: &str) -> String {
+        self.types.read().expect("types lock").get(key).map_or_else(|| key.to_string(), |t| t.name.clone())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Occurrence> {
@@ -140,8 +170,15 @@ impl Bus {
             return Ok(false);
         }
         let seq = self.head(name)? + 1;
-        let event_id = event_id.map_or_else(|| format!("{name}-{seq}"), str::to_string);
-        let occ = Occurrence { seq, event_id, name: name.into(), timestamp: rfc3339(now_ms()), data };
+        let event_id = event_id.map_or_else(|| format!("{}-{seq}", self.name_of(name)), str::to_string);
+        let occ = Occurrence {
+            seq,
+            event_id,
+            key: name.into(),
+            name: self.name_of(name),
+            timestamp: rfc3339(now_ms()),
+            data,
+        };
         self.put(
             &format!("occ:{name}:{seq:020}"),
             json!({"eventId": occ.event_id, "timestamp": occ.timestamp, "data": occ.data}),
@@ -188,7 +225,7 @@ impl Bus {
         let oldest_kept = head.saturating_sub(RETAIN as u64) + 1;
         let mut truncated = after + 1 < oldest_kept && after < head;
         let min_ms = max_age_ms.map(|a| now_ms().saturating_sub(a));
-        let mut events = Vec::new();
+        let (mut events, plain) = (Vec::new(), self.name_of(name));
         for item in self.store.list(NS, &format!("occ:{name}:"), usize::MAX)? {
             let Some(seq) = position(&item.key) else { continue };
             if seq <= after {
@@ -206,7 +243,8 @@ impl Bus {
             events.push(Occurrence {
                 seq,
                 event_id: item.value["eventId"].as_str().unwrap_or_default().to_string(),
-                name: name.into(),
+                key: name.into(),
+                name: plain.clone(),
                 timestamp: item.value["timestamp"].as_str().unwrap_or_default().to_string(),
                 data: item.value["data"].clone(),
             });

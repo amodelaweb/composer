@@ -42,6 +42,7 @@ impl RunLog {
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
+        workspace: &str,
         code: &str,
         script: Option<&str>,
         client: Option<&str>,
@@ -53,6 +54,7 @@ impl RunLog {
     ) {
         self.append(json!({
             "ts": now_ms(),
+            "workspace": workspace,
             "tool": "execute",
             "script": script,
             "client": client,
@@ -67,9 +69,18 @@ impl RunLog {
     }
 
     /// One upstream call. Outcome: ok, pending (proposal made), denied or error.
-    pub fn record_call(&self, tool: &str, client: Option<&str>, outcome: &str, took: Duration, result_bytes: usize) {
+    pub fn record_call(
+        &self,
+        workspace: &str,
+        tool: &str,
+        client: Option<&str>,
+        outcome: &str,
+        took: Duration,
+        result_bytes: usize,
+    ) {
         self.append(json!({
             "ts": now_ms(),
+            "workspace": workspace,
             "type": "call",
             "tool": tool,
             "client": client,
@@ -83,6 +94,7 @@ impl RunLog {
     #[allow(clippy::too_many_arguments)]
     pub fn record_model(
         &self,
+        workspace: &str,
         tool: &str,
         client: Option<&str>,
         outcome: &str,
@@ -99,6 +111,7 @@ impl RunLog {
             "outcome": outcome,
             "duration_ms": took.as_millis() as u64,
             "result_bytes": result_bytes,
+            "workspace": workspace,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
         }));
@@ -149,8 +162,9 @@ fn round(x: f64) -> f64 {
 }
 
 /// Usage over the last `days`: runs, scripts versus raw code, per-tool calls, estimated tokens,
-/// and raw snippets that keep coming back (candidates to save as scripts).
-pub fn stats(path: &Path, days: u32) -> Value {
+/// and raw snippets that keep coming back (candidates to save as scripts). With `workspace`,
+/// only that workspace's records (those written before workspaces count as `default`).
+pub fn stats(path: &Path, days: u32, workspace: Option<&str>) -> Value {
     let since = now_ms().saturating_sub(u64::from(days) * 86_400_000);
     let (mut runs, mut named, mut raw) = (Agg::default(), Agg::default(), Agg::default());
     let mut scripts: BTreeMap<String, Agg> = BTreeMap::new();
@@ -165,6 +179,9 @@ pub fn stats(path: &Path, days: u32) -> Value {
     for line in lines {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         if v["ts"].as_u64().unwrap_or(0) < since {
+            continue;
+        }
+        if workspace.is_some_and(|w| v["workspace"].as_str().unwrap_or(crate::auth::DEFAULT_WORKSPACE) != w) {
             continue;
         }
         let (ms, bytes) = (v["duration_ms"].as_u64().unwrap_or(0), v["result_bytes"].as_u64().unwrap_or(0));
@@ -237,6 +254,7 @@ mod tests {
         let snippet = "async () => (await todoist.findTasks({ searchText: 'grades' })).tasks.map(t => t.content)";
         for _ in 0..3 {
             log.record(
+                "default",
                 snippet,
                 None,
                 Some("token:dev"),
@@ -248,6 +266,7 @@ mod tests {
             );
         }
         log.record(
+            "default",
             r#"async () => await scripts["today"]({})"#,
             Some("today"),
             Some("keycloak:santi"),
@@ -257,15 +276,15 @@ mod tests {
             0,
             &[],
         );
-        log.record("async () => { throw 1 }", None, None, Duration::from_millis(5), false, 0, 0, &[]);
-        log.record_call("todoist.find-tasks", None, "ok", Duration::from_millis(80), 300);
-        log.record_call("todoist.find-tasks", None, "ok", Duration::from_millis(120), 300);
-        log.record_call("todoist.add-tasks", None, "pending", Duration::from_millis(3), 60);
-        log.record_call("todoist.delete-object", None, "denied", Duration::from_millis(1), 0);
-        log.record_model("judge.local.classify", None, "ok", Duration::from_millis(400), 20, 900, 12);
-        log.record_model("judge.local.classify", None, "ok", Duration::from_millis(300), 20, 700, 10);
+        log.record("default", "async () => { throw 1 }", None, None, Duration::from_millis(5), false, 0, 0, &[]);
+        log.record_call("default", "todoist.find-tasks", None, "ok", Duration::from_millis(80), 300);
+        log.record_call("default", "todoist.find-tasks", None, "ok", Duration::from_millis(120), 300);
+        log.record_call("default", "todoist.add-tasks", None, "pending", Duration::from_millis(3), 60);
+        log.record_call("default", "todoist.delete-object", None, "denied", Duration::from_millis(1), 0);
+        log.record_model("default", "judge.local.classify", None, "ok", Duration::from_millis(400), 20, 900, 12);
+        log.record_model("default", "judge.local.classify", None, "ok", Duration::from_millis(300), 20, 700, 10);
 
-        let s = stats(&path, 7);
+        let s = stats(&path, 7, None);
         assert_eq!(s["runs"]["count"], 5);
         assert_eq!(s["runs"]["okRate"], 0.8);
         assert_eq!(s["namedShare"], 0.2);

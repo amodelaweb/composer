@@ -1,6 +1,10 @@
 //! Front door authentication: named static tokens and any number of OIDC providers
-//! (Authentik, Keycloak, any OpenID issuer). Every caller becomes a `Principal` with Composer
-//! scopes; tools and routes check them.
+//! (Authentik, Keycloak, any OpenID issuer). Every caller becomes a `Principal` acting in one
+//! workspace, with the Composer scopes it holds there; tools and routes check them.
+//!
+//! Scopes come from two places. Token scopes and OIDC grants apply to the `default`
+//! workspace, as before workspaces existed. Memberships in `workspaces` give a role in a named
+//! workspace to a user, a group (a value of the provider's scopes claim) or a token.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,11 +28,72 @@ const JWKS_TTL: Duration = Duration::from_secs(600);
 const JWKS_REFETCH: Duration = Duration::from_secs(60);
 const LEEWAY_SECS: u64 = 60;
 
+/// The workspace `/mcp` serves, and the one data from before workspaces belongs to.
+pub const DEFAULT_WORKSPACE: &str = "default";
+
 #[derive(Debug, Clone)]
 pub struct Principal {
     /// `token:<name>` or `<provider>:<user>`.
     pub name: String,
+    /// Values of the provider's scopes claim; memberships match on them.
+    pub groups: BTreeSet<String>,
+    /// The workspace this request acts in.
+    pub workspace: String,
+    /// What it may do there.
     pub scopes: BTreeSet<String>,
+}
+
+/// Lowercase letters, digits and `-`, starting with a letter, at most 40.
+pub fn valid_workspace(name: &str) -> bool {
+    name.len() <= 40
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Runner,
+    Approver,
+}
+
+impl Role {
+    fn scopes(self) -> &'static [&'static str] {
+        match self {
+            Role::Viewer => &["search"],
+            Role::Runner => &["search", "execute"],
+            Role::Approver => &["search", "execute", "approve"],
+        }
+    }
+}
+
+/// One of `user` (`<provider>:<user>`), `group` or `token` (a token's name), and its role.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Member {
+    pub user: Option<String>,
+    pub group: Option<String>,
+    pub token: Option<String>,
+    pub role: Role,
+}
+
+impl Member {
+    fn matches(&self, p: &Principal) -> bool {
+        match (&self.user, &self.group, &self.token) {
+            (Some(u), None, None) => &p.name == u,
+            (None, Some(g), None) => p.groups.contains(g),
+            (None, None, Some(t)) => p.name.strip_prefix("token:") == Some(t.as_str()),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    #[serde(default)]
+    pub members: Vec<Member>,
 }
 
 impl Principal {
@@ -50,6 +115,9 @@ pub struct AuthConfig {
     /// Sign-in through one of the `oidc` providers: for the admin page, and for MCP clients,
     /// which then need only this server's URL (it registers them and issues their tokens).
     pub login: Option<Login>,
+    /// Workspaces besides `default` (which always exists), and who may act in each.
+    #[serde(default)]
+    pub workspaces: BTreeMap<String, WorkspaceConfig>,
 }
 
 /// People sign in with the authorization-code flow at the provider; the access token that comes
@@ -124,6 +192,7 @@ pub struct Auth {
     http: reqwest::Client,
     /// Tokens this server issued to MCP clients (set once the store is open).
     issuer: std::sync::OnceLock<std::sync::Arc<crate::issuer::Issuer>>,
+    workspaces: BTreeMap<String, Vec<Member>>,
 }
 
 fn scopes(list: &[String], context: &str) -> anyhow::Result<BTreeSet<String>> {
@@ -209,14 +278,32 @@ impl Auth {
         if tokens.is_empty() && providers.is_empty() {
             bail!("no authentication configured: add tokens or oidc providers to auth.yaml, or set COMPOSER_DEV_TOKEN");
         }
-        Ok(Self { resource, login, tokens, providers, http: reqwest::Client::new(), issuer: Default::default() })
+        let mut workspaces = BTreeMap::from([(DEFAULT_WORKSPACE.to_string(), vec![])]);
+        for (name, w) in config.workspaces {
+            if !valid_workspace(&name) {
+                bail!("workspace {name:?}: use lowercase letters, digits and -, starting with a letter");
+            }
+            for m in &w.members {
+                if [&m.user, &m.group, &m.token].iter().filter(|x| x.is_some()).count() != 1 {
+                    bail!("workspace {name}: each member names exactly one of user, group or token");
+                }
+            }
+            workspaces.insert(name, w.members);
+        }
+        Ok(Self {
+            resource,
+            login,
+            tokens,
+            providers,
+            http: reqwest::Client::new(),
+            issuer: Default::default(),
+            workspaces,
+        })
     }
 
-    pub fn set_issuer(&self, issuer: std::sync::Arc<crate::issuer::Issuer>) {
-        let _ = self.issuer.set(issuer);
-    }
-
-    pub async fn authenticate(&self, bearer: &str) -> Result<Principal, String> {
+    /// Who `bearer` is, with its token scopes and grants (those of `default`), before any
+    /// workspace is chosen.
+    pub async fn identify(&self, bearer: &str) -> Result<Principal, String> {
         if bearer.starts_with(crate::issuer::ACCESS_PREFIX) {
             return self.issuer.get().ok_or("no token issuer")?.verify(bearer);
         }
@@ -232,10 +319,46 @@ impl Auth {
         for (name, h, scopes) in &self.tokens {
             let same = h.iter().zip(hash.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
             if same {
-                found = Some(Principal { name: format!("token:{name}"), scopes: scopes.clone() });
+                found = Some(Principal {
+                    name: format!("token:{name}"),
+                    groups: BTreeSet::new(),
+                    workspace: DEFAULT_WORKSPACE.into(),
+                    scopes: scopes.clone(),
+                });
             }
         }
         found.ok_or_else(|| "invalid token".into())
+    }
+
+    /// `who` acting in `workspace`: its scopes there. None for a workspace that does not exist.
+    pub fn resolve(&self, who: &Principal, workspace: &str) -> Option<Principal> {
+        let members = self.workspaces.get(workspace)?;
+        let mut scopes = if workspace == DEFAULT_WORKSPACE { who.scopes.clone() } else { BTreeSet::new() };
+        for m in members.iter().filter(|m| m.matches(who)) {
+            scopes.extend(m.role.scopes().iter().map(|s| s.to_string()));
+        }
+        Some(Principal { workspace: workspace.into(), scopes, ..who.clone() })
+    }
+
+    /// Workspaces where `who` holds any scope.
+    pub fn workspaces_of(&self, who: &Principal) -> Vec<String> {
+        self.workspaces.keys().filter(|w| self.resolve(who, w).is_some_and(|p| !p.scopes.is_empty())).cloned().collect()
+    }
+
+    pub fn set_issuer(&self, issuer: std::sync::Arc<crate::issuer::Issuer>) {
+        let _ = self.issuer.set(issuer);
+    }
+
+    /// `bearer` acting in `workspace`. An unknown workspace is an error; a known one where the
+    /// caller holds nothing yields a principal without scopes, which every check refuses.
+    pub async fn authenticate_in(&self, bearer: &str, workspace: &str) -> Result<Principal, String> {
+        let who = self.identify(bearer).await?;
+        self.resolve(&who, workspace).ok_or_else(|| format!("no workspace {workspace}"))
+    }
+
+    /// `bearer` in the default workspace (the admin page and tests).
+    pub async fn authenticate(&self, bearer: &str) -> Result<Principal, String> {
+        self.authenticate_in(bearer, DEFAULT_WORKSPACE).await
     }
 
     pub fn login(&self) -> Option<(&Login, &str)> {
@@ -246,10 +369,11 @@ impl Auth {
         self.resource.as_deref()
     }
 
-    /// RFC 9728 protected resource metadata, so MCP clients can find the authorization servers.
-    pub fn metadata(&self) -> Value {
+    /// RFC 9728 protected resource metadata for the MCP endpoint of `workspace`, so MCP clients
+    /// can find the authorization servers.
+    pub fn metadata(&self, workspace: &str) -> Value {
         json!({
-            "resource": self.resource.as_ref().map(|r| format!("{r}/mcp")),
+            "resource": self.resource.as_ref().map(|r| format!("{r}{}/mcp", prefix(workspace))),
             // With a login, this server is the authorization server MCP clients use (it can
             // register them); otherwise they go to the providers directly.
             "authorization_servers": match (&self.login, &self.resource) {
@@ -276,15 +400,32 @@ impl Auth {
         hosts
     }
 
-    /// `WWW-Authenticate` value for a 401.
-    pub fn challenge(&self) -> String {
+    /// `WWW-Authenticate` value for a 401 on `workspace`'s endpoints.
+    pub fn challenge(&self, workspace: &str) -> String {
         match &self.resource {
-            Some(r) => {
-                format!(r#"Bearer error="invalid_token", resource_metadata="{r}/.well-known/oauth-protected-resource""#)
-            }
+            Some(r) => format!(
+                r#"Bearer error="invalid_token", resource_metadata="{r}/.well-known/oauth-protected-resource{}""#,
+                if workspace == DEFAULT_WORKSPACE { String::new() } else { format!("{}/mcp", prefix(workspace)) }
+            ),
             None => r#"Bearer error="invalid_token""#.into(),
         }
     }
+}
+
+/// A name as stored for `workspace`: `default` keeps bare names (data from before workspaces),
+/// others get `<workspace>/`. No user-facing name may contain `/`, so the two cannot collide.
+pub fn scoped(workspace: &str, name: &str) -> String {
+    if workspace == DEFAULT_WORKSPACE { name.to_string() } else { format!("{workspace}/{name}") }
+}
+
+/// URL path prefix of a workspace: none for `default`, `/w/<name>` otherwise.
+pub fn prefix(workspace: &str) -> String {
+    if workspace == DEFAULT_WORKSPACE { String::new() } else { format!("/w/{workspace}") }
+}
+
+/// The workspace a request path names (`/w/<name>/…`), else `default`.
+pub fn workspace_in_path(path: &str) -> &str {
+    path.strip_prefix("/w/").and_then(|rest| rest.split('/').next()).unwrap_or(DEFAULT_WORKSPACE)
 }
 
 /// The `iss` of a JWT, read without verifying it, only to pick the provider that will verify.
@@ -327,21 +468,23 @@ impl Provider {
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
             _ => vec![],
         };
-        for v in values {
-            if let Some(mapped) = self.cfg.grants.get(&v) {
+        for v in &values {
+            if let Some(mapped) = self.cfg.grants.get(v) {
                 granted.extend(mapped.iter().cloned());
             } else if let Some(s) = v.strip_prefix("composer:").filter(|s| SCOPES.contains(s)) {
                 granted.insert(s.to_string());
             }
         }
-        if granted.is_empty() {
-            return Err(format!("{}: token grants no Composer scopes", self.cfg.name));
-        }
         let who = ["preferred_username", "email", "sub"]
             .iter()
             .find_map(|c| claims.get(*c).and_then(Value::as_str))
             .unwrap_or("unknown");
-        Ok(Principal { name: format!("{}:{who}", self.cfg.name), scopes: granted })
+        Ok(Principal {
+            name: format!("{}:{who}", self.cfg.name),
+            groups: values.into_iter().collect(),
+            workspace: DEFAULT_WORKSPACE.into(),
+            scopes: granted,
+        })
     }
 
     /// The signing key, from a cached key set refreshed on expiry or on an unknown `kid`.
@@ -486,6 +629,54 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_roles_come_from_memberships() {
+        let issuer = idp().await;
+        let cfg: AuthConfig = serde_norway::from_str(&format!(
+            "resource: https://composer.test\noidc:\n  - name: keycloak\n    issuer: {issuer}\n    scopes_claim: groups\n    grants:\n      composer-admins: [search, execute, approve]\nworkspaces:\n  research:\n    members:\n      - {{ group: lab, role: runner }}\n      - {{ user: \"keycloak:ana\", role: approver }}\n      - {{ token: dev, role: viewer }}\n"
+        ))
+        .unwrap();
+        let a = Auth::from_config(cfg, Some("devtok".into()), None).unwrap();
+        let claims = |who: &str, groups: &[&str]| json!({"iss": issuer, "aud": "https://composer.test/mcp", "exp": now() + 300, "preferred_username": who, "groups": groups});
+
+        // A lab member holds nothing in default and runs code in research.
+        let ben = sign(claims("ben", &["lab"]), "k1");
+        assert!(a.authenticate(&ben).await.unwrap().scopes.is_empty());
+        let in_lab = a.authenticate_in(&ben, "research").await.unwrap();
+        assert_eq!(
+            (in_lab.workspace.as_str(), in_lab.can("execute"), in_lab.can("approve")),
+            ("research", true, false)
+        );
+
+        // A named user, and a token, by their own entries.
+        let ana = sign(claims("ana", &[]), "k1");
+        assert!(a.authenticate_in(&ana, "research").await.unwrap().can("approve"));
+        let dev = a.authenticate_in("devtok", "research").await.unwrap();
+        assert!(dev.can("search") && !dev.can("execute"));
+
+        // Default-workspace grants do not carry over to another workspace.
+        let admin = sign(claims("root", &["composer-admins"]), "k1");
+        assert!(a.authenticate(&admin).await.unwrap().can("approve"));
+        assert!(a.authenticate_in(&admin, "research").await.unwrap().scopes.is_empty());
+        assert_eq!(a.workspaces_of(&a.identify(&admin).await.unwrap()), ["default"]);
+        assert_eq!(a.workspaces_of(&a.identify(&ben).await.unwrap()), ["research"]);
+
+        assert_eq!(a.authenticate_in("devtok", "nowhere").await.unwrap_err(), "no workspace nowhere");
+        assert_eq!(super::workspace_in_path("/w/research/mcp"), "research");
+        assert_eq!(super::workspace_in_path("/mcp"), "default");
+        assert_eq!(a.metadata("research")["resource"], "https://composer.test/w/research/mcp");
+
+        // Bad configs are refused at start.
+        for bad in [
+            "workspaces:\n  Research: {}\n",
+            "workspaces:\n  r:\n    members:\n      - { group: a, user: b, role: runner }\n",
+            "workspaces:\n  r:\n    members:\n      - { group: a, role: owner }\n",
+        ] {
+            let parsed = serde_norway::from_str::<AuthConfig>(bad);
+            assert!(parsed.map_or(true, |c| Auth::from_config(c, Some("t".into()), None).is_err()), "{bad}");
+        }
+    }
+
+    #[tokio::test]
     async fn static_tokens_and_metadata() {
         let issuer = idp().await;
         let a = auth(&issuer).await;
@@ -500,11 +691,12 @@ pub(crate) mod tests {
         assert_eq!(b.authenticate(&token).await.unwrap().name, "token:ci");
         assert!(new_token("x", &["root".into()]).is_err());
 
-        let m = a.metadata();
+        let m = a.metadata("default");
         assert_eq!(m["resource"], "https://composer.test/mcp");
         assert_eq!(m["authorization_servers"], json!([issuer]));
         assert!(
-            a.challenge().contains("resource_metadata=\"https://composer.test/.well-known/oauth-protected-resource\"")
+            a.challenge("default")
+                .contains("resource_metadata=\"https://composer.test/.well-known/oauth-protected-resource\"")
         );
     }
 

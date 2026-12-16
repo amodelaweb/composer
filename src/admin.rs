@@ -764,12 +764,12 @@ mod tests {
         assert!(manifest.contains("token_env: NOTES_TOKEN") && !manifest.contains("k-123"), "{manifest}");
 
         // Unpinned tools are refused; reviewed ones run with the stored key.
-        assert!(admin.registry.call("notes", "listNotes", json!({}), None).await.is_err());
+        assert!(admin.registry.call("default", "notes", "listNotes", json!({}), None).await.is_err());
         let review = json!({"risk": {"listNotes": "read", "deleteNote": "write-hard"}});
         let (status, server) = call(Method::POST, format!("{base}/admin/api/servers/notes/review"), Some(review)).await;
         assert_eq!(status, StatusCode::OK, "{server}");
         assert_eq!((server["unpinned"].as_u64(), server["unclassified"].as_u64()), (Some(0), Some(0)));
-        let notes = admin.registry.call("notes", "listNotes", json!({}), None).await.unwrap();
+        let notes = admin.registry.call("default", "notes", "listNotes", json!({}), None).await.unwrap();
         assert!(notes.to_string().contains("hi"), "{notes}");
 
         let (_, secrets) = call(Method::GET, format!("{base}/admin/api/secrets"), None).await;
@@ -859,7 +859,7 @@ mod tests {
         assert_eq!((stored["client_id"].as_str(), stored["refresh_token"].as_str()), (Some("c-dyn"), Some("r2")));
         let review = json!({"risk": {"listNotes": "read", "deleteNote": "write-hard"}});
         call(Method::POST, format!("{base}/admin/api/servers/notes-oauth/review"), Some(review)).await;
-        assert!(admin.registry.call("notesOauth", "listNotes", json!({}), None).await.is_ok());
+        assert!(admin.registry.call("default", "notesOauth", "listNotes", json!({}), None).await.is_ok());
 
         // --- The person revokes access: the server says so, and one sign-in fixes it.
         state.lock().unwrap().revoked = true;
@@ -879,7 +879,7 @@ mod tests {
         assert!(page.contains("notes-oauth is connected"), "{page}");
         let (_, server) = call(Method::GET, format!("{base}/admin/api/servers/notes-oauth"), None).await;
         assert_eq!((server["signIn"].as_bool(), server["connected"].as_bool()), (Some(false), Some(true)), "{server}");
-        assert!(admin.registry.call("notesOauth", "listNotes", json!({}), None).await.is_ok());
+        assert!(admin.registry.call("default", "notesOauth", "listNotes", json!({}), None).await.is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

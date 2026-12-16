@@ -36,8 +36,8 @@ Each row was checked against the source.
 | Auto-write cap | Checked before the call and recorded after it, so overlapping writes could all pass | Reserved before the call, released if the write does not happen |
 | Protocols | Closed `Backend` enum (`registry/mod.rs`): MCP, OpenAPI, CLI | Phase 2 |
 | Sandbox filesystem | bubblewrap binds `/` read-only: the child cannot write or reach the network, but can read | Phase 1 (minimal mounts) |
-| Principals | Scopes `search`, `execute`, `approve`; one registry, one store | Phase 1 |
-| Memory and approvals | Split by namespace, not by owner | Phase 1 |
+| Principals | Scopes `search`, `execute`, `approve`; one registry, one store | Workspaces and roles resolved per request; connections granted per workspace |
+| Memory and approvals | Split by namespace, not by owner | Memory, proposals, events, scripts, triggers and run log kept per workspace |
 | Outputs | Inputs are checked against the tool schema; outputs are not | Phase 3 |
 
 ## Architecture
@@ -63,20 +63,60 @@ not by services.
 
 | Entity | Owns |
 |---|---|
-| Organization | Administrators, policies, quotas, OIDC mapping |
-| Workspace | Connections, scripts, triggers, events, working state, approvals |
-| Principal | A user (OIDC subject) or an agent/service account (scoped token) |
-| Membership | Principal + workspace + role (`viewer`, `runner`, `approver`, `admin`) |
+| Organization | The deployment: administrators, policies, OIDC providers, connections |
+| Workspace | Scripts, triggers, events, working state, approvals, run history |
+| Principal | A user (OIDC subject), a token, or a trigger's service account |
+| Membership | Principal or group + workspace + role |
 
-- Every request resolves to a `Context { org, workspace, principal, roles }` at the edge
-  (`auth.rs`), and every store key, catalog lookup, approval, event stream and run-log
-  record carries it. Nothing below the edge takes a bare name.
-- OIDC groups map to roles per workspace. Today's three scopes become role grants, so
-  existing tokens keep working inside the default workspace.
-- A script runs with the caller's rights. A trigger runs as its own service account,
-  whose grants are explicit and audited.
-- Personal OAuth sign-ins (per principal) and workspace-managed service credentials are
-  both connections; a connection records which kind it is.
+One deployment is one organization. Serving several organizations from one deployment
+waits for a customer that needs it; everything below is keyed so that adding an org level
+later is a prefix, not a migration.
+
+**Roles.** `viewer` (search), `runner` (search, execute), `approver` (runner + approve).
+Org administration (the admin page) stays with the login's admin group.
+
+**Choosing a workspace.** `/mcp` serves the default workspace; `/w/<workspace>/mcp` serves
+another. The same token works on both; what it may do is resolved per request from the
+caller's identity and groups. A caller with no role in a workspace gets 403.
+
+**Resolution at the edge.** `authenticate` turns a request into
+`Principal { name, groups, workspace, scopes }`. Nothing below the edge reads a workspace
+from anywhere else. Tokens the Composer issues carry the caller's groups, so a membership
+change applies to the next request, not the next sign-in.
+
+**Compatibility.** Without a `workspaces` section there is one workspace, `default`, and
+today's token scopes and OIDC grants apply to it, unchanged. Data that exists today belongs
+to `default` and keeps its storage keys.
+
+```yaml
+# auth.yaml
+workspaces:
+  default:
+    members:
+      - { group: infra-admin, role: approver }
+  research:
+    members:
+      - { user: "authentik:ana", role: runner }
+      - { token: ci, role: viewer }
+```
+
+**Connections are shared by grant.** A connection belongs to the organization and lists the
+workspaces that may use it (`workspaces: [default, research]` in its manifest; absent means
+`default` only). A workspace sees and calls only the connections granted to it. Credentials
+stay with the connection; per-person sign-ins to the same service are a later phase.
+
+**Approvals.** Any `approver` of the workspace a write was proposed in may decide it,
+including writes proposed by that workspace's triggers.
+
+**What each workspace keeps apart.**
+
+| Data | Keyed by |
+|---|---|
+| Scripts and triggers | `scripts/<workspace>/`, `triggers/<workspace>/` (top-level files belong to `default`) |
+| Memory (`memory.*`) | Workspace prefix on the namespace; `default` keeps bare namespaces |
+| Proposals | A `workspace` field; listing and deciding filter on it |
+| Events | Event types and streams per workspace |
+| Run log | A `workspace` field on every record; stats per workspace |
 
 ### Connections and drivers
 
@@ -154,6 +194,18 @@ retries a write blindly.
 A script can return `artifacts.put(rows, { schema, ttl })` and get an opaque reference;
 the next script reads it by reference, and the agent only sees `{id, count, schema}`.
 
+### Passthrough of upstream MCP features
+
+To replace a gateway, Composer forwards more than tools from granted MCP connections:
+
+- **Resources:** `resources/list` merges each connection's resources under a
+  `<namespace>/` prefix; `resources/read` routes by that prefix. Sandbox code reads them
+  through `resources.read(uri)` under the same call budget.
+- **Prompts:** `prompts/list` and `prompts/get`, prefixed the same way.
+- **Sampling:** an upstream's `sampling/createMessage` is relayed to the client of the run
+  that made the call, as elicitation is today (one human, or model, per overlapping call).
+  Without a client that can sample, it is declined.
+
 ### Storage
 
 SQLite stays the default for metadata, state and approvals. A `Store` trait already sits
@@ -167,19 +219,20 @@ tokens working.
 | Phase | Deliverable | Done when |
 |---|---|---|
 | 0 | Fail-closed sandbox, overlapping calls, reserved write caps | `Promise.all` over slow calls overlaps through the real child; no-sandbox hosts refuse to start |
-| 1 | Context at the edge; workspace-keyed memory, approvals, scripts, events, run log; bubblewrap with minimal mounts | Two principals in two workspaces cannot list, read, approve or subscribe to each other's data |
+| 1 | Workspaces and roles resolved at the edge; connection grants; workspace-keyed scripts, triggers, memory, approvals, events and run log | Two principals in two workspaces cannot list, read, approve or subscribe to each other's data, and a connection not granted to a workspace is invisible there |
+| 1b | bubblewrap with minimal mounts | The child cannot read the data directory or `~/.config/composer` |
 | 2 | `Driver`/`Session` traits; MCP, OpenAPI and CLI moved behind them; detection as driver probes | Existing plugins and pins load unchanged; no protocol `match` left in the registry |
 | 3 | One invocation engine; output validation; staged error envelope | Invalid inputs never reach an upstream fixture; invalid outputs are reported with `started: true` |
 | 4 | gRPC driver: reflection, unary calls, ProtoJSON, bearer and mTLS | A real gRPC fixture is called from MCP and from a script, int64 and oneof intact |
-| 5 | Roles, OIDC group mapping, service accounts for triggers, audit export | An org admin grants a group `runner` on a workspace from the admin page |
+| 5 | Resources, prompts and sampling passthrough | A granted upstream's resource is readable from the client and from a script; its sampling request reaches the calling client |
+| 5b | Membership and grants editable in the admin page, service accounts for triggers, per-person sign-ins, audit export | An org admin grants a group `runner` on a workspace from the admin page |
 | 6 | Artifacts, typed script composition, shared budgets | A three-script pipeline passes a 10k-row artifact by reference and returns one summary |
 | 7 | Postgres store, connector catalog from the MCP Registry, client setup | A second replica serves the same workspaces |
 
-## Open questions
+## Decisions
 
-- Do workspaces share connections (one GitHub connection, many workspaces), or does each
-  workspace configure its own? Sharing is simpler for admins and harder to audit.
-- Should approvals be approvable by any `approver` in the workspace, or only by the
-  principal whose run proposed the write?
-- Which upstream MCP features must pass through untouched for gateway replacement:
-  resources, prompts, sampling?
+- Connections are shared across workspaces by explicit grant, not configured per workspace.
+- Any approver of the proposing workspace may decide a write.
+- Resources, prompts and sampling pass through (phase 5).
+- One organization per deployment until a customer needs more.
+- New protocols ship as compiled drivers or as MCP servers; no second plugin protocol yet.

@@ -57,6 +57,9 @@ const RELOAD_EVERY: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Deserialize)]
 pub struct Trigger {
     pub name: String,
+    /// Set from the folder the file is in: `triggers/<workspace>/`, or `default` at the top.
+    #[serde(skip, default = "default_workspace")]
+    pub workspace: String,
     #[serde(default)]
     pub description: String,
     pub when: When,
@@ -66,6 +69,17 @@ pub struct Trigger {
     pub emits: BTreeMap<String, Emit>,
     #[serde(default = "yes")]
     pub enabled: bool,
+}
+
+fn default_workspace() -> String {
+    crate::auth::DEFAULT_WORKSPACE.into()
+}
+
+impl Trigger {
+    /// How the set knows it: see `auth::scoped`.
+    pub fn key(&self) -> String {
+        crate::auth::scoped(&self.workspace, &self.name)
+    }
 }
 
 fn yes() -> bool {
@@ -140,7 +154,8 @@ pub struct Triggers {
     store: Arc<dyn MemoryStore>,
     /// The loaded set, keyed by name, with the files' combined hash.
     loaded: Mutex<(String, BTreeMap<String, Trigger>)>,
-    errors: Mutex<Vec<String>>,
+    /// (workspace, problem).
+    errors: Mutex<Vec<(String, String)>>,
     status: Mutex<HashMap<String, Status>>,
     /// One run at a time per trigger.
     running: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -158,19 +173,32 @@ pub fn dir(plugins: &Path) -> PathBuf {
     std::env::var("COMPOSER_TRIGGERS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("triggers"))
 }
 
-/// Reads every trigger file; bad files are reported, not fatal.
-pub fn load(dir: &Path) -> (Vec<Trigger>, Vec<String>, String) {
+/// Reads every trigger file: those at the top belong to `default`, those in a subfolder to the
+/// workspace it is named after. Bad files are reported, not fatal.
+pub fn load(dir: &Path) -> (Vec<Trigger>, Vec<(String, String)>, String) {
     let (mut out, mut errors, mut hash) = (Vec::new(), Vec::new(), Sha256::new());
-    let mut paths: Vec<PathBuf> =
-        std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).collect()).unwrap_or_default();
-    paths.sort();
-    for path in paths.into_iter().filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml")) {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        hash.update(path.to_string_lossy().as_bytes());
-        hash.update(text.as_bytes());
-        match serde_norway::from_str::<Trigger>(&text) {
-            Ok(t) => out.push(t),
-            Err(e) => errors.push(format!("{}: {e}", path.display())),
+    let list = |d: &Path| -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> =
+            std::fs::read_dir(d).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).collect()).unwrap_or_default();
+        paths.sort();
+        paths
+    };
+    let mut folders = vec![(crate::auth::DEFAULT_WORKSPACE.to_string(), dir.to_path_buf())];
+    for sub in list(dir).into_iter().filter(|p| p.is_dir()) {
+        let name = sub.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if crate::auth::valid_workspace(&name) && name != crate::auth::DEFAULT_WORKSPACE {
+            folders.push((name, sub));
+        }
+    }
+    for (workspace, folder) in folders {
+        for path in list(&folder).into_iter().filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml")) {
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            hash.update(path.to_string_lossy().as_bytes());
+            hash.update(text.as_bytes());
+            match serde_norway::from_str::<Trigger>(&text) {
+                Ok(t) => out.push(Trigger { workspace: workspace.clone(), ..t }),
+                Err(e) => errors.push((workspace.clone(), format!("{}: {e}", path.display()))),
+            }
         }
     }
     (out, errors, hex::encode(hash.finalize()))
@@ -228,10 +256,21 @@ impl Triggers {
     /// Re-reads the folder; if anything changed, stops every trigger task and starts the new set.
     pub fn reload(self: &Arc<Self>) {
         let (all, mut errors, files) = load(&self.dir);
-        let scripts = scripts::load(&self.composer.scripts_dir).0;
+        // Each workspace's scripts, for the workspaces that have triggers.
+        let scripts: BTreeMap<String, Vec<scripts::Script>> = all
+            .iter()
+            .map(|t| {
+                let dir = scripts::dir_for(&self.composer.scripts_dir, &t.workspace);
+                (t.workspace.clone(), scripts::load(&dir).0)
+            })
+            .collect();
         // Scripts count too: a trigger can become valid when its script gains `event`.
-        let shape: Vec<Value> =
-            scripts.iter().map(|s| json!([s.name, s.enabled, s.params.keys().collect::<Vec<_>>()])).collect();
+        let shape: Vec<Value> = scripts
+            .iter()
+            .flat_map(|(w, list)| {
+                list.iter().map(move |s| json!([w, s.name, s.enabled, s.params.keys().collect::<Vec<_>>()]))
+            })
+            .collect();
         let hash = hex::encode(Sha256::digest(format!("{files}{}", json!(shape)).as_bytes()));
         if self.loaded.lock().expect("loaded lock").0 == hash {
             return;
@@ -241,16 +280,16 @@ impl Triggers {
         }
         let (mut types, mut active) = (Vec::new(), BTreeMap::new());
         for t in all.into_iter().filter(|t| t.enabled) {
-            match self.check(&t, &scripts, &types) {
+            match self.check(&t, scripts.get(&t.workspace).map_or(&[][..], Vec::as_slice), &types) {
                 Ok(mut declared) => {
                     types.append(&mut declared);
-                    active.insert(t.name.clone(), t);
+                    active.insert(t.key(), t);
                 }
-                Err(e) => errors.push(format!("{}: {e}", t.name)),
+                Err(e) => errors.push((t.workspace.clone(), format!("{}: {e}", t.name))),
             }
         }
         self.bus.set_types(types);
-        for e in &errors {
+        for (_, e) in &errors {
             tracing::warn!("trigger {e}");
         }
         *self.errors.lock().expect("errors lock") = errors;
@@ -259,7 +298,7 @@ impl Triggers {
             match &t.when {
                 When::Every(spec) => {
                     let every = parse_every(spec).expect("checked");
-                    let (me, name) = (self.clone(), t.name.clone());
+                    let (me, name) = (self.clone(), t.key());
                     tasks.push(tokio::spawn(async move {
                         let mut tick = tokio::time::interval(every);
                         tick.tick().await;
@@ -271,8 +310,8 @@ impl Triggers {
                     }));
                 }
                 When::Upstream(spec) => {
-                    let (me, name, spec) = (self.clone(), t.name.clone(), spec.clone());
-                    tasks.push(tokio::spawn(async move { me.follow(&name, &spec).await }));
+                    let (me, name, spec, ws) = (self.clone(), t.key(), spec.clone(), t.workspace.clone());
+                    tasks.push(tokio::spawn(async move { me.follow(&name, &ws, &spec).await }));
                 }
                 When::Webhook(_) => {}
             }
@@ -306,10 +345,11 @@ impl Triggers {
         }
         let mut out = Vec::new();
         for (name, emit) in &t.emits {
-            if taken.iter().any(|e| &e.name == name) {
+            let declared = EventType::new(name, &emit.description, &emit.payload)?.in_workspace(&t.workspace);
+            if taken.iter().any(|e| e.key() == declared.key()) {
                 return Err(format!("event {name} is already declared by another trigger"));
             }
-            out.push(EventType::new(name, &emit.description, &emit.payload)?);
+            out.push(declared);
         }
         Ok(out)
     }
@@ -318,7 +358,7 @@ impl Triggers {
         self.loaded.lock().expect("loaded lock").1.get(name).cloned()
     }
 
-    /// Runs the trigger's script once, one run at a time per trigger.
+    /// Runs the trigger's script once, one run at a time per trigger. `name` is its key.
     pub async fn fire(&self, name: &str, event: Option<Value>) -> Result<Value, String> {
         let t = self.trigger(name).ok_or_else(|| format!("no active trigger {name}"))?;
         let gate = self.running.lock().expect("running lock").entry(name.to_string()).or_default().clone();
@@ -327,7 +367,7 @@ impl Triggers {
             Some(e) => json!({"event": e}),
             None => json!({}),
         };
-        let result = self.composer.run_headless(&t.run, args, &format!("trigger:{name}")).await;
+        let result = self.composer.run_headless(&t.workspace, &t.run, args, &format!("trigger:{name}")).await;
         let mut status = self.status.lock().expect("status lock");
         let s = status.entry(name.to_string()).or_default();
         s.runs += 1;
@@ -345,12 +385,12 @@ impl Triggers {
 
     /// Follows an upstream's events by polling, from the stored cursor, so a restart resumes
     /// where it stopped. Each occurrence runs the script once.
-    async fn follow(self: Arc<Self>, name: &str, spec: &UpstreamEvent) {
+    async fn follow(self: Arc<Self>, name: &str, workspace: &str, spec: &UpstreamEvent) {
         let key = format!("cursor:{name}");
         let mut cursor: Value = self.store.get(NS, &key).ok().flatten().map(|i| i.value).unwrap_or(Value::Null);
         let mut seen: std::collections::VecDeque<String> = Default::default();
         loop {
-            let wait = match self.poll_once(spec, &cursor).await {
+            let wait = match self.poll_once(workspace, spec, &cursor).await {
                 Ok(page) => {
                     if page["truncated"] == true {
                         tracing::warn!("trigger {name}: {} skipped events while this server was away", spec.server);
@@ -393,10 +433,11 @@ impl Triggers {
         }
     }
 
-    async fn poll_once(&self, spec: &UpstreamEvent, cursor: &Value) -> Result<Value, (i32, String)> {
+    async fn poll_once(&self, workspace: &str, spec: &UpstreamEvent, cursor: &Value) -> Result<Value, (i32, String)> {
         let registry: &Registry = &self.composer.registry;
+        // Only connections granted to the trigger's workspace.
         let entry = registry
-            .entries()
+            .entries_in(workspace)
             .into_iter()
             .find(|e| e.name == spec.server || e.namespace == spec.server)
             .ok_or((0, format!("no upstream {}", spec.server)))?;
@@ -407,20 +448,23 @@ impl Triggers {
         entry.custom("events/poll", params).await
     }
 
-    /// For the catalog: each trigger, its schedule, and how its runs went.
-    pub fn summary(&self) -> Value {
+    /// For the catalog: each trigger of `workspace`, its schedule, and how its runs went.
+    pub fn summary(&self, workspace: &str) -> Value {
         let loaded = self.loaded.lock().expect("loaded lock");
         let status = self.status.lock().expect("status lock");
         let list: Vec<Value> = loaded
             .1
             .values()
+            .filter(|t| t.workspace == workspace)
             .map(|t| {
-                let s = status.get(&t.name).cloned().unwrap_or_default();
+                let s = status.get(&t.key()).cloned().unwrap_or_default();
                 json!({
                     "name": t.name, "description": t.description, "run": t.run,
                     "when": match &t.when {
                         When::Every(e) => json!({"every": e}),
-                        When::Webhook(_) => json!({"webhook": format!("/hooks/{}", t.name)}),
+                        When::Webhook(_) => {
+                            json!({"webhook": format!("{}/hooks/{}", crate::auth::prefix(&t.workspace), t.name)})
+                        }
                         When::Upstream(u) => json!({"upstream": {"server": u.server, "event": u.event}}),
                     },
                     "emits": t.emits.keys().collect::<Vec<_>>(),
@@ -428,22 +472,33 @@ impl Triggers {
                 })
             })
             .collect();
-        json!({"triggers": list, "errors": *self.errors.lock().expect("errors lock")})
+        let errors: Vec<String> = self
+            .errors
+            .lock()
+            .expect("errors lock")
+            .iter()
+            .filter(|(w, _)| w == workspace)
+            .map(|(_, e)| e.clone())
+            .collect();
+        json!({"triggers": list, "errors": errors})
     }
 }
 
-/// `POST /hooks/{name}`: verified, then the script runs in the background (senders expect a
-/// quick answer).
+/// `POST /hooks/{name}` (`/w/<workspace>/hooks/{name}` for another workspace): verified, then
+/// the script runs in the background (senders expect a quick answer).
 pub fn router(triggers: Arc<Triggers>) -> Router {
     Router::new().route("/hooks/{name}", post(hook)).layer(DefaultBodyLimit::max(MAX_BODY)).with_state(triggers)
 }
 
 async fn hook(
     State(t): State<Arc<Triggers>>,
-    UrlPath(name): UrlPath<String>,
+    UrlPath(params): UrlPath<HashMap<String, String>>,
+    uri: axum::extract::OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let workspace = crate::auth::workspace_in_path(uri.path());
+    let name = crate::auth::scoped(workspace, params.get("name").map_or("", String::as_str));
     let Some(trigger) = t.trigger(&name) else {
         return (StatusCode::NOT_FOUND, "no such hook").into_response();
     };
@@ -658,7 +713,7 @@ mod end_to_end {
 
         let dir = std::env::temp_dir().join(format!("composer-triggers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for d in ["feed", "scripts", "triggers"] {
+        for d in ["feed", "scripts/research", "triggers/research"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
         std::fs::write(dir.join("feed/manifest.yaml"), format!("name: feed\nupstream:\n  url: {upstream}/mcp\n"))
@@ -688,6 +743,17 @@ mod end_to_end {
             "name: items\nwhen: { upstream: { server: feed, event: item.created, arguments: { project: home } } }\nrun: onItem\nemits:\n  feed.item: { description: A new item., payload: { title: string } }\n",
         )
         .unwrap();
+        // Same trigger and event names in another workspace: its own hook, its own events.
+        std::fs::write(
+            dir.join("scripts/research/onPr.yaml"),
+            script("onPr", r#"async ({ event }) => events.emit({ name: "pr.review", data: { title: "lab: " + event.body.pull_request.title } })"#),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("triggers/research/prs.yaml"),
+            "name: prs\nwhen: { webhook: { secret: COMPOSER_TEST_HOOK } }\nrun: onPr\nemits:\n  pr.review: { description: A lab PR., payload: { title: string } }\n",
+        )
+        .unwrap();
         // A broken trigger is reported, not fatal.
         std::fs::write(dir.join("triggers/bad.yaml"), "name: bad\nwhen: { every: 1s }\nrun: onItem\n").unwrap();
         // SAFETY: test-only variable read through secrets::lookup by this test.
@@ -711,9 +777,10 @@ mod end_to_end {
         };
         let triggers = Triggers::new(dir.join("triggers"), composer, bus.clone(), store);
         triggers.reload();
-        let summary = triggers.summary();
+        let summary = triggers.summary("default");
         assert!(summary["errors"][0].as_str().unwrap().contains("too often"), "{summary}");
-        let base = serve(super::router(triggers.clone())).await;
+        let hooks = super::router(triggers.clone());
+        let base = serve(hooks.clone().nest("/w/{ws}", hooks)).await;
 
         // Webhook: refused without the secret, run with it.
         let http = reqwest::Client::new();
@@ -724,11 +791,18 @@ mod end_to_end {
         assert_eq!(r.status().as_u16(), 202);
         assert_eq!(emitted(&bus, "pr.review").await, vec![json!({"id": "42", "data": {"title": "Fix grades export"}})]);
         assert_eq!(http.post(format!("{base}/hooks/nope")).send().await.unwrap().status().as_u16(), 404);
+        let r = http.post(format!("{base}/w/research/hooks/prs")).bearer_auth("hook-secret").json(&body).send().await;
+        assert_eq!(r.unwrap().status().as_u16(), 202);
+        assert_eq!(emitted(&bus, "research/pr.review").await.len(), 1);
+        assert_eq!(emitted(&bus, "pr.review").await.len(), 1, "default's events are untouched");
+        let lab = triggers.summary("research");
+        assert_eq!(lab["triggers"][0]["when"]["webhook"], "/w/research/hooks/prs");
+        assert_eq!(lab["errors"], json!([]), "default's broken trigger is not research's");
 
         // Upstream events: followed from its cursor, each occurrence runs the script once.
         assert_eq!(emitted(&bus, "feed.item").await, vec![json!({"id": "e1", "data": {"title": "Buy milk"}})]);
         assert!(feed.polls.load(Ordering::SeqCst) >= 2);
-        let summary = triggers.summary();
+        let summary = triggers.summary("default");
         let runs: Vec<(String, u64)> = summary["triggers"]
             .as_array()
             .unwrap()

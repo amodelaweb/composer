@@ -82,7 +82,14 @@ async fn main() -> anyhow::Result<()> {
                 Some(_) => bail!("{USAGE}"),
             };
             let log = std::env::var("COMPOSER_RUN_LOG").unwrap_or_else(|_| "runs.jsonl".into());
-            println!("{}", serde_json::to_string_pretty(&telemetry::stats(log.as_ref(), days))?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&telemetry::stats(
+                    log.as_ref(),
+                    days,
+                    std::env::var("COMPOSER_WORKSPACE").ok().as_deref()
+                ))?
+            );
             Ok(())
         }
         Some("scripts") => manage_scripts(&plugins, &args[1..]),
@@ -174,9 +181,10 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let graphql = axum::Router::new()
         // Same catalog for the dashboard and humans: POST {"query": "..."}.
         .route("/graphql", axum::routing::post(graphql))
-        .with_state(catalog)
+        .with_state((catalog, self::scripts_dir(plugins)))
         .layer(middleware::from_fn_with_state((auth.clone(), &["search"][..]), authenticate));
-    let metadata = auth.metadata();
+    let metadata = auth.metadata(auth::DEFAULT_WORKSPACE);
+    let for_workspace = auth.clone();
     let well_known = axum::Router::new()
         .route(
             "/.well-known/oauth-protected-resource",
@@ -189,6 +197,13 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         .route(
             "/.well-known/oauth-protected-resource/mcp",
             axum::routing::get(move || async move { axum::Json(metadata) }),
+        )
+        // And for each workspace's `/w/<name>/mcp`.
+        .route(
+            "/.well-known/oauth-protected-resource/w/{ws}/mcp",
+            axum::routing::get(move |axum::extract::Path(ws): axum::extract::Path<String>| async move {
+                axum::Json(for_workspace.metadata(&ws))
+            }),
         );
     // Liveness only: upstream detail stays behind auth (`{ upstreams }` in search).
     let health = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
@@ -210,14 +225,15 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         }
         _ => axum::Router::new(),
     };
-    let app = mcp
-        .merge(graphql)
-        .merge(approvals)
+    // Workspace endpoints: the same routes under `/w/<name>`; `authenticate` reads the name.
+    let scoped = mcp.merge(graphql).merge(approvals).merge(triggers::router(triggers));
+    let app = scoped
+        .clone()
+        .nest("/w/{ws}", scoped)
         .merge(well_known)
         .merge(health)
         .merge(admin_api)
         .merge(admin::public(admin))
-        .merge(triggers::router(triggers))
         .merge(issuer);
 
     // Upstreams that were down at start, or dropped since, come back without a restart.
@@ -262,17 +278,28 @@ fn scripts_dir(plugins: &std::path::Path) -> PathBuf {
     std::env::var("COMPOSER_SCRIPTS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("scripts"))
 }
 
+/// The workspace CLI commands act in: `COMPOSER_WORKSPACE`, else `default`.
+fn cli_workspace() -> String {
+    std::env::var("COMPOSER_WORKSPACE").unwrap_or_else(|_| auth::DEFAULT_WORKSPACE.into())
+}
+
+/// The CLI workspace's scripts folder.
+fn workspace_scripts(plugins: &std::path::Path) -> PathBuf {
+    scripts::dir_for(&scripts_dir(plugins), &cli_workspace())
+}
+
 async fn lint_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
     let typecheck = !args.iter().any(|a| a == "--no-typecheck");
     let only: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
     let registry = registry::Registry::load(plugins).await?;
-    let mut report = lint::lint(&registry, &scripts_dir(plugins), &only, typecheck);
+    let ws = cli_workspace();
+    let mut report = lint::lint(&registry, &ws, &workspace_scripts(plugins), &only, typecheck);
     if only.is_empty() {
-        let all = scripts::load(&scripts_dir(plugins)).0;
-        report.extend(lint::lint_adapters(&registry, &all, typecheck));
+        let all = scripts::load(&workspace_scripts(plugins)).0;
+        report.extend(lint::lint_adapters(&registry, &ws, &all, typecheck));
     }
     if report.is_empty() {
-        println!("no scripts in {}", scripts_dir(plugins).display());
+        println!("no scripts in {}", workspace_scripts(plugins).display());
     }
     let mut errors = 0;
     for (name, problems) in &report {
@@ -293,7 +320,7 @@ async fn lint_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Res
 }
 
 fn manage_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
-    let dir = scripts_dir(plugins);
+    let dir = workspace_scripts(plugins);
     let (all, errors) = scripts::load(&dir);
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] | ["list"] => {
@@ -389,26 +416,35 @@ async fn login(plugins: &std::path::Path, name: &str, client_file: &str) -> anyh
 type Reg = State<Arc<registry::Registry>>;
 type Reply = (StatusCode, axum::Json<serde_json::Value>);
 
-async fn list_pending(State(r): Reg) -> axum::Json<Vec<policy::approvals::Proposal>> {
-    axum::Json(r.approvals.list(Some("pending")))
+type Who = axum::Extension<auth::Principal>;
+type Id = axum::extract::Path<std::collections::HashMap<String, String>>;
+
+/// The `{id}` of a route that may sit under `/w/{ws}`.
+fn id_of(axum::extract::Path(p): Id) -> String {
+    p.get("id").cloned().unwrap_or_default()
 }
 
-async fn show_proposal(State(r): Reg, axum::extract::Path(id): axum::extract::Path<String>) -> Reply {
-    match r.approvals.get(&id) {
+async fn list_pending(State(r): Reg, who: Who) -> axum::Json<Vec<policy::approvals::Proposal>> {
+    axum::Json(r.approvals.list(&who.workspace, Some("pending")))
+}
+
+async fn show_proposal(State(r): Reg, who: Who, id: Id) -> Reply {
+    let id = id_of(id);
+    match r.approvals.get(&who.workspace, &id) {
         Some(p) => (StatusCode::OK, axum::Json(serde_json::to_value(p).unwrap_or_default())),
         None => (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": format!("no proposal {id}")}))),
     }
 }
 
-async fn approve(State(r): Reg, axum::extract::Path(id): axum::extract::Path<String>) -> Reply {
-    match r.approve(&id).await {
+async fn approve(State(r): Reg, who: Who, id: Id) -> Reply {
+    match r.approve(&who.workspace, &id_of(id)).await {
         Ok(v) => (StatusCode::OK, axum::Json(serde_json::json!({"status": "done", "result": v}))),
         Err(e) => (StatusCode::CONFLICT, axum::Json(serde_json::json!({"status": "failed", "error": e}))),
     }
 }
 
-async fn reject(State(r): Reg, axum::extract::Path(id): axum::extract::Path<String>) -> Reply {
-    match r.approvals.reject(&id) {
+async fn reject(State(r): Reg, who: Who, id: Id) -> Reply {
+    match r.approvals.reject(&who.workspace, &id_of(id)) {
         Ok(()) => (StatusCode::OK, axum::Json(serde_json::json!({"status": "rejected"}))),
         Err(e) => (StatusCode::CONFLICT, axum::Json(serde_json::json!({"error": e}))),
     }
@@ -418,7 +454,9 @@ async fn reject(State(r): Reg, axum::extract::Path(id): axum::extract::Path<Stri
 fn approver_client() -> anyhow::Result<(reqwest::Client, String, String)> {
     let token = std::env::var("COMPOSER_APPROVER_TOKEN").context("set COMPOSER_APPROVER_TOKEN")?;
     let addr = std::env::var("COMPOSER_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
-    Ok((reqwest::Client::new(), format!("http://{addr}/approvals"), format!("Bearer {token}")))
+    // COMPOSER_WORKSPACE picks another workspace's queue.
+    let prefix = std::env::var("COMPOSER_WORKSPACE").map(|w| auth::prefix(&w)).unwrap_or_default();
+    Ok((reqwest::Client::new(), format!("http://{addr}{prefix}/approvals"), format!("Bearer {token}")))
 }
 
 async fn proposals() -> anyhow::Result<()> {
@@ -478,9 +516,14 @@ async fn decide_proposal(id: &str, run: bool) -> anyhow::Result<()> {
 }
 
 async fn graphql(
-    State(catalog): State<server::catalog::CatalogSchema>,
+    State((catalog, scripts)): State<(server::catalog::CatalogSchema, PathBuf)>,
+    who: Who,
     axum::Json(req): axum::Json<async_graphql::Request>,
 ) -> axum::Json<async_graphql::Response> {
+    // The caller's workspace: its connections, scripts and history.
+    let req = req
+        .data(server::catalog::ScriptsDir(scripts::dir_for(&scripts, &who.workspace)))
+        .data(server::catalog::Workspace(who.workspace.clone()));
     axum::Json(catalog.execute(req).await)
 }
 
@@ -492,8 +535,10 @@ async fn authenticate(
     next: Next,
 ) -> Response {
     let bearer = req.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path(), |u| u.path());
+    let workspace = auth::workspace_in_path(path).to_string();
     let principal = match bearer {
-        Some(b) => auth.authenticate(b.trim()).await,
+        Some(b) => auth.authenticate_in(b.trim(), &workspace).await,
         None => Err("missing bearer token".into()),
     };
     match principal {
@@ -510,9 +555,10 @@ async fn authenticate(
             )
                 .into_response()
         }
+        Err(e) if e.starts_with("no workspace ") => (StatusCode::NOT_FOUND, e).into_response(),
         Err(e) => {
             tracing::info!("rejected request: {e}");
-            (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, auth.challenge())], "unauthorized").into_response()
+            (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, auth.challenge(&workspace))], "unauthorized").into_response()
         }
     }
 }

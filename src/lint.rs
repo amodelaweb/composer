@@ -34,7 +34,13 @@ fn warning(m: impl Into<String>) -> Problem {
 }
 
 /// Problems per script (and per unreadable file), for `only` or all scripts.
-pub fn lint(registry: &Registry, dir: &Path, only: &[String], typecheck: bool) -> Vec<(String, Vec<Problem>)> {
+pub fn lint(
+    registry: &Registry,
+    ws: &str,
+    dir: &Path,
+    only: &[String],
+    typecheck: bool,
+) -> Vec<(String, Vec<Problem>)> {
     let (all, file_errors) = scripts::load(dir);
     let mut report: Vec<(String, Vec<Problem>)> = file_errors
         .into_iter()
@@ -45,16 +51,16 @@ pub fn lint(registry: &Registry, dir: &Path, only: &[String], typecheck: bool) -
         .filter(|(file, _)| only.is_empty() || only.iter().any(|o| file.starts_with(o.as_str())))
         .collect();
     for s in all.iter().filter(|s| only.is_empty() || only.contains(&s.name)) {
-        let mut problems = check(s, &all, registry);
+        let mut problems = check(s, &all, registry, ws);
         if typecheck && !problems.iter().any(|p| p.level == Level::Error) {
-            problems.extend(self::typecheck(s, &all, registry));
+            problems.extend(self::typecheck(s, &all, registry, ws));
         }
         report.push((s.name.clone(), problems));
     }
     report
 }
 
-fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
+fn check(s: &Script, all: &[Script], registry: &Registry, ws: &str) -> Vec<Problem> {
     let mut out = Vec::new();
     if s.description.trim().is_empty() {
         out.push(warning("no description; the agent finds scripts by it"));
@@ -71,7 +77,7 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
         out.push(error(format!("code does not compile: {e}")));
         return out;
     }
-    if let Err(errors) = s.preflight(registry, all) {
+    if let Err(errors) = s.preflight(registry, ws, all) {
         out.extend(errors.into_iter().map(|e| error(e.trim_start_matches(&format!("{}: ", s.name)).to_string())));
     }
     for (plugin, uses) in &s.uses {
@@ -86,14 +92,15 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
     }
 
     // What the code calls, against what it declares.
-    let entries = registry.entries();
+    let entries = registry.entries_in(ws);
     let namespaces: Vec<&str> = entries.iter().map(|e| e.namespace.as_str()).collect();
     let called = calls(&s.code, &namespaces);
     let declared: BTreeSet<(String, String)> = s
         .uses
         .iter()
         .filter_map(|(plugin, u)| {
-            let ns = registry.entries().iter().find(|e| &e.name == plugin || &e.namespace == plugin)?.namespace.clone();
+            let ns =
+                registry.entries_in(ws).iter().find(|e| &e.name == plugin || &e.namespace == plugin)?.namespace.clone();
             Some(u.tools.iter().map(move |t| (ns.clone(), js_name(t))).collect::<Vec<_>>())
         })
         .flatten()
@@ -103,7 +110,7 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
         let mut spaces = vec![format!("{}.all", c.name)];
         spaces.extend(
             registry
-                .entries()
+                .entries_in(ws)
                 .iter()
                 .flat_map(|e| e.provides.iter())
                 .filter(|p| p.capability == c.name)
@@ -247,20 +254,20 @@ fn mentions(code: &str, word: &str) -> bool {
 
 /// Typechecks the script against the generated declarations with the TypeScript compiler,
 /// the way Code Mode gives models a typed API. Needs `npx`; skipped with a warning otherwise.
-fn typecheck(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
+fn typecheck(s: &Script, all: &[Script], registry: &Registry, ws: &str) -> Vec<Problem> {
     let params = dts::ts(&s.input_schema(), 1);
     let source = format!(
         "/** @type {{(args: {params}) => unknown}} */ const __script = (\n{}\n);\nexport {{}};\n",
         s.code.trim().trim_end_matches(';')
     );
-    tsc(&format!("script-{}", s.name), registry, all, &source)
+    tsc(&format!("script-{}", s.name), registry, ws, all, &source)
 }
 
 /// Lints every capability adapter: it compiles, the tools its `calls:` name exist, and it
 /// typechecks against its contract with `up` typed as the provider's real API.
-pub fn lint_adapters(registry: &Registry, all: &[Script], typecheck: bool) -> Vec<(String, Vec<Problem>)> {
+pub fn lint_adapters(registry: &Registry, ws: &str, all: &[Script], typecheck: bool) -> Vec<(String, Vec<Problem>)> {
     let mut report = Vec::new();
-    for e in registry.entries() {
+    for e in registry.entries_in(ws) {
         for p in &e.provides {
             let mut problems = Vec::new();
             if let Err(err) = runtime::compiles(&p.adapter) {
@@ -286,7 +293,7 @@ pub fn lint_adapters(registry: &Registry, all: &[Script], typecheck: bool) -> Ve
                     "/** @type {{{ty}}} */ const __adapter = (\n{}\n);\nexport {{}};\n",
                     p.adapter.trim().trim_end_matches(';')
                 );
-                problems.extend(tsc(&format!("adapter-{}-{}", e.name, p.capability), registry, all, &source));
+                problems.extend(tsc(&format!("adapter-{}-{}", e.name, p.capability), registry, ws, all, &source));
             }
             report.push((format!("{}/{} adapter", e.name, p.capability), problems));
         }
@@ -296,13 +303,13 @@ pub fn lint_adapters(registry: &Registry, all: &[Script], typecheck: bool) -> Ve
 
 /// Runs the TypeScript compiler on `source` (whose code starts on line 2) against the
 /// declarations of everything connected.
-fn tsc(label: &str, registry: &Registry, all: &[Script], source: &str) -> Vec<Problem> {
+fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str) -> Vec<Problem> {
     let dir = std::env::temp_dir().join(format!("composer-lint-{}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return vec![warning(format!("typecheck skipped: {e}"))];
     }
-    let decls = format!("{}{}", dts::PRELUDE, dts::declarations(registry, all, None));
+    let decls = format!("{}{}", dts::PRELUDE, dts::declarations(registry, ws, all, None));
     if std::fs::write(dir.join("composer.d.ts"), decls)
         .and_then(|_| std::fs::write(dir.join("check.js"), source))
         .is_err()
@@ -363,7 +370,8 @@ mod tests {
             "name: s\ndescription: d\ncode: |\n  async () => events.emit({ name: \"x\", data: {} })\n",
         )
         .unwrap();
-        let problems: Vec<String> = check(&s, &[], &Registry::default()).into_iter().map(|p| p.message).collect();
+        let problems: Vec<String> =
+            check(&s, &[], &Registry::default(), "default").into_iter().map(|p| p.message).collect();
         assert!(
             problems.iter().any(|p| p == "calls events.emit but does not declare it in `uses.events`"),
             "{problems:?}"
@@ -376,7 +384,7 @@ mod tests {
             "name: s\ndescription: d\nuses:\n  mail: { tools: [list] }\n  notes: { tools: [add] }\ncode: |\n  async () => 1\n",
         )
         .unwrap();
-        let versions: Vec<String> = check(&s, &[], &Registry::default())
+        let versions: Vec<String> = check(&s, &[], &Registry::default(), "default")
             .into_iter()
             .map(|p| p.message)
             .filter(|m| m.contains("without a version"))

@@ -98,7 +98,7 @@ impl MemoryStore for SqliteStore {
         rows.collect::<Result<_, _>>().map_err(err)
     }
 
-    fn search(&self, ns: Option<&str>, query: &str, limit: usize) -> Result<Vec<Item>, String> {
+    fn search(&self, ns: &dyn Fn(&str) -> bool, query: &str, limit: usize) -> Result<Vec<Item>, String> {
         // Each word becomes a quoted FTS5 phrase: user text never acts as query syntax.
         let fts: Vec<String> = words(query).iter().map(|w| format!("\"{}\"", w.replace('"', "\"\""))).collect();
         if fts.is_empty() {
@@ -108,10 +108,11 @@ impl MemoryStore for SqliteStore {
         let mut stmt = c
             .prepare(
                 "SELECT i.ns, i.key, i.value, i.by, i.updated_at FROM items_fts f JOIN items i ON i.rowid = f.rowid
-                 WHERE items_fts MATCH ?1 AND (?2 IS NULL OR i.ns = ?2) ORDER BY f.rank LIMIT ?3",
+                 WHERE items_fts MATCH ?1 ORDER BY f.rank",
             )
             .map_err(err)?;
-        let rows = stmt.query_map(params![fts.join(" "), ns, limit as i64], row).map_err(err)?;
-        rows.collect::<Result<_, _>>().map_err(err)
+        // Rows stream in rank order; the namespace filter runs before the limit.
+        let rows = stmt.query_map(params![fts.join(" ")], row).map_err(err)?;
+        rows.filter(|r| r.as_ref().map_or(true, |i| ns(&i.ns))).take(limit).collect::<Result<_, _>>().map_err(err)
     }
 }

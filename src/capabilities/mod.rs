@@ -74,8 +74,8 @@ pub struct Provider {
 /// JavaScript that defines `mail`, `calendar` and `tasks` for the providers present. Runs after
 /// the upstream namespaces exist. The fan-out, id prefixing and account checks live here, once,
 /// so adapters only translate.
-pub fn prelude(registry: &Registry) -> String {
-    let entries = registry.entries();
+pub fn prelude(registry: &Registry, ws: &str) -> String {
+    let entries = registry.entries_in(ws);
     let providers: Vec<&Provider> = entries.iter().flat_map(|e| e.provides.iter()).collect();
     if providers.is_empty() {
         return String::new();
@@ -182,12 +182,12 @@ globalThis.__capability = (name, verbs, sortBy, accounts) => {
 "#;
 
 /// TypeScript declarations for the capabilities present.
-pub fn declarations(registry: &Registry) -> String {
+pub fn declarations(registry: &Registry, ws: &str) -> String {
     let mut out = String::from(
         "type Envelope<T> = { items: T[]; errors: { account: string; code: string; message: string }[]; partial: boolean };\n",
     );
     for c in CONTRACTS {
-        let entries = registry.entries();
+        let entries = registry.entries_in(ws);
         let accounts: Vec<&Provider> =
             entries.iter().flat_map(|e| e.provides.iter()).filter(|p| p.capability == c.name).collect();
         if accounts.is_empty() {
@@ -235,10 +235,10 @@ pub fn adapter_type(c: &Contract, ns: &str) -> String {
 }
 
 /// Catalog view of the providers: capability, account, plugin and supported verbs (static).
-pub fn summary(registry: &Registry) -> Value {
+pub fn summary(registry: &Registry, ws: &str) -> Value {
     json!(
         registry
-            .entries()
+            .entries_in(ws)
             .iter()
             .flat_map(|e| e
                 .provides
