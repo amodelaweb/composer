@@ -4,8 +4,9 @@
 //! back secrets, which Composer stores encrypted, keeping only the names the manifest's `env`
 //! lists.
 //!
-//! An adapter is a program reachable over HTTP at `COMPOSER_ADAPTER_<NAME>` (e.g.
-//! `COMPOSER_ADAPTER_BROWSER=http://127.0.0.1:8790`), localhost only. Its protocol:
+//! An adapter is a separate program reachable over HTTP at `COMPOSER_ADAPTER_<NAME>` (e.g.
+//! `COMPOSER_ADAPTER_RELAY=http://127.0.0.1:8791`), localhost only; see `docs/adapters.md`.
+//! Its protocol:
 //!
 //! - `POST /sessions` `{plugin, settings}` → `{id}`: starts a sign-in.
 //! - `GET /sessions/{id}` → `{state: "waiting" | "done" | "failed", secrets?, error?}`.

@@ -5,7 +5,6 @@ edition = "2024"
 
 [workspace]
 members = ["crates/composer-sdk", "crates/composer-extensions", "crates/composer-plugin-host"]
-exclude = ["adapters/browser"]
 
 [dependencies]
 anyhow = "1.0.105"

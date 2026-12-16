@@ -1,7 +1,6 @@
 name: Image
 
-# Publishes ghcr.io/<owner>/composer and ghcr.io/<owner>/composer-browser (the sign-in
-# adapter) for linux/amd64 and linux/arm64 after CI passes on main.
+# Publishes ghcr.io/<owner>/composer for linux/amd64 and linux/arm64 after CI passes on main.
 # Each architecture builds natively (no emulation), then one manifest joins them.
 
 on:
@@ -50,15 +49,6 @@ jobs:
           tags: ${{ env.IMAGE }}:${{ github.event.workflow_run.head_sha || github.sha }}-${{ matrix.tag }}
           cache-from: type=gha,scope=${{ matrix.tag }}
           cache-to: type=gha,mode=max,scope=${{ matrix.tag }}
-      - uses: docker/build-push-action@v6
-        with:
-          context: adapters/browser
-          file: adapters/browser/Containerfile
-          platforms: ${{ matrix.platform }}
-          push: true
-          tags: ${{ env.IMAGE }}-browser:${{ github.event.workflow_run.head_sha || github.sha }}-${{ matrix.tag }}
-          cache-from: type=gha,scope=browser-${{ matrix.tag }}
-          cache-to: type=gha,mode=max,scope=browser-${{ matrix.tag }}
 
   manifest:
     needs: build
@@ -74,9 +64,7 @@ jobs:
         env:
           SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
-          for image in "$IMAGE" "$IMAGE-browser"; do
-            for tag in "$SHA" latest; do
-              docker buildx imagetools create -t "$image:$tag" "$image:$SHA-amd64" "$image:$SHA-arm64"
-            done
-            docker buildx imagetools inspect "$image:latest"
+          for tag in "$SHA" latest; do
+            docker buildx imagetools create -t "$IMAGE:$tag" "$IMAGE:$SHA-amd64" "$IMAGE:$SHA-arm64"
           done
+          docker buildx imagetools inspect "$IMAGE:latest"
