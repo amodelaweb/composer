@@ -20,7 +20,7 @@ use std::{
 
 use anyhow::{Context as _, bail};
 use rmcp::model::Tool;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -62,7 +62,7 @@ impl Source {
 }
 
 /// A plugin as the store keeps it.
-#[derive(Debug, Clone, Default, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Stored {
     pub manifest: Value,
     #[serde(default)]
@@ -115,6 +115,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source) -> an
     Ok(Entry {
         tags: m.tags,
         tool_tags: m.tool_tags,
+        retag: RwLock::new(None),
         workspaces: m.workspaces,
         signin: m.signin,
         provides,
@@ -312,6 +313,25 @@ struct Conn {
     expires: Option<Instant>,
 }
 
+/// Tags for a server and its tools, set in the admin page.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Retag {
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub tool_tags: BTreeMap<String, Vec<String>>,
+}
+
+impl Retag {
+    pub fn check(&self) -> Result<(), String> {
+        crate::tags::check(&self.tags)?;
+        self.tool_tags.values().try_for_each(|t| crate::tags::check(t))
+    }
+}
+
+/// Where admin-page tags are kept, by server name.
+const RETAGS: &str = "_retags";
+
 pub struct Entry {
     pub name: String,
     /// Workspaces granted this connection.
@@ -331,6 +351,8 @@ pub struct Entry {
     /// The manifest's `tags` (the whole server) and `tool_tags` (by upstream tool name).
     pub tags: Vec<String>,
     pub tool_tags: BTreeMap<String, Vec<String>>,
+    /// Tags set in the admin page, which replace the manifest's; git servers too.
+    pub retag: RwLock<Option<Retag>>,
     spec: UpstreamSpec,
     /// Last discovered definitions, or why discovery failed.
     pub tools: RwLock<Result<Vec<Tool>, String>>,
@@ -350,6 +372,16 @@ impl Entry {
         self.spec.network.as_ref()
     }
 
+    /// The server's own tags: the admin page's, else the manifest's.
+    pub fn server_tags(&self) -> Vec<String> {
+        self.retag.read().expect("retag lock").as_ref().map_or_else(|| self.tags.clone(), |r| r.tags.clone())
+    }
+
+    /// Tags per tool: the admin page's, else the manifest's.
+    pub fn tool_tag_map(&self) -> BTreeMap<String, Vec<String>> {
+        self.retag.read().expect("retag lock").as_ref().map_or_else(|| self.tool_tags.clone(), |r| r.tool_tags.clone())
+    }
+
     pub fn granted(&self, workspace: &str) -> bool {
         self.workspaces.iter().any(|w| w == workspace)
     }
@@ -358,8 +390,9 @@ impl Entry {
     /// server and for the tool, its risk class, and the capabilities it serves.
     pub fn tags_of(&self, tool: &str) -> Vec<String> {
         let js = js_name(tool);
-        let mut tags = self.tags.clone();
-        tags.extend(self.tool_tags.get(tool).or_else(|| self.tool_tags.get(&js)).into_iter().flatten().cloned());
+        let by_tool = self.tool_tag_map();
+        let mut tags = self.server_tags();
+        tags.extend(by_tool.get(tool).or_else(|| by_tool.get(&js)).into_iter().flatten().cloned());
         let risk = self.risk_of(tool);
         if risk != "unclassified" {
             tags.push(risk.to_string());
@@ -515,6 +548,7 @@ impl Entry {
             provides_calls: BTreeMap::new(),
             tags: Vec::new(),
             tool_tags: BTreeMap::new(),
+            retag: RwLock::new(None),
             spec,
             tools: RwLock::new(tools),
             version: RwLock::new(None),
@@ -645,10 +679,38 @@ impl Registry {
             }
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for e in &entries {
+            *e.retag.write().expect("retag lock") = retag_in(store.as_ref(), &e.name);
+        }
         self.entries = RwLock::new(entries);
         self.tags = crate::tags::Tags::with_store(store.clone());
         self.store = Some(store);
         Ok(self)
+    }
+
+    /// Sets (or with `None` clears) the admin page's tags for server `name`, kept in the store
+    /// so they outlive a reload of its manifest.
+    pub fn retag(&self, name: &str, retag: Option<Retag>) -> anyhow::Result<()> {
+        let entry = self.entries().into_iter().find(|e| e.name == name).with_context(|| format!("no server {name}"))?;
+        let store = self.store()?;
+        match &retag {
+            Some(r) => {
+                r.check().map_err(anyhow::Error::msg)?;
+                let item = crate::memory::Item {
+                    ns: RETAGS.into(),
+                    key: name.to_string(),
+                    value: serde_json::to_value(r)?,
+                    by: "admin".into(),
+                    updated_at: crate::memory::now_ms(),
+                };
+                store.put(&item).map_err(anyhow::Error::msg)?;
+            }
+            None => {
+                store.delete(RETAGS, name).map_err(anyhow::Error::msg)?;
+            }
+        }
+        *entry.retag.write().expect("retag lock") = retag;
+        Ok(())
     }
 
     pub fn store(&self) -> anyhow::Result<&Arc<dyn crate::memory::MemoryStore>> {
@@ -727,6 +789,9 @@ impl Registry {
     /// Adds or replaces `entry` and connects it. Its failure to connect is recorded, like at
     /// start, not returned.
     async fn put_entry(&self, entry: Entry) -> Arc<Entry> {
+        if let Some(store) = &self.store {
+            *entry.retag.write().expect("retag lock") = retag_in(store.as_ref(), &entry.name);
+        }
         let entry = Arc::new(entry);
         match entry.discover().await {
             Ok(t) => tracing::info!("upstream {}: {} tools", entry.name, t.len()),
@@ -881,6 +946,10 @@ impl Registry {
 }
 
 /// Where upstreams with `files` get their homes: `COMPOSER_HOMES`, else `homes` beside the data.
+fn retag_in(store: &dyn crate::memory::MemoryStore, name: &str) -> Option<Retag> {
+    store.get(RETAGS, name).ok().flatten().and_then(|i| serde_json::from_value(i.value).ok())
+}
+
 fn homes_dir() -> PathBuf {
     std::env::var("COMPOSER_HOMES").map_or_else(|_| PathBuf::from("homes"), PathBuf::from)
 }

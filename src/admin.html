@@ -84,15 +84,28 @@
   <section id="review" hidden>
     <h2 style="margin-top:0">Review <span id="review-name"></span></h2>
     <p class="muted">Agents can only call pinned tools with a risk class. <b>read</b> runs freely, <b>write-soft</b> runs within limits, <b>write-hard</b> waits for approval.</p>
-    <table><thead><tr><th>Tool</th><th>Risk</th><th>Pin</th></tr></thead><tbody id="review-rows"></tbody></table>
+    <table><thead><tr><th>Tool</th><th>Risk</th><th>Pin</th><th>Tags</th></tr></thead><tbody id="review-rows"></tbody></table>
     <div class="row" style="margin-top:.8rem"><button class="primary" id="pin">Save and pin</button><button id="review-close">Close</button></div>
     <div class="err" id="review-err"></div>
+    <h3>Tags</h3>
+    <p class="muted">Agents find tools by tag. Tags for the whole server apply to every tool; a tool's own field adds to them. Lower-case words, separated by commas. <span id="retag-note"></span></p>
+    <div class="row"><label class="muted" for="server-tags">Whole server</label><input id="server-tags" class="grow" placeholder="finance, shared-expenses"></div>
+    <div class="row"><button class="primary" id="save-tags">Save tags</button><button id="reset-tags">Back to the manifest's</button></div>
+    <div class="err" id="tags-err"></div>
     <div id="review-net"></div>
   </section>
 
   <section>
     <h2 style="margin-top:0">Servers</h2>
     <table><thead><tr><th>Name</th><th>Kind</th><th>Status</th><th></th></tr></thead><tbody id="servers"></tbody></table>
+  </section>
+
+  <section>
+    <h2 style="margin-top:0">Scripts</h2>
+    <p class="muted">Saved scripts: what they take and return, and the tags agents find them by.</p>
+    <div class="row"><label class="muted" for="script-ws">Workspace</label><input id="script-ws" value="default" style="width:10rem"><button id="script-load">Show</button></div>
+    <table><thead><tr><th>Script</th><th>Signature</th><th>Tags</th><th></th></tr></thead><tbody id="scripts"></tbody></table>
+    <div class="err" id="script-err"></div>
   </section>
 
   <section>
@@ -153,7 +166,7 @@ async function show() {
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
   $("redirect").textContent = location.origin + "/admin/oauth/callback";
-  await Promise.all([loadServers(), loadSecrets(), loadTags()]);
+  await Promise.all([loadServers(), loadSecrets(), loadTags(), loadScripts()]);
   followLink();
 }
 
@@ -193,7 +206,7 @@ async function loadServers() {
           ? h("button", { class: s.signIn || (s.missing || []).length ? "primary" : "", onclick: () => signInAgain(s.name) }, s.signinAdapter ? "Sign in" : "Sign in again")
           : "", " ",
         h("button", { onclick: () => openReview(s.name) }, "Review"), " ",
-        s.inGit ? "" : h("button", { onclick: () => editServerTags(s) }, "Tags"), " ",
+        h("button", { onclick: () => openReview(s.name).then(() => $("server-tags").focus()) }, "Tags"), " ",
         h("button", { onclick: () => removeServer(s.name) }, "Remove")));
   });
   $("servers").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 4, class: "muted" }, "No servers yet."))]));
@@ -221,13 +234,32 @@ $("sec-save").onclick = () => busy($("sec-save"), $("sec-err"), async () => {
   setTimeout(loadServers, 3000);
 });
 
-async function editServerTags(s) {
-  const answer = prompt(`Tags for every tool of ${s.name}, separated by commas (lower-case words like finance):`, (s.tags || []).join(", "));
-  if (answer === null) return;
-  const tags = answer.split(",").map((t) => t.trim()).filter(Boolean);
-  try { await api("PUT", `/servers/${encodeURIComponent(s.name)}/tags`, { tags, tool_tags: s.toolTags || {} }); await loadServers(); }
-  catch (e) { alert(e.message); }
+const words = (text) => text.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean);
+const chips = (tags) => (tags || []).length ? h("span", {}, ...tags.map((t) => h("span", { class: "tag" }, t))) : h("span", { class: "muted" }, "—");
+
+const scriptWs = () => encodeURIComponent($("script-ws").value.trim() || "default");
+async function loadScripts() {
+  const { scripts, problems } = await api("GET", "/scripts?workspace=" + scriptWs());
+  const retag = (s) => busy($("script-load"), $("script-err"), async () => {
+    const answer = prompt(`Tags for ${s.name}, separated by commas:`, s.tags.join(", "));
+    if (answer === null) return;
+    await api("PUT", `/scripts/${encodeURIComponent(s.name)}/tags?workspace=${scriptWs()}`, { tags: words(answer) });
+    await loadScripts();
+  });
+  const reset = (s) => busy($("script-load"), $("script-err"), async () => {
+    await api("PUT", `/scripts/${encodeURIComponent(s.name)}/tags?workspace=${scriptWs()}`, { tags: null });
+    await loadScripts();
+  });
+  $("scripts").replaceChildren(...(scripts.length ? scripts.map((s) => h("tr", {},
+    h("td", {}, h("b", {}, s.name), h("div", { class: "muted" }, s.description || ""),
+      h("div", { class: "muted" }, [s.inGit ? "in git" : "saved", s.enabled ? "" : "disabled", s.tool ? "own tool" : "", s.timeout ? `${s.timeout} s` : ""].filter(Boolean).join(" · "))),
+    h("td", {}, h("code", {}, s.signature)),
+    h("td", {}, chips(s.tags), s.retagged ? h("div", { class: "muted" }, "set here") : ""),
+    h("td", {}, h("button", { onclick: () => retag(s) }, "Retag"), " ", s.retagged ? h("button", { onclick: () => reset(s) }, "Reset") : "")))
+    : [h("tr", {}, h("td", { colspan: 4, class: "muted" }, "No saved scripts in this workspace."))]));
+  $("script-err").textContent = problems.length ? "Not loaded: " + problems.join("; ") : "";
 }
+$("script-load").onclick = () => busy($("script-load"), $("script-err"), loadScripts);
 
 const tagWs = () => encodeURIComponent($("tag-ws").value.trim() || "default");
 async function loadTags() {
@@ -383,21 +415,29 @@ window.addEventListener("message", async (e) => {
 });
 
 let reviewing = null;
+// The tools' own tags as last loaded: kept when the tool list cannot be shown.
+let reviewToolTags = {};
 async function openReview(name) { renderReview(await api("GET", "/servers/" + encodeURIComponent(name))); }
 function renderReview(s) {
   reviewing = s.name;
   $("review").hidden = false; $("review-err").textContent = "";
   $("review-name").textContent = s.name;
-  if (!s.connected) { $("review-rows").replaceChildren(h("tr", {}, h("td", { colspan: 3, class: "bad" }, s.error || "not connected"))); return; }
+  reviewToolTags = s.toolTags || {};
+  $("server-tags").value = (s.tags || []).join(", ");
+  $("retag-note").textContent = s.retagged ? "These were set here and replace the manifest's." : s.inGit ? "Saving here overrides the manifest in git." : "";
+  $("reset-tags").hidden = !s.retagged;
+  if (s.network) renderNetwork(s);
+  if (!s.connected) { $("review-rows").replaceChildren(h("tr", {}, h("td", { colspan: 4, class: "bad" }, s.error || "not connected"))); return; }
   $("review-rows").replaceChildren(...s.toolList.map((t) => {
     const sel = h("select", { "data-tool": t.name }, ...["read", "write-soft", "write-hard"].map((c) => h("option", { value: c }, c)));
     sel.value = t.risk === "unclassified" ? t.suggested : t.risk;
     return h("tr", {},
       h("td", {}, h("b", {}, t.name), h("div", { class: "muted" }, (t.description || "").slice(0, 200))),
       h("td", {}, sel, t.risk === "unclassified" ? h("div", { class: "muted" }, "suggested") : ""),
-      h("td", { class: t.pin === "ok" ? "ok" : "bad" }, t.pin));
+      h("td", { class: t.pin === "ok" ? "ok" : "bad" }, t.pin),
+      h("td", {}, h("input", { "data-tool-tags": t.name, value: ((s.toolTags || {})[t.name] || []).join(", "), placeholder: "own tags", style: "width:100%" }),
+        h("div", { class: "muted" }, "found by: ", chips(t.tags))));
   }));
-  if (s.network) renderNetwork(s);
   $("review").scrollIntoView({ behavior: "smooth" });
 }
 
@@ -433,6 +473,20 @@ $("pin").onclick = () => busy($("pin"), $("review-err"), async () => {
   await loadServers();
 });
 $("review-close").onclick = () => { $("review").hidden = true; };
+$("save-tags").onclick = () => busy($("save-tags"), $("tags-err"), async () => {
+  const inputs = $("review-rows").querySelectorAll("input[data-tool-tags]");
+  const tool_tags = inputs.length ? {} : reviewToolTags;
+  for (const input of inputs) {
+    const tags = words(input.value);
+    if (tags.length) tool_tags[input.dataset.toolTags] = tags;
+  }
+  renderReview(await api("PUT", `/servers/${encodeURIComponent(reviewing)}/tags`, { tags: words($("server-tags").value), tool_tags }));
+  await loadServers();
+});
+$("reset-tags").onclick = () => busy($("reset-tags"), $("tags-err"), async () => {
+  renderReview(await api("DELETE", `/servers/${encodeURIComponent(reviewing)}/tags`));
+  await loadServers();
+});
 
 // A session (from signing in) or a saved token opens the app; otherwise ask for a token.
 show().catch(() => { sessionStorage.removeItem("composer-token"); token = ""; $("gate").hidden = false; $("app").hidden = true; });

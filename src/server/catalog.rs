@@ -320,9 +320,9 @@ impl Upstream {
     async fn tool_count(&self) -> usize {
         self.entry.snapshot().map_or(0, |t| t.len())
     }
-    /// The manifest's tags for the whole server.
+    /// The server's own tags (the admin page's, else the manifest's).
     async fn tags(&self) -> Vec<String> {
-        self.entry.tags.clone()
+        self.entry.server_tags()
     }
     async fn tools(
         &self,

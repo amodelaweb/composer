@@ -22,6 +22,8 @@ use crate::{
 
 /// Store namespace of saved scripts; keys are `<workspace>/<name>`.
 const NS: &str = "_scripts";
+/// Tags set in the admin page, by `<workspace>/<name>`.
+const RETAGS: &str = "_script_retags";
 
 /// Names a script may not take, because they are the Composer's own tools.
 const RESERVED: [&str; 3] = ["search", "execute", "decide_proposal"];
@@ -128,8 +130,42 @@ impl Shelf {
     }
 
     /// Valid scripts, and one error line per script that could not be loaded. A file in git
-    /// wins over a saved script of the same name.
+    /// wins over a saved script of the same name. Tags set in the admin page replace a
+    /// script's own.
     pub fn load(&self) -> (Vec<Script>, Vec<String>) {
+        let (mut scripts, errors) = self.load_own();
+        for s in &mut scripts {
+            if let Some(tags) = self.retagged(&s.name) {
+                s.tags = tags;
+            }
+        }
+        (scripts, errors)
+    }
+
+    /// Tags the admin page set for `name`, if any.
+    pub fn retagged(&self, name: &str) -> Option<Vec<String>> {
+        let item = self.lib.store.get(RETAGS, &self.key(name)).ok().flatten()?;
+        serde_json::from_value(item.value).ok()
+    }
+
+    /// Sets (or with `None` clears) the admin page's tags for `name`; git scripts too.
+    pub fn retag(&self, name: &str, tags: Option<Vec<String>>) -> Result<(), String> {
+        match tags {
+            Some(tags) => {
+                crate::tags::check(&tags)?;
+                self.lib.store.put(&Item {
+                    ns: RETAGS.into(),
+                    key: self.key(name),
+                    value: serde_json::to_value(tags).map_err(|e| e.to_string())?,
+                    by: "admin".into(),
+                    updated_at: now_ms(),
+                })
+            }
+            None => self.lib.store.delete(RETAGS, &self.key(name)).map(|_| ()),
+        }
+    }
+
+    fn load_own(&self) -> (Vec<Script>, Vec<String>) {
         let (mut scripts, mut errors) = load_dir(&self.dir());
         let prefix = self.key("");
         for item in self.lib.store.list(NS, &prefix, usize::MAX).unwrap_or_default() {

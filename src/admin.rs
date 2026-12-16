@@ -43,6 +43,8 @@ pub struct Admin {
     sessions: Mutex<HashMap<String, (Principal, Instant)>>,
     /// Sign-ins in progress at sign-in adapters (`signin.rs`).
     signins: crate::signin::Sessions,
+    /// Saved scripts, per workspace.
+    scripts: Option<crate::scripts::Library>,
 }
 
 /// A sign-in between the authorize redirect and the callback.
@@ -77,7 +79,14 @@ impl Admin {
             logins: Mutex::default(),
             sessions: Mutex::default(),
             signins: Default::default(),
+            scripts: None,
         }
+    }
+
+    /// Lets the page list and retag saved scripts.
+    pub fn with_scripts(mut self, library: crate::scripts::Library) -> Self {
+        self.scripts = Some(library);
+        self
     }
 
     /// The approver behind a session cookie, if it is still valid.
@@ -144,7 +153,9 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/secrets/{name}", put(set_secret).delete(delete_secret))
         .route("/admin/api/tags", get(list_tags))
         .route("/admin/api/tags/{name}", put(put_tag).delete(delete_tag))
-        .route("/admin/api/servers/{name}/tags", put(server_tags))
+        .route("/admin/api/servers/{name}/tags", put(server_tags).delete(reset_server_tags))
+        .route("/admin/api/scripts", get(list_scripts))
+        .route("/admin/api/scripts/{name}/tags", put(script_tags))
         .route("/admin/api/servers/{name}/network", put(server_network))
         .route("/admin/api/logout", post(logout))
         .layer(middleware::from_fn_with_state(admin.clone(), guard))
@@ -314,8 +325,10 @@ fn summary(e: &Entry) -> Value {
         "signinAdapter": e.signin.as_ref().map(|s| s.adapter.clone()),
         // Kept in git: only git changes its manifest (tags, risk).
         "inGit": e.source.in_git(),
-        "tags": e.tags,
-        "toolTags": e.tool_tags,
+        "tags": e.server_tags(),
+        "toolTags": e.tool_tag_map(),
+        // Tags set here, which replace the manifest's.
+        "retagged": e.retag.read().expect("retag lock").is_some(),
     })
 }
 
@@ -332,6 +345,8 @@ fn detail(e: &Entry) -> Value {
                 "risk": e.risk_of(&t.name),
                 "suggested": policy::suggest(t),
                 "pin": e.pin_of(t).as_str(),
+                // Every tag it is found by (its own, the server's, risk, capabilities).
+                "tags": e.tags_of(&t.name),
             })
         })
         .collect();
@@ -868,19 +883,66 @@ struct ServerTags {
     tool_tags: BTreeMap<String, Vec<String>>,
 }
 
-/// Sets the tags of a server added here; a server kept in git changes in git.
+/// Sets the tags of a server and its tools. They replace the manifest's, for servers kept in
+/// git too, until reset.
 async fn server_tags(State(a): Adm, Path(name): Path<String>, Json(t): Json<ServerTags>) -> Reply {
-    let e = entry(&a, &name)?;
-    if e.source.in_git() {
-        return Err(fail(StatusCode::CONFLICT, format!("{name} is kept in git: set `tags` in its manifest")));
+    let retag = registry::Retag { tags: t.tags, tool_tags: t.tool_tags };
+    a.registry.retag(&name, Some(retag)).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(with_network(&a, &*entry(&a, &name)?)))
+}
+
+/// Back to the manifest's tags.
+async fn reset_server_tags(State(a): Adm, Path(name): Path<String>) -> Reply {
+    a.registry.retag(&name, None).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(with_network(&a, &*entry(&a, &name)?)))
+}
+
+/// The workspace's saved scripts: what they take and return, their tags, where they live.
+async fn list_scripts(State(a): Adm, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.name()?;
+    let shelf =
+        a.scripts.as_ref().ok_or_else(|| fail(StatusCode::NOT_FOUND, "this server keeps no scripts"))?.shelf(&ws);
+    let (scripts, problems) = shelf.load();
+    let list: Vec<Value> = scripts
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "description": s.description.trim(),
+                "signature": format!("scripts.{}({}): Promise<{}>", s.name, crate::dts::ts(&s.input_schema(), 1), s.output_type()),
+                "tags": s.tags,
+                "retagged": shelf.retagged(&s.name).is_some(),
+                "enabled": s.enabled,
+                "tool": s.tool,
+                "inGit": shelf.in_git(&s.name),
+                "uses": s.uses.keys().collect::<Vec<_>>(),
+                "timeout": s.timeout,
+            })
+        })
+        .collect();
+    Ok(Json(json!({"workspace": ws, "scripts": list, "problems": problems})))
+}
+
+#[derive(Deserialize)]
+struct ScriptTags {
+    /// The tags; null goes back to the script's own.
+    tags: Option<Vec<String>>,
+}
+
+async fn script_tags(
+    State(a): Adm,
+    Path(name): Path<String>,
+    Query(q): Query<InWorkspace>,
+    Json(t): Json<ScriptTags>,
+) -> Reply {
+    let ws = q.name()?;
+    let shelf =
+        a.scripts.as_ref().ok_or_else(|| fail(StatusCode::NOT_FOUND, "this server keeps no scripts"))?.shelf(&ws);
+    if !shelf.load().0.iter().any(|s| s.name == name) {
+        return Err(fail(StatusCode::NOT_FOUND, format!("no script {name} in {ws}")));
     }
-    let io = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
-    let mut plugin =
-        a.registry.stored(&name).map_err(io)?.ok_or_else(|| io(anyhow::anyhow!("{name} is not stored")))?;
-    plugin.manifest["tags"] = json!(t.tags);
-    plugin.manifest["tool_tags"] = json!(t.tool_tags);
-    let e = a.registry.save(plugin).await.map_err(io)?;
-    Ok(Json(detail(&e)))
+    shelf.retag(&name, t.tags).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    list_scripts(State(a), Query(q)).await
 }
 
 async fn delete_secret(State(a): Adm, Path(name): Path<String>) -> Reply {
@@ -967,7 +1029,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let auth = Arc::new(Auth::from_config(AuthConfig::default(), None, Some(APPROVER.into())).unwrap());
-        let admin = Arc::new(Admin::new(stored_registry(), shared_secrets(), auth));
+        let registry = stored_registry();
+        let library = crate::scripts::Library::new(dir.join("scripts"), registry.store().unwrap().clone());
+        let admin = Arc::new(Admin::new(registry, shared_secrets(), auth).with_scripts(library));
         let base = serve(api(admin.clone()).merge(public(admin.clone()))).await;
         (admin, base, dir)
     }
@@ -1157,12 +1221,50 @@ mod tests {
         assert_eq!(server["network"]["mode"], "learn");
         assert!(admin.registry.stored("notes").unwrap().unwrap().manifest["upstream"].get("network").is_none());
 
+        // Scripts: listed with their typed signature; retagged here and reset.
+        let shelf = admin.scripts.as_ref().unwrap().shelf("default");
+        let script = json!({
+            "name": "recent", "description": "Recent notes.", "code": "async ({ n }) => []",
+            "params": {"n": {"type": "integer"}}, "output": {"type": "array", "items": {"type": "string"}},
+            "tags": ["notes-app"],
+        });
+        shelf.put("recent", Some(script), "agent").unwrap();
+        let (status, listed) = call(Method::GET, format!("{base}/admin/api/scripts"), None).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let recent = &listed["scripts"][0];
+        assert_eq!(recent["signature"], "scripts.recent({ n: number }): Promise<string[]>");
+        assert_eq!((recent["tags"].clone(), recent["inGit"].clone()), (json!(["notes-app"]), json!(false)));
+        let retag = json!({"tags": ["journal", "daily"]});
+        let (_, listed) = call(Method::PUT, format!("{base}/admin/api/scripts/recent/tags"), Some(retag)).await;
+        assert_eq!(
+            (listed["scripts"][0]["tags"].clone(), listed["scripts"][0]["retagged"].clone()),
+            (json!(["journal", "daily"]), json!(true))
+        );
+        let (_, listed) =
+            call(Method::PUT, format!("{base}/admin/api/scripts/recent/tags"), Some(json!({"tags": null}))).await;
+        assert_eq!(listed["scripts"][0]["tags"], json!(["notes-app"]));
+        let (status, _) =
+            call(Method::PUT, format!("{base}/admin/api/scripts/nope/tags"), Some(json!({"tags": []}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
         // Tags: the server's own, kept with its manifest, and custom ones per workspace.
         let (status, server) =
             call(Method::PUT, format!("{base}/admin/api/servers/notes/tags"), Some(json!({"tags": ["notes-app"]})))
                 .await;
         assert_eq!((status, server["tags"].clone()), (StatusCode::OK, json!(["notes-app"])), "{server}");
-        assert_eq!(admin.registry.stored("notes").unwrap().unwrap().manifest["tags"], json!(["notes-app"]));
+        assert_eq!(server["retagged"], true);
+        // Set here, beside the manifest: servers kept in git can be retagged the same way.
+        assert!(admin.registry.stored("notes").unwrap().unwrap().manifest.get("tags").is_none());
+        let by_tool = json!({"tags": ["notes-app"], "tool_tags": {"deleteNote": ["cleanup"]}});
+        let (_, server) = call(Method::PUT, format!("{base}/admin/api/servers/notes/tags"), Some(by_tool)).await;
+        let delete = server["toolList"].as_array().unwrap().iter().find(|t| t["name"] == "deleteNote").unwrap().clone();
+        assert_eq!(delete["tags"], json!(["cleanup", "notes-app", "write-hard"]), "{delete}");
+        // It outlives a reload of the server.
+        let e = admin.registry.entries().into_iter().find(|e| e.name == "notes").unwrap();
+        let fresh = admin.registry.refresh(&e).await.unwrap();
+        assert_eq!(fresh.server_tags(), ["notes-app"]);
+        let (_, server) = call(Method::DELETE, format!("{base}/admin/api/servers/notes/tags"), None).await;
+        assert_eq!((server["tags"].clone(), server["retagged"].clone()), (json!([]), json!(false)));
         let (status, _) =
             call(Method::PUT, format!("{base}/admin/api/servers/notes/tags"), Some(json!({"tags": ["Not Valid"]})))
                 .await;

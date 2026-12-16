@@ -223,7 +223,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let graphql = axum::Router::new()
         // Same catalog for the dashboard and humans: POST {"query": "..."}.
         .route("/graphql", axum::routing::post(graphql))
-        .with_state((catalog, library))
+        .with_state((catalog, library.clone()))
         .layer(middleware::from_fn_with_state((auth.clone(), &["search"][..]), authenticate));
     let metadata = auth.metadata(auth::DEFAULT_WORKSPACE);
     let for_workspace = auth.clone();
@@ -251,7 +251,8 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let health = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
     // Add, review and remove servers and their keys from a browser while the server runs.
     // Sign-in: a session from `login`, or a bearer token with `approve`.
-    let admin = Arc::new(admin::Admin::new(registry.clone(), secrets.clone(), auth.clone()));
+    let admin =
+        Arc::new(admin::Admin::new(registry.clone(), secrets.clone(), auth.clone()).with_scripts(library.clone()));
     let admin_api = admin::api(admin.clone());
     // With a login, MCP clients need only this URL: the Composer registers them and issues
     // their tokens after a sign-in at the provider.
