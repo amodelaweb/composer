@@ -29,6 +29,9 @@ pub struct Detected {
     /// For `oauth`: the scopes and resource identifier the server advertises.
     pub scopes: Vec<String>,
     pub resource: Option<String>,
+    /// For `oauth`: whether the authorization server registers clients itself. When it does
+    /// not (Google), the human creates a client and enters its id.
+    pub dynamic_registration: Option<bool>,
     /// For stdio: tools listed by a test start, or why it failed.
     pub tools: Option<usize>,
     pub detail: String,
@@ -81,11 +84,21 @@ pub(super) async fn mcp_url(url: Url) -> Option<Detected> {
         if status.is_success() {
             let body = res.text().await.unwrap_or_default();
             if let Some(result) = jsonrpc_result(&body) {
+                let server_name = result.pointer("/serverInfo/name").and_then(Value::as_str).map(str::to_string);
+                // Some servers (Google's) answer discovery without a sign-in and ask for one only
+                // when a tool runs; their protected-resource metadata says so.
+                let doc = resource_metadata(&http, &url, "").await;
+                if !doc["authorization_servers"].as_array().is_none_or(Vec::is_empty) {
+                    let mut d = oauth_detected(&url, "mcp-http", &doc).await;
+                    d.server_name = server_name;
+                    d.detail = "MCP server whose tools need an OAuth sign-in".into();
+                    return Some(d);
+                }
                 return Some(Detected {
                     kind: "mcp-http".into(),
                     auth: "none".into(),
                     upstream: json!({"url": url.as_str()}),
-                    server_name: result.pointer("/serverInfo/name").and_then(Value::as_str).map(str::to_string),
+                    server_name,
                     detail: "MCP over Streamable HTTP".into(),
                     ..Default::default()
                 });
@@ -166,44 +179,63 @@ pub(super) async fn openapi_url(url: Url) -> Option<Detected> {
 /// otherwise a plain bearer token.
 async fn auth_required(http: &reqwest::Client, url: &Url, res: &reqwest::Response, kind: &str) -> Detected {
     let challenge = res.headers().get(header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let upstream =
-        if kind == "mcp-sse" { json!({"url": url.as_str(), "transport": "sse"}) } else { json!({"url": url.as_str()}) };
-    // The challenge may name the metadata; otherwise the well-known location for this resource.
-    let metadata_url = param(&challenge, "resource_metadata").and_then(|m| url.join(&m).ok()).or_else(|| {
+    let doc = resource_metadata(http, url, &challenge).await;
+    let mut d = oauth_detected(url, kind, &doc).await;
+    // Servers from before protected-resource metadata (MCP 2025-03-26) are their own
+    // authorization server and take no resource indicator.
+    if d.authorization_servers.is_empty() && super::oauth::discover(&origin(url)).await.is_ok() {
+        d.authorization_servers.push(origin(url));
+        d.resource = None;
+        d.dynamic_registration = registers_clients(&origin(url)).await;
+    }
+    if d.authorization_servers.is_empty() {
+        d.auth = "token".into();
+        d.detail = "MCP server that wants a bearer token".into();
+    }
+    d
+}
+
+/// RFC 9728 protected-resource metadata: where the challenge points, else the well-known
+/// location for this resource. Null when there is none.
+async fn resource_metadata(http: &reqwest::Client, url: &Url, challenge: &str) -> Value {
+    let metadata_url = param(challenge, "resource_metadata").and_then(|m| url.join(&m).ok()).or_else(|| {
         url.join(&format!("/.well-known/oauth-protected-resource{}", url.path().trim_end_matches('/'))).ok()
     });
-    let mut doc = Value::Null;
-    if let Some(m) = metadata_url
-        && let Ok(r) = http.get(m).send().await
-    {
-        doc = r.json::<Value>().await.unwrap_or_default();
+    let Some(m) = metadata_url else { return Value::Null };
+    match http.get(m).send().await {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_default(),
+        _ => Value::Null,
     }
+}
+
+/// An OAuth upstream as `doc` (protected-resource metadata) describes it.
+async fn oauth_detected(url: &Url, kind: &str, doc: &Value) -> Detected {
     let strings = |k: &str| -> Vec<String> {
         doc[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
     };
-    let mut servers = strings("authorization_servers");
-    let mut resource = Some(doc["resource"].as_str().map_or_else(|| url.as_str().to_string(), str::to_string));
-    // Servers from before protected-resource metadata (MCP 2025-03-26) are their own
-    // authorization server and take no resource indicator.
-    if servers.is_empty() && super::oauth::discover(&origin(url)).await.is_ok() {
-        servers.push(origin(url));
-        resource = None;
-    }
-    let oauth = !servers.is_empty();
+    let upstream =
+        if kind == "mcp-sse" { json!({"url": url.as_str(), "transport": "sse"}) } else { json!({"url": url.as_str()}) };
+    let servers = strings("authorization_servers");
+    let dynamic_registration = match servers.first() {
+        Some(s) => registers_clients(s).await,
+        None => None,
+    };
     Detected {
         kind: kind.into(),
-        auth: if oauth { "oauth" } else { "token" }.into(),
+        auth: "oauth".into(),
         upstream,
         authorization_servers: servers,
         scopes: strings("scopes_supported"),
-        resource,
-        detail: if oauth {
-            "MCP server that signs in with OAuth".into()
-        } else {
-            "MCP server that wants a bearer token".into()
-        },
+        resource: Some(doc["resource"].as_str().map_or_else(|| url.as_str().to_string(), str::to_string)),
+        dynamic_registration,
+        detail: "MCP server that signs in with OAuth".into(),
         ..Default::default()
     }
+}
+
+/// Whether the authorization server at `issuer` registers clients itself; None if unknown.
+async fn registers_clients(issuer: &str) -> Option<bool> {
+    super::oauth::discover(issuer).await.ok().map(|m| m.registration_endpoint.is_some())
 }
 
 /// `key="value"` or `key=value` from a WWW-Authenticate header.
@@ -391,6 +423,34 @@ mod tests {
         let d = detect(&format!("{api}/")).await;
         assert_eq!((d.kind.as_str(), d.server_name.as_deref()), ("openapi", Some("Pets")));
         assert_eq!(d.upstream["openapi"]["base_url"], format!("{api}/v2"));
+
+        // Like Google's: discovery works without a sign-in, tools need one, and the
+        // authorization server registers no clients.
+        let idp = serve(Router::new().route(
+            "/.well-known/oauth-authorization-server",
+            get(|| async { Json(json!({"authorization_endpoint": "a", "token_endpoint": "t"})) }),
+        ))
+        .await;
+        let google_like = serve(
+            Router::new()
+                .route(
+                    "/mcp/v1",
+                    post(|| async {
+                        Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "StatelessServer", "version": "1"}}}))
+                    }),
+                )
+                .route(
+                    "/.well-known/oauth-protected-resource/mcp/v1",
+                    get(move || {
+                        let idp = idp.clone();
+                        async move { Json(json!({"resource": "r", "authorization_servers": [idp], "scopes_supported": ["mail"]})) }
+                    }),
+                ),
+        )
+        .await;
+        let d = detect(&format!("{google_like}/mcp/v1")).await;
+        assert_eq!((d.kind.as_str(), d.auth.as_str(), d.dynamic_registration), ("mcp-http", "oauth", Some(false)));
+        assert_eq!((d.scopes, d.server_name.as_deref()), (vec!["mail".to_string()], Some("StatelessServer")));
 
         let nothing = serve(Router::new()).await;
         assert_eq!(detect(&nothing).await.kind, "unknown");

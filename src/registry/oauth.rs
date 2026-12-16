@@ -159,6 +159,10 @@ impl ServerMeta {
     }
 }
 
+fn url_is_google(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| u.host_str() == Some("accounts.google.com"))
+}
+
 /// Authorization server metadata, tried at the locations the MCP authorization spec lists.
 pub async fn discover(issuer: &str) -> anyhow::Result<ServerMeta> {
     let url = Url::parse(issuer).context("authorization server is not a URL")?;
@@ -236,6 +240,11 @@ impl Login {
             }
             if let Some(r) = &self.spec.resource {
                 q.append_pair("resource", r);
+            }
+            // Google issues a refresh token only for offline access, and again only on consent;
+            // without one the sign-in lasts an hour.
+            if url_is_google(&self.spec.auth_url) {
+                q.append_pair("access_type", "offline").append_pair("prompt", "consent");
             }
         }
         Ok(url)
@@ -422,6 +431,29 @@ mod tests {
         } else {
             Err((axum::http::StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#.into()))
         }
+    }
+
+    #[test]
+    fn google_sign_ins_ask_for_offline_access() {
+        let login = |auth_url: &str| super::Login {
+            spec: super::OAuthSpec {
+                credentials: None,
+                secret: None,
+                scopes: vec!["s".into()],
+                auth_url: auth_url.into(),
+                token_url: "t".into(),
+                resource: None,
+                issuer: None,
+            },
+            client_id: "c".into(),
+            client_secret: String::new(),
+            redirect: "https://composer.test/cb".into(),
+            verifier: "v".repeat(43),
+        };
+        let google = login("https://accounts.google.com/o/oauth2/v2/auth").authorize_url("st").unwrap();
+        assert!(google.query().unwrap().contains("access_type=offline&prompt=consent"), "{google}");
+        let other = login("https://idp.example.com/authorize").authorize_url("st").unwrap();
+        assert!(!other.query().unwrap().contains("access_type"), "{other}");
     }
 
     #[test]

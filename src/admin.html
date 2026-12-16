@@ -64,7 +64,15 @@
       </div>
       <div id="oauth-box" hidden>
         <p class="muted">Signs in with OAuth at <span id="oauth-as"></span>. A new tab opens; come back here after.</p>
-        <details><summary class="muted">Use your own client (when the server has no dynamic registration)</summary>
+        <label for="oauth-scopes">Scopes (space-separated; ask only for what agents need)</label>
+        <input id="oauth-scopes">
+        <details id="client-box"><summary class="muted" id="client-why">Use your own client (when the server has no dynamic registration)</summary>
+          <div id="google-steps" hidden class="muted">
+            <p>Google needs a client of yours: in Google Cloud, enable the Gmail API and the Gmail MCP API
+            (or the API of this server), then create an OAuth client of type <b>Web application</b> with
+            <b>Use this client for an AI-powered agent</b> selected and the redirect URI below
+            (<a href="https://console.cloud.google.com/auth/clients/create" target="_blank" rel="noopener">create a client</a>).</p>
+          </div>
           <div class="row"><input id="client-id" placeholder="Client id"><input id="client-secret" type="password" placeholder="Client secret (optional)"></div>
           <p class="muted">Redirect URI: <code id="redirect"></code></p>
         </details>
@@ -248,6 +256,14 @@ $("detect").onclick = () => busy($("detect"), $("add-err"), async () => {
   $("token-box").hidden = stdio || detected.auth !== "token";
   $("oauth-box").hidden = detected.auth !== "oauth";
   $("oauth-as").textContent = (detected.authorizationServers || []).join(", ");
+  $("oauth-scopes").value = (detected.scopes || []).join(" ");
+  // Without dynamic registration the client is not optional: open its fields and say why.
+  const ownClient = detected.dynamicRegistration === false;
+  $("client-box").open = ownClient;
+  $("client-why").textContent = ownClient
+    ? "This server does not register clients itself: create one and enter its id and secret"
+    : "Use your own client (when the server has no dynamic registration)";
+  $("google-steps").hidden = !(detected.authorizationServers || []).some((s) => s.includes("accounts.google.com"));
   $("env-box").hidden = !stdio;
   $("env-rows").replaceChildren();
   if (stdio && detected.auth === "token") envRow();
@@ -267,7 +283,7 @@ $("add").onclick = () => busy($("add"), $("add-err"), async () => {
     body.oauth = {
       authorization_server: detected.authorizationServers[0],
       origin: location.origin,
-      scopes: detected.scopes || [],
+      scopes: $("oauth-scopes").value.split(/\s+/).filter(Boolean),
       resource: detected.resource,
       client_id: $("client-id").value.trim() || undefined,
       client_secret: $("client-secret").value || undefined,
