@@ -16,9 +16,10 @@ use rmcp::{
         wrapper::Parameters,
     },
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ElicitRequestParams, Implementation, InputRequest,
-        InputRequiredResult, ListResourcesResult, ListToolsResult, MetaObject, PaginatedRequestParams,
-        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ServerCapabilities, ServerConfig, Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, CustomNotification, CustomRequest, CustomResult,
+        ElicitRequestParams, ErrorCode, Implementation, InputRequest, InputRequiredResult, ListResourcesResult,
+        ListToolsResult, MetaObject, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, ServerCapabilities, ServerConfig, ServerNotification, Tool,
     },
     schemars,
     service::{ElicitationMode, RequestContext},
@@ -109,9 +110,82 @@ pub struct Composer {
     pub admin_url: String,
     /// Small models snippets hand untrusted text to (`judge.classify`, `judge.extract`).
     pub judge: Arc<crate::judge::Judge>,
+    /// Events triggers emit and clients subscribe to (`events/poll`, `events/stream`).
+    pub bus: Arc<crate::events::Bus>,
 }
 
 impl Composer {
+    /// A push subscription: catches up from the cursor, then sends each new occurrence as it
+    /// is emitted, with heartbeats, until the client cancels the request.
+    async fn stream_events(
+        &self,
+        name: &str,
+        p: &Value,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        let sub = json!({"io.modelcontextprotocol/subscriptionId": ctx.id});
+        let heartbeat_ms = p["heartbeatMs"].as_u64().unwrap_or(30_000).clamp(5_000, 300_000);
+        // `_meta` travels in the notification's extensions; rmcp writes it out from there.
+        let notify = |method: &str, params: Value| {
+            let mut n = CustomNotification::new(method, Some(params));
+            let mut meta = rmcp::model::MetaObject::new();
+            meta.0.insert("io.modelcontextprotocol/subscriptionId".into(), json!(ctx.id));
+            n.extensions.insert(rmcp::model::NotificationMetaObject(meta));
+            ctx.peer.send_notification(ServerNotification::CustomNotification(n))
+        };
+        // Subscribe before catching up, so nothing emitted in between is missed.
+        let mut live = self.bus.subscribe();
+        let (backlog, mut cursor, truncated, _) = self
+            .bus
+            .read(name, p["cursor"].as_str(), Some(500), p["maxAgeMs"].as_u64())
+            .map_err(|e| ErrorData::invalid_params(e, None))?;
+        let sent = |r: Result<(), rmcp::service::ServiceError>| r.is_ok();
+        if !sent(
+            notify(
+                "notifications/events/active",
+                json!({"cursor": cursor.to_string(), "truncated": truncated, "heartbeatMs": heartbeat_ms}),
+            )
+            .await,
+        ) {
+            return Ok(CustomResult(json!({"_meta": sub})));
+        }
+        for occ in backlog {
+            cursor = occ.seq;
+            if !sent(notify("notifications/events/event", occ.wire(true)).await) {
+                return Ok(CustomResult(json!({"_meta": sub})));
+            }
+        }
+        let mut beat = tokio::time::interval(std::time::Duration::from_millis(heartbeat_ms));
+        beat.tick().await;
+        loop {
+            tokio::select! {
+                _ = ctx.ct.cancelled() => break,
+                _ = beat.tick() => {
+                    if !sent(notify("notifications/events/heartbeat", json!({"cursor": cursor.to_string()})).await) { break; }
+                }
+                got = live.recv() => match got {
+                    Ok(occ) if occ.name == name && occ.seq > cursor => {
+                        cursor = occ.seq;
+                        if !sent(notify("notifications/events/event", occ.wire(true)).await) { break; }
+                    }
+                    Ok(_) => {}
+                    // Fell behind the live channel: catch up from the store, and say so if
+                    // anything was dropped from it meanwhile.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let Ok((missed, _, truncated, _)) = self.bus.read(name, Some(&cursor.to_string()), Some(500), None) else { break };
+                        if truncated && !sent(notify("notifications/events/active", json!({"cursor": cursor.to_string(), "truncated": true, "heartbeatMs": heartbeat_ms})).await) { break; }
+                        for occ in missed {
+                            cursor = occ.seq;
+                            if !sent(notify("notifications/events/event", occ.wire(true)).await) { break; }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+            }
+        }
+        Ok(CustomResult(json!({"_meta": sub})))
+    }
+
     fn admin_link(&self, pairs: &[(&str, &str)]) -> String {
         match reqwest::Url::parse(&self.admin_url) {
             Ok(mut url) if !pairs.is_empty() => {
@@ -203,6 +277,32 @@ impl Composer {
         .await
     }
 
+    /// Runs saved script `name` with no one to ask: a trigger's run. Writes it makes go through
+    /// the gate as always; those that need a human stay pending for `composer approve`.
+    pub async fn run_headless(&self, name: &str, args: Value, who: &str) -> Result<Value, String> {
+        let (code, allowed) = self.script_call(name, &args)?;
+        let bridge = self.bridge(None, Some(allowed), false, Some(who.to_string()));
+        let (launcher, snippet, started) = (self.launcher.clone(), code.clone(), Instant::now());
+        let out = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge))
+            .await
+            .map_err(|e| format!("executor crashed: {e}"))?;
+        let bytes = out.result.as_ref().map_or(0, |v| v.to_string().len());
+        self.run_log.record(
+            &code,
+            Some(name),
+            Some(who),
+            started.elapsed(),
+            out.error.is_none(),
+            bytes,
+            out.logs.len(),
+            &out.calls,
+        );
+        match out.error {
+            Some(e) => Err(e),
+            None => Ok(out.result.unwrap_or(Value::Null)),
+        }
+    }
+
     /// The snippet that runs saved script `name` and the tools it may call, after checking its
     /// arguments and that the upstreams it was written against are what is connected now.
     fn script_call(&self, name: &str, args: &Value) -> Result<(String, scripts::Allowed), String> {
@@ -252,6 +352,8 @@ impl Composer {
             namespaces
                 .push(("judge".into(), crate::judge::VERBS.iter().map(|v| (v.to_string(), v.to_string())).collect()));
         }
+        namespaces.push(("events".into(), vec![("emit".into(), "emit".into())]));
+        let bus = self.bus.clone();
         let (store, writer) = (self.store.clone(), client.clone().unwrap_or_else(|| "agent".into()));
         let (judge, judged) = (self.judge.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         runtime::Bridge {
@@ -267,6 +369,12 @@ impl Composer {
                     }
                     if allowed.as_ref().is_some_and(|a| !a.contains(&(ns.to_string(), tool.to_string()))) {
                         return Err(format!("denied: {ns}.{} is not in this script's uses", registry::js_name(tool)));
+                    }
+                    // Wakes subscribed agents; the payload is checked against the event type.
+                    if ns == "events" {
+                        let name = args["name"].as_str().ok_or("events.emit: `name` must be a string")?;
+                        let emitted = bus.emit(name, args["data"].clone(), args["id"].as_str())?;
+                        return Ok(json!({"emitted": emitted}));
                     }
                     // A small model reads untrusted text; no upstream, no gate, but its own budget.
                     if ns == "judge" {
@@ -589,10 +697,69 @@ impl ServerHandler for Composer {
         let caps: ServerCapabilities = serde_json::from_value(json!({
             "tools": {},
             "resources": {},
-            "extensions": {UI_EXTENSION: {"mimeTypes": [VIEW_MIME]}}
+            "extensions": {UI_EXTENSION: {"mimeTypes": [VIEW_MIME]}, crate::events::EXTENSION: {"listChanged": false}}
         }))
         .expect("valid capabilities");
         ServerConfig::new(caps).with_server_info(Implementation::new("composer", env!("CARGO_PKG_VERSION")))
+    }
+
+    /// The Events extension: `events/list`, `events/poll` and `events/stream`.
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        const NOT_FOUND: i32 = -32023;
+        const FORBIDDEN: i32 = -32024;
+        const UNSUPPORTED: i32 = -32026;
+        let method = request.method.as_str();
+        if !method.starts_with("events/") {
+            return Err(ErrorData::new(ErrorCode::METHOD_NOT_FOUND, method.to_string(), None));
+        }
+        if let Err(e) = require(&ctx, "search") {
+            return Err(ErrorData::new(ErrorCode(FORBIDDEN), e, None));
+        }
+        let p = request.params.clone().unwrap_or_default();
+        let name = p["name"].as_str().unwrap_or_default().to_string();
+        let known = |name: &str| {
+            if self.bus.has(name) {
+                Ok(())
+            } else {
+                Err(ErrorData::new(
+                    ErrorCode(NOT_FOUND),
+                    format!("no event type {name}"),
+                    Some(json!({"kind": "event"})),
+                ))
+            }
+        };
+        match method {
+            "events/list" => Ok(CustomResult(json!({"events": self.bus.list()}))),
+            "events/poll" => {
+                known(&name)?;
+                let max = p["maxEvents"].as_u64().map(|m| m as usize);
+                let (events, cursor, truncated, has_more) = self
+                    .bus
+                    .read(&name, p["cursor"].as_str(), max, p["maxAgeMs"].as_u64())
+                    .map_err(|e| ErrorData::invalid_params(e, None))?;
+                Ok(CustomResult(json!({
+                    "events": events.iter().map(|e| e.wire(false)).collect::<Vec<_>>(),
+                    "cursor": cursor.to_string(),
+                    "truncated": truncated,
+                    "hasMore": has_more,
+                    "nextPollMs": if has_more { 0 } else { crate::events::NEXT_POLL_MS },
+                })))
+            }
+            "events/stream" => {
+                known(&name)?;
+                self.stream_events(&name, &p, &ctx).await
+            }
+            "events/subscribe" | "events/unsubscribe" => Err(ErrorData::new(
+                ErrorCode(UNSUPPORTED),
+                "this server delivers events by poll and push, not webhook".to_string(),
+                Some(json!({"feature": "delivery", "value": "webhook"})),
+            )),
+            other => Err(ErrorData::new(ErrorCode::METHOD_NOT_FOUND, other.to_string(), None)),
+        }
     }
 
     /// `search` and `execute` for everyone; the view's own tool only for clients that render
@@ -822,6 +989,8 @@ mod wire {
         asked: Arc<std::sync::Mutex<Vec<String>>>,
         views: bool,
         answers: bool,
+        /// Event notifications received on push streams: (method, params).
+        heard: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
     }
 
     impl ClientHandler for Human {
@@ -855,6 +1024,19 @@ mod wire {
             let mut r = ElicitResult::new(ElicitationAction::Accept);
             r.content = Some(content);
             Ok(r)
+        }
+
+        async fn on_custom_notification(
+            &self,
+            n: rmcp::model::CustomNotification,
+            ctx: rmcp::service::NotificationContext<RoleClient>,
+        ) {
+            // rmcp 3.14 moves the notification's extensions into the context before it reads
+            // `_meta` from them, so `ctx.meta` is empty and `_meta` sits in `ctx.extensions`.
+            let mut params = n.params.unwrap_or_default();
+            let meta = ctx.extensions.get::<rmcp::model::NotificationMetaObject>().unwrap_or(&ctx.meta);
+            params["_meta"] = serde_json::to_value(meta).unwrap();
+            self.heard.lock().unwrap().push((n.method, params));
         }
     }
 
@@ -989,6 +1171,11 @@ mod wire {
         let scripts_dir = dir.join("scripts");
         let store = crate::memory::open("memory").unwrap();
         let judge = Arc::new(fake_model().await);
+        let bus = Arc::new(crate::events::Bus::new(crate::memory::open("memory").unwrap()));
+        bus.set_types(vec![
+            crate::events::EventType::new("mail.important", "Mail that needs a reply.", &json!({"subject": "string"}))
+                .unwrap(),
+        ]);
         let mcp = StreamableHttpService::new(
             move || {
                 let launcher = Arc::new(crate::sandbox::Launcher::for_tests());
@@ -1003,6 +1190,7 @@ mod wire {
                     store: store.clone(),
                     admin_url: "https://composer.test/admin".into(),
                     judge: judge.clone(),
+                    bus: bus.clone(),
                 })
             },
             LocalSessionManager::default().into(),
@@ -1032,7 +1220,8 @@ mod wire {
     }
 
     async fn connect_with(url: String, protocol: ProtocolVersion, views: bool, answers: bool) -> (Client, Asked) {
-        let human = Human { protocol: protocol.clone(), asked: Default::default(), views, answers };
+        let human =
+            Human { protocol: protocol.clone(), asked: Default::default(), views, answers, heard: Default::default() };
         let asked = human.asked.clone();
         let transport = StreamableHttpClientTransport::from_uri(url);
         let client = if protocol.has_initialize() {
@@ -1177,6 +1366,74 @@ mod wire {
             ts.contains("Promise<Envelope<MailItem>>") && ts.contains("type MailItem = {") && ts.contains("work"),
             "{ts}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_subscribe_to_events_by_poll_and_push() {
+        use rmcp::model::{ClientRequest, CustomRequest, ServerResult};
+        let url = server().await;
+        let (client, _) = connect(url.clone(), ProtocolVersion::LATEST, false).await;
+        let request = |method: &str, params: Value| {
+            let client = &client;
+            let req = ClientRequest::CustomRequest(CustomRequest::new(method, Some(params)));
+            async move {
+                match client.send_request(req).await {
+                    Ok(ServerResult::CustomResult(r)) => Ok(r.0),
+                    Ok(other) => panic!("unexpected {other:?}"),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        };
+        let caps = serde_json::to_value(client.peer_info().unwrap().capabilities.clone()).unwrap();
+        assert_eq!(caps["extensions"]["io.modelcontextprotocol/events"], json!({"listChanged": false}));
+        let list = request("events/list", json!({})).await.unwrap();
+        assert_eq!(list["events"][0]["name"], "mail.important");
+        assert_eq!(list["events"][0]["delivery"], json!(["poll", "push"]));
+        assert_eq!(list["events"][0]["payloadSchema"]["required"], json!(["subject"]));
+
+        // Poll: a null cursor starts from now; later polls get what was emitted since.
+        let first = request("events/poll", json!({"name": "mail.important", "cursor": null})).await.unwrap();
+        assert_eq!((first["events"].clone(), first["truncated"].clone()), (json!([]), json!(false)));
+        let emit = r#"async () => events.emit({ name: "mail.important", data: { subject: "Grades due", body: "dropped" }, id: "g1" })"#;
+        assert_eq!(execute(&client, emit).await["result"], json!({"emitted": true}));
+        assert_eq!(execute(&client, emit).await["result"], json!({"emitted": false}), "same id, once");
+        let next = request("events/poll", json!({"name": "mail.important", "cursor": first["cursor"]})).await.unwrap();
+        assert_eq!(next["events"].as_array().unwrap().len(), 1);
+        assert_eq!(next["events"][0]["data"], json!({"subject": "Grades due"}));
+        assert_eq!((next["events"][0]["eventId"].as_str(), next["hasMore"].as_bool()), (Some("g1"), Some(false)));
+        let err = request("events/poll", json!({"name": "nope"})).await.unwrap_err();
+        assert!(err.contains("no event type nope"), "{err}");
+
+        // Push: a second agent holds a stream open and hears the next event as it happens.
+        let (listener, _) = connect(url, ProtocolVersion::LATEST, false).await;
+        let heard = listener.service().heard.clone();
+        let stream = tokio::spawn(async move {
+            let req = ClientRequest::CustomRequest(CustomRequest::new(
+                "events/stream",
+                Some(json!({"name": "mail.important", "cursor": next["cursor"]})),
+            ));
+            let _ = listener.send_request(req).await;
+        });
+        let wait_for = |method: &'static str| {
+            let heard = heard.clone();
+            async move {
+                for _ in 0..100 {
+                    if let Some(p) = heard.lock().unwrap().iter().find(|(m, _)| m == method).map(|(_, p)| p.clone()) {
+                        return p;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                panic!("never heard {method}: {:?}", heard.lock().unwrap());
+            }
+        };
+        let active = wait_for("notifications/events/active").await;
+        assert_eq!(active["truncated"], false);
+        assert!(active["_meta"]["io.modelcontextprotocol/subscriptionId"].is_number(), "{active}");
+        execute(&client, r#"async () => events.emit({ name: "mail.important", data: { subject: "Lab moved" } })"#)
+            .await;
+        let event = wait_for("notifications/events/event").await;
+        assert_eq!((event["data"].clone(), event["cursor"].clone()), (json!({"subject": "Lab moved"}), json!("2")));
+        stream.abort();
     }
 
     #[tokio::test(flavor = "multi_thread")]

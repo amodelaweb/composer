@@ -76,7 +76,11 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
     }
     for (plugin, uses) in &s.uses {
         // Capabilities are contracts the Composer defines; only upstreams have versions.
-        if uses.version.is_none() && crate::capabilities::contract(plugin).is_none() && plugin != "judge" {
+        if uses.version.is_none()
+            && crate::capabilities::contract(plugin).is_none()
+            && plugin != "judge"
+            && plugin != "events"
+        {
             out.push(warning(format!("uses {plugin} without a version; it may change under the script")));
         }
     }
@@ -112,6 +116,10 @@ fn check(s: &Script, all: &[Script], registry: &Registry) -> Vec<Problem> {
                 out.push(error(format!("calls {}.{verb} but does not declare it in `uses.{}`", c.name, c.name)));
             }
         }
+    }
+    let emit_declared = s.uses.get("events").is_some_and(|u| u.tools.iter().any(|t| t == "emit"));
+    if !emit_declared && calls(&s.code, &["events"]).iter().any(|(_, v)| v == "emit") {
+        out.push(error("calls events.emit but does not declare it in `uses.events`"));
     }
     // `judge.classify`, declared as `uses: { judge: { tools: [classify] } }`.
     let judge_declared: Vec<&String> = s.uses.get("judge").map(|u| u.tools.iter().collect()).unwrap_or_default();
@@ -348,6 +356,19 @@ fn tsc(label: &str, registry: &Registry, all: &[Script], source: &str) -> Vec<Pr
 mod tests {
     use super::{calls, check, mentions};
     use crate::{registry::Registry, scripts::Script};
+
+    #[test]
+    fn emitting_events_must_be_declared() {
+        let s: Script = serde_norway::from_str(
+            "name: s\ndescription: d\ncode: |\n  async () => events.emit({ name: \"x\", data: {} })\n",
+        )
+        .unwrap();
+        let problems: Vec<String> = check(&s, &[], &Registry::default()).into_iter().map(|p| p.message).collect();
+        assert!(
+            problems.iter().any(|p| p == "calls events.emit but does not declare it in `uses.events`"),
+            "{problems:?}"
+        );
+    }
 
     #[test]
     fn only_upstreams_need_a_version() {

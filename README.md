@@ -191,6 +191,33 @@ connected server changes. `composer lint` checks every script against what is co
 and typechecks it with TypeScript against the live tool schemas, so a misspelled method or
 a wrong argument fails before anything runs.
 
+**Wake an agent when something happens.** The Composer speaks [MCP Events](https://modelcontextprotocol.io/extensions/events/overview)
+(`io.modelcontextprotocol/events`, protocol 2026-07-28): clients list event types with
+`events/list` and receive them by `events/poll` or `events/stream`, resuming from a cursor
+after a restart. Events come from triggers in `plugins/triggers/`:
+
+```yaml
+name: github-prs
+description: Pull requests that need my review.
+when: { webhook: { secret: HOOK_GITHUB } }   # or { every: 10m }, or { upstream: { server: x, event: y, arguments: {} } }
+run: triagePr                               # a saved script; webhook and upstream runs get { event }
+emits:
+  pr.review:
+    description: A pull request that needs my review.
+    payload: { title: string, url: string }
+```
+
+The script decides what an event is worth. It can drop it. It can act through the usual
+approval rules (with no human present, writes that need approval wait as proposals). Or it
+can wake the agent with `events.emit({ name: "pr.review", data: { title, url }, id })`.
+Payloads are checked against the declared fields like `judge` answers, so an agent gets a
+small shaped event, never a raw webhook body. Webhooks arrive at `POST /hooks/<name>` and
+must carry the secret as a bearer token, a GitHub `X-Hub-Signature-256`, or a Standard
+Webhooks signature. Upstream events are pulled with `events/poll` from servers that offer
+them, and the cursor is saved so a restart misses nothing. `{ triggers }` in `search`
+shows each trigger's runs and last error. In Claude Code, subscribe with
+`CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` (Code Mode off).
+
 **Add a server from chat.** `connect({ add: "https://mcp.linear.app/mcp" })` returns a link
 to the admin page with the server filled in. `connect({ server: "linear" })` returns a
 sign-in link once its login has expired, and `connect({})` lists every server that needs
@@ -220,6 +247,7 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_DEV_TOKEN`, `COMPOSER_APPROVER_TOKEN` | none | static tokens: search + execute, and approve |
 | `COMPOSER_HOST_APPROVALS` | off | `1` lets approvers approve writes in the chat client |
 | `COMPOSER_MODELS` | `$COMPOSER_PLUGINS/models.yaml` | models for `judge` (keys through `key_env`, also settable in the admin page) |
+| `COMPOSER_TRIGGERS` | `$COMPOSER_PLUGINS/triggers` | trigger files (reloaded when they or their scripts change) |
 | `COMPOSER_RUN_LOG`, `COMPOSER_SCRIPTS` | `runs.jsonl`, `$COMPOSER_PLUGINS/scripts` | metrics log, saved scripts |
 
 ## Adding servers
@@ -303,6 +331,8 @@ src/
   auth.rs        tokens and OIDC; secrets.rs, the encrypted secret store
   issuer.rs      the OAuth server MCP clients sign in through (registration, tokens)
   judge.rs       small models for untrusted text: providers, schemas, answer checks
+  events.rs      MCP Events: event types, cursors, poll and push delivery
+  triggers.rs    schedules, webhooks and upstream events that run scripts
   memory/        SQLite (FTS5), files and in-memory stores
   telemetry/     run log and stats
 official/        official plugins (Todoist, Gmail), built into the binary
