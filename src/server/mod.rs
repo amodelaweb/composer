@@ -468,7 +468,10 @@ impl Composer {
                             .collect();
                         view["proposals"] = json!(queue);
                     }
-                    let body = json!({"result": result, "error": error, "logs": out.logs});
+                    let mut body = json!({"result": result, "error": error, "logs": out.logs});
+                    if run.view {
+                        fit_view(&mut body);
+                    }
                     return CallToolResponse::Complete(CallToolResult::structured(body));
                 }
                 Some((question, reply)) = run.questions.recv() => match &channel {
@@ -564,6 +567,39 @@ fn shape(result: Value, view: bool) -> Result<Value, String> {
         ));
     }
     Ok(shaped)
+}
+
+/// Keeps a view's whole result under `MAX_VIEW_BYTES`: drops log lines first, then the newest
+/// queued approvals (counted in `more`), and refuses the result if it still does not fit.
+fn fit_view(body: &mut Value) {
+    let over = |b: &Value| b.to_string().len().saturating_sub(MAX_VIEW_BYTES);
+    let excess = over(body);
+    let logs = trim(&mut body["logs"], excess);
+    if logs > 0 {
+        body["logs"].as_array_mut().into_iter().for_each(|l| l.push(json!(format!("… {logs} more log lines"))));
+    }
+    let excess = over(body);
+    if let Some(view) = body["result"].get_mut("$view").filter(|v| v["proposals"].is_array()) {
+        let more = trim(&mut view["proposals"], excess);
+        if more > 0 {
+            view["more"] = json!(more);
+        }
+    }
+    if over(body) > 0 {
+        let error = format!("the view is over the {} KB limit; return less", MAX_VIEW_BYTES / 1024);
+        *body = json!({"result": null, "error": error, "logs": []});
+    }
+}
+
+/// Pops items off the end of `list` until at least `excess` bytes are gone; returns how many.
+fn trim(list: &mut Value, excess: usize) -> usize {
+    let (mut freed, mut dropped) = (0, 0);
+    while let Some(item) = list.as_array_mut().filter(|_| freed < excess).and_then(Vec::pop) {
+        // The item plus its separating comma.
+        freed += item.to_string().len() + 1;
+        dropped += 1;
+    }
+    dropped
 }
 
 /// The authenticated caller, set by the front door's middleware.
@@ -970,7 +1006,28 @@ impl Composer {
 mod tests {
     use serde_json::json;
 
-    use super::{Question, input_request, retry_answer, shape};
+    use super::{MAX_VIEW_BYTES, Question, fit_view, input_request, retry_answer, shape};
+
+    #[test]
+    fn views_fit_by_dropping_logs_then_queued_approvals() {
+        let proposal =
+            json!({"id": "p", "tool": "notes.add_note", "args": {"text": "x".repeat(1000)}, "reason": "write"});
+        let logs = vec![json!("y".repeat(1000)); 40];
+        let mut body = json!({"result": {"$view": {"type": "approvals", "proposals": vec![proposal; 100]}}, "error": null, "logs": logs});
+        fit_view(&mut body);
+        assert!(body.to_string().len() <= MAX_VIEW_BYTES, "{}", body.to_string().len());
+        assert_eq!(body["logs"], json!(["… 40 more log lines"]), "logs go first");
+        let view = &body["result"]["$view"];
+        let (kept, more) = (view["proposals"].as_array().unwrap().len(), view["more"].as_u64().unwrap() as usize);
+        assert_eq!(kept + more, 100);
+        assert!(kept > 50, "only what does not fit is dropped: kept {kept}");
+
+        // Logs alone over the cap: the result stays whole.
+        let mut body = json!({"result": [1, 2], "error": null, "logs": vec![json!("z".repeat(1000)); 100]});
+        fit_view(&mut body);
+        assert_eq!(body["result"], json!([1, 2]));
+        assert!(body.to_string().len() <= MAX_VIEW_BYTES);
+    }
 
     #[test]
     fn results_are_shaped_before_the_model_sees_them() {

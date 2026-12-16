@@ -5,8 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Composer</title>
 <style>
-  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --line: #d9d9de; --accent: #2457c5; --bg: transparent; --ok: #1f7a3d; --bad: #b3261e; }
-  @media (prefers-color-scheme: dark) { :root { --fg: #ececf0; --muted: #a1a1a8; --line: #3a3a40; --accent: #7aa2ff; --ok: #6fd08f; --bad: #ff8a80; } }
+  :root { color-scheme: light; --fg: #1d1d1f; --muted: #6e6e73; --line: #d9d9de; --accent: #2457c5; --bg: transparent; --ok: #1f7a3d; --bad: #b3261e; }
+  /* The host's theme (data-theme) wins; without one, the system's. */
+  :root[data-theme="dark"] { color-scheme: dark; --fg: #ececf0; --muted: #a1a1a8; --line: #3a3a40; --accent: #7aa2ff; --ok: #6fd08f; --bad: #ff8a80; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme]) { color-scheme: dark; --fg: #ececf0; --muted: #a1a1a8; --line: #3a3a40; --accent: #7aa2ff; --ok: #6fd08f; --bad: #ff8a80; } }
   body { margin: 0; padding: 12px; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
   h2 { font-size: 15px; margin: 0 0 8px; }
   .muted { color: var(--muted); }
@@ -44,7 +46,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (m.method === "ui/notifications/tool-result") render(m.params || {});
-  if (m.method === "ui/notifications/host-context-changed") layout(m.params);
+  if (m.method === "ui/notifications/host-context-changed") applyContext(m.params);
   if (m.method === "ui/notifications/tool-cancelled") document.getElementById("root").replaceChildren(el("p", { class: "muted" }, "Cancelled."));
   // Host requests: teardown (nothing to save) and ping both answer with an empty result.
   if ((m.method === "ui/resource-teardown" || m.method === "ping") && m.id !== undefined) window.parent.postMessage({ jsonrpc: "2.0", id: m.id, result: {} }, "*");
@@ -65,9 +67,12 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 const text = (v) => v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+// The host's context may arrive whole (ui/initialize) or in parts (host-context-changed).
 // Inline, the host gives a maxHeight; the view scrolls inside it instead of being clipped.
-function layout(context) {
-  const box = context && context.containerDimensions;
+function applyContext(context) {
+  if (!context) return;
+  if (context.theme === "light" || context.theme === "dark") document.documentElement.dataset.theme = context.theme;
+  const box = context.containerDimensions;
   if (!box) return;
   const height = box.height ?? box.maxHeight;
   document.body.style.maxHeight = height ? height + "px" : "";
@@ -130,7 +135,8 @@ function body(result) {
     if (view.type === "table") return [title, table(view.columns || [], view.rows || [])];
     if (view.type === "list") return [title, list(view.items || [])];
     if (view.type === "choices") return [title, choices(view)];
-    if (view.type === "approvals") return [el("h2", {}, view.title || "Waiting for approval"), approvals(view)];
+    if (view.type === "approvals") return [el("h2", {}, view.title || "Waiting for approval"), approvals(view),
+      view.more ? el("p", { class: "muted" }, `${view.more} more waiting. Decide these, then ask to see approvals again.`) : null];
   }
   if (Array.isArray(result) && result.length && result.every((r) => r && typeof r === "object" && !Array.isArray(r))) {
     const columns = [...new Set(result.flatMap((r) => Object.keys(r)))];
@@ -150,7 +156,7 @@ function render(params) {
 (async () => {
   try {
     const init = await request("ui/initialize", { appCapabilities: {}, appInfo: { name: "composer-view", version: "1" }, protocolVersion: "2026-01-26" });
-    layout(init && init.hostContext);
+    applyContext(init && init.hostContext);
     notify("ui/notifications/initialized", {});
     new ResizeObserver(resize).observe(document.body);
   } catch (e) {
