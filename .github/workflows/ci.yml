@@ -68,4 +68,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Docker Hub images are public: pull them anonymously (see image.yml).
+      - run: docker logout || true
       - run: docker build -f Containerfile -t composer .
