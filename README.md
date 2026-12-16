@@ -400,8 +400,9 @@ Membership is checked on every request, so a change applies at once.
   under `sandbox-exec` (macOS) or bubblewrap (Linux): no network, no file writes, no
   secrets, and nothing to read but system programs and libraries (not the data
   directory, not your home). Without either the Composer refuses to start (`COMPOSER_UNSAFE_NO_SANDBOX=1`
-  overrides that, for development only). QuickJS caps it at 64 MB, 30 s, 50 upstream
-  calls and 10 questions; up to 8 calls run at once, so `Promise.all` really overlaps.
+  overrides that, for development only). QuickJS caps it at 64 MB, 30 s of JavaScript and
+  10 questions; a run makes as many upstream calls as it needs (writes stay under each tool's
+  hourly cap), up to 8 at once, so `Promise.all` really overlaps.
   Large arrays come back as `{count, items, truncated}`.
 - **Pins.** A tool runs only if its definition matches `pins.json`; a changed definition
   is denied until it is pinned again (`composer pin` or the admin page).

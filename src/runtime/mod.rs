@@ -20,7 +20,6 @@ const STACK_LIMIT: usize = 1024 * 1024;
 /// Time spent running JavaScript. Waiting on upstream calls and on the human does not count;
 /// those waits have their own limits.
 const WALL_TIME: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
-const MAX_CALLS: usize = 50;
 /// Upstream calls one run keeps in flight; more wait their turn. `Promise.all` overlaps up to this many.
 const MAX_PARALLEL: usize = 8;
 const MAX_QUESTIONS: usize = 10;
@@ -260,16 +259,10 @@ fn install_host<'js>(
     let host_call = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, ns: String, tool: String, args: Opt<Value<'js>>| -> rquickjs::Result<Promise<'js>> {
-            // Waits (`sleep`, `setTimeout`) are not upstream calls: no budget, no run-log entry.
+            // No count per run: writes stay under each tool's hourly cap at the gate, and JavaScript
+            // time is limited. Waits (`sleep`, `setTimeout`) are not upstream calls: no run-log entry.
             if ns != HOST_NS {
-                let mut made = calls.borrow_mut();
-                if made.len() >= MAX_CALLS {
-                    return Err(Exception::throw_message(
-                        &ctx,
-                        &format!("call budget of {MAX_CALLS} per run exhausted"),
-                    ));
-                }
-                made.push(format!("{ns}.{tool}"));
+                calls.borrow_mut().push(format!("{ns}.{tool}"));
             }
             let json = to_json(&ctx, args.0)?;
             let (promise, resolve, reject) = ctx.promise()?;
@@ -570,10 +563,13 @@ mod tests {
     }
 
     #[test]
-    fn call_budget_is_enforced() {
-        let r = run(r#"async () => { for (let i = 0; i < 60; i++) await todoist.findTasks({}); }"#, &fake());
-        assert_eq!(r.error.as_deref(), Some("call budget of 50 per run exhausted"));
-        assert_eq!(r.calls.len(), 50);
+    fn a_run_makes_as_many_calls_as_it_needs() {
+        let r = run(
+            r#"async () => { for (let i = 0; i < 200; i++) await todoist.findTasks({}); return "done"; }"#,
+            &fake(),
+        );
+        assert_eq!((r.result, r.error), (Some(json!("done")), None));
+        assert_eq!(r.calls.len(), 200);
     }
 
     #[test]
