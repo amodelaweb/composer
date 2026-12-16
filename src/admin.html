@@ -11,8 +11,8 @@
   h1 { font-size: 1.4rem; margin: 0 0 1rem; }
   h2 { font-size: 1.1rem; margin: 2rem 0 .6rem; }
   section { border: 1px solid var(--line); border-radius: 10px; padding: 1rem 1.2rem; margin-bottom: 1rem; }
-  input, select, button { font: inherit; padding: .45rem .6rem; border-radius: 6px; border: 1px solid var(--line); }
-  input { background: transparent; color: inherit; }
+  input, select, button, textarea { font: inherit; padding: .45rem .6rem; border-radius: 6px; border: 1px solid var(--line); }
+  input, textarea { background: transparent; color: inherit; }
   button { cursor: pointer; background: transparent; color: inherit; }
   button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
   button:disabled { opacity: .5; cursor: default; }
@@ -101,6 +101,16 @@
     <div class="row" style="margin-top:.8rem"><input id="sec-name" placeholder="NAME"><input id="sec-value" class="grow" type="password" autocomplete="off" placeholder="value"><button id="sec-save">Save</button></div>
     <div class="err" id="sec-err"></div>
   </section>
+
+  <section>
+    <h2 style="margin-top:0">Tags</h2>
+    <p class="muted">Group tools for a use case, across servers. Agents list tags first and open only the group they need; a tag's description also ranks its tools when they search. Patterns are callable names, <code>*</code> for any run of characters: <code>splitwise.*</code>, <code>gmail.search_*</code>, <code>scripts.today</code>.</p>
+    <div class="row"><label class="muted" for="tag-ws">Workspace</label><input id="tag-ws" value="default" style="width:10rem"><button id="tag-load">Show</button></div>
+    <table><thead><tr><th>Tag</th><th>Description</th><th>Tools</th><th></th></tr></thead><tbody id="tags"></tbody></table>
+    <div class="row" style="margin-top:.8rem"><input id="tag-name" placeholder="shared-expenses"><input id="tag-desc" class="grow" placeholder="What it is for, in words people would search with"></div>
+    <div class="row"><textarea id="tag-tools" class="grow" rows="3" placeholder="splitwise.*&#10;tricount.*&#10;gmail.search_threads"></textarea><button id="tag-save">Save tag</button></div>
+    <div class="err" id="tag-err"></div>
+  </section>
 </div>
 
 <script>
@@ -142,7 +152,7 @@ async function show() {
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
   $("redirect").textContent = location.origin + "/admin/oauth/callback";
-  await Promise.all([loadServers(), loadSecrets()]);
+  await Promise.all([loadServers(), loadSecrets(), loadTags()]);
   followLink();
 }
 
@@ -173,7 +183,8 @@ async function loadServers() {
     const attention = s.unpinned + s.changed + s.unclassified;
     if (s.connected && attention) status.push(h("div", { class: "bad" }, `${s.unpinned} unpinned, ${s.changed} changed, ${s.unclassified} unclassified`));
     return h("tr", {},
-      h("td", {}, h("b", {}, s.name), h("div", { class: "muted" }, s.namespace + (s.version ? " · v" + s.version : ""))),
+      h("td", {}, h("b", {}, s.name), h("div", { class: "muted" }, s.namespace + (s.version ? " · v" + s.version : "")),
+        (s.tags || []).length ? h("div", {}, ...s.tags.map((t) => h("span", { class: "tag" }, t))) : ""),
       h("td", {}, h("span", { class: "tag" }, s.kind)),
       h("td", {}, ...status),
       h("td", {},
@@ -181,6 +192,7 @@ async function loadServers() {
           ? h("button", { class: s.signIn || (s.missing || []).length ? "primary" : "", onclick: () => signInAgain(s.name) }, s.signinAdapter ? "Sign in" : "Sign in again")
           : "", " ",
         h("button", { onclick: () => openReview(s.name) }, "Review"), " ",
+        s.inGit ? "" : h("button", { onclick: () => editServerTags(s) }, "Tags"), " ",
         h("button", { onclick: () => removeServer(s.name) }, "Remove")));
   });
   $("servers").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 4, class: "muted" }, "No servers yet."))]));
@@ -207,6 +219,38 @@ $("sec-save").onclick = () => busy($("sec-save"), $("sec-err"), async () => {
   await loadSecrets();
   setTimeout(loadServers, 3000);
 });
+
+async function editServerTags(s) {
+  const answer = prompt(`Tags for every tool of ${s.name}, separated by commas (lower-case words like finance):`, (s.tags || []).join(", "));
+  if (answer === null) return;
+  const tags = answer.split(",").map((t) => t.trim()).filter(Boolean);
+  try { await api("PUT", `/servers/${encodeURIComponent(s.name)}/tags`, { tags, tool_tags: s.toolTags || {} }); await loadServers(); }
+  catch (e) { alert(e.message); }
+}
+
+const tagWs = () => encodeURIComponent($("tag-ws").value.trim() || "default");
+async function loadTags() {
+  const { tags } = await api("GET", "/tags?workspace=" + tagWs());
+  $("tags").replaceChildren(...(tags.length ? tags.map((t) => h("tr", {},
+    h("td", {}, h("span", { class: "tag" }, t.name)),
+    h("td", {}, t.description || h("span", { class: "muted" }, "—")),
+    h("td", {}, h("code", {}, t.tools.join("  "))),
+    h("td", {},
+      h("button", { onclick: () => { $("tag-name").value = t.name; $("tag-desc").value = t.description; $("tag-tools").value = t.tools.join("\n"); } }, "Edit"), " ",
+      h("button", { onclick: () => deleteTag(t.name) }, "Delete"))))
+    : [h("tr", {}, h("td", { colspan: 4, class: "muted" }, "No custom tags in this workspace."))]));
+}
+$("tag-load").onclick = () => busy($("tag-load"), $("tag-err"), loadTags);
+$("tag-save").onclick = () => busy($("tag-save"), $("tag-err"), async () => {
+  const tools = $("tag-tools").value.split(/[\s,]+/).map((p) => p.trim()).filter(Boolean);
+  await api("PUT", `/tags/${encodeURIComponent($("tag-name").value.trim())}?workspace=${tagWs()}`, { description: $("tag-desc").value, tools });
+  $("tag-name").value = ""; $("tag-desc").value = ""; $("tag-tools").value = "";
+  await loadTags();
+});
+async function deleteTag(name) {
+  if (!confirm(`Delete tag ${name}? Its tools stay; only the group goes.`)) return;
+  try { await api("DELETE", `/tags/${encodeURIComponent(name)}?workspace=${tagWs()}`); await loadTags(); } catch (e) { $("tag-err").textContent = e.message; }
+}
 
 async function deleteSecret(name) {
   if (!confirm(`Delete secret ${name}? Servers that use it stop connecting.`)) return;

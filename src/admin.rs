@@ -142,6 +142,9 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/signin/{id}", get(signin_status))
         .route("/admin/api/secrets", get(list_secrets))
         .route("/admin/api/secrets/{name}", put(set_secret).delete(delete_secret))
+        .route("/admin/api/tags", get(list_tags))
+        .route("/admin/api/tags/{name}", put(put_tag).delete(delete_tag))
+        .route("/admin/api/servers/{name}/tags", put(server_tags))
         .route("/admin/api/logout", post(logout))
         .layer(middleware::from_fn_with_state(admin.clone(), guard))
         // The adapter's view: what the human signs in through, behind this page's sign-in.
@@ -308,6 +311,10 @@ fn summary(e: &Entry) -> Value {
         "oauth": e.oauth_spec().is_some_and(|o| o.secret.is_some()),
         // Signs in through an adapter (a browser on the server), and which one.
         "signinAdapter": e.signin.as_ref().map(|s| s.adapter.clone()),
+        // Kept in git: only git changes its manifest (tags, risk).
+        "inGit": e.source.in_git(),
+        "tags": e.tags,
+        "toolTags": e.tool_tags,
     })
 }
 
@@ -758,6 +765,79 @@ async fn set_secret(State(a): Adm, Path(name): Path<String>, Json(v): Json<Secre
     Ok(Json(json!({"saved": name})))
 }
 
+#[derive(Deserialize)]
+struct InWorkspace {
+    workspace: Option<String>,
+}
+
+impl InWorkspace {
+    fn name(&self) -> Result<String, (StatusCode, Json<Value>)> {
+        let ws = self.workspace.clone().unwrap_or_else(|| crate::auth::DEFAULT_WORKSPACE.into());
+        if crate::auth::valid_workspace(&ws) {
+            Ok(ws)
+        } else {
+            Err(fail(StatusCode::BAD_REQUEST, format!("{ws:?} is not a workspace name")))
+        }
+    }
+}
+
+/// Custom tags of a workspace: a use case's tools, gathered by pattern across servers.
+async fn list_tags(State(a): Adm, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.name()?;
+    Ok(Json(json!({"workspace": ws, "tags": a.registry.tags.list(&ws)})))
+}
+
+#[derive(Deserialize)]
+struct TagBody {
+    #[serde(default)]
+    description: String,
+    tools: Vec<String>,
+}
+
+async fn put_tag(
+    State(a): Adm,
+    Path(name): Path<String>,
+    Query(q): Query<InWorkspace>,
+    Json(b): Json<TagBody>,
+) -> Reply {
+    let ws = q.name()?;
+    let tag = crate::tags::Custom { name: name.clone(), description: b.description.trim().to_string(), tools: b.tools };
+    a.registry.tags.put(&ws, tag, "admin").map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"saved": name, "workspace": ws})))
+}
+
+async fn delete_tag(State(a): Adm, Path(name): Path<String>, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.name()?;
+    match a.registry.tags.delete(&ws, &name) {
+        Ok(true) => Ok(Json(json!({"deleted": name}))),
+        Ok(false) => Err(fail(StatusCode::NOT_FOUND, format!("no tag {name} in {ws}"))),
+        Err(e) => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+}
+
+#[derive(Deserialize)]
+struct ServerTags {
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    tool_tags: BTreeMap<String, Vec<String>>,
+}
+
+/// Sets the tags of a server added here; a server kept in git changes in git.
+async fn server_tags(State(a): Adm, Path(name): Path<String>, Json(t): Json<ServerTags>) -> Reply {
+    let e = entry(&a, &name)?;
+    if e.source.in_git() {
+        return Err(fail(StatusCode::CONFLICT, format!("{name} is kept in git: set `tags` in its manifest")));
+    }
+    let io = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
+    let mut plugin =
+        a.registry.stored(&name).map_err(io)?.ok_or_else(|| io(anyhow::anyhow!("{name} is not stored")))?;
+    plugin.manifest["tags"] = json!(t.tags);
+    plugin.manifest["tool_tags"] = json!(t.tool_tags);
+    let e = a.registry.save(plugin).await.map_err(io)?;
+    Ok(Json(detail(&e)))
+}
+
 async fn delete_secret(State(a): Adm, Path(name): Path<String>) -> Reply {
     match a.secrets.delete(&name) {
         Ok(true) => Ok(Json(json!({"deleted": name}))),
@@ -1008,6 +1088,39 @@ mod tests {
             json!({"name": "NOTES_TOKEN", "updatedAt": secrets["secrets"][0]["updatedAt"], "usedBy": ["notes"]})
         );
         assert!(!secrets.to_string().contains("k-123"));
+
+        // Tags: the server's own, kept with its manifest, and custom ones per workspace.
+        let (status, server) =
+            call(Method::PUT, format!("{base}/admin/api/servers/notes/tags"), Some(json!({"tags": ["notes-app"]})))
+                .await;
+        assert_eq!((status, server["tags"].clone()), (StatusCode::OK, json!(["notes-app"])), "{server}");
+        assert_eq!(admin.registry.stored("notes").unwrap().unwrap().manifest["tags"], json!(["notes-app"]));
+        let (status, _) =
+            call(Method::PUT, format!("{base}/admin/api/servers/notes/tags"), Some(json!({"tags": ["Not Valid"]})))
+                .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let tag = json!({"description": "Writing things down", "tools": ["notes.*"]});
+        let (status, _) =
+            call(Method::PUT, format!("{base}/admin/api/tags/journal?workspace=research"), Some(tag)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed) = call(Method::GET, format!("{base}/admin/api/tags?workspace=research"), None).await;
+        assert_eq!(
+            listed["tags"],
+            json!([{"name": "journal", "description": "Writing things down", "tools": ["notes.*"]}])
+        );
+        assert_eq!(
+            call(Method::GET, format!("{base}/admin/api/tags"), None).await.1["tags"],
+            json!([]),
+            "per workspace"
+        );
+        assert_eq!(
+            call(Method::DELETE, format!("{base}/admin/api/tags/journal?workspace=research"), None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(Method::DELETE, format!("{base}/admin/api/tags/journal?workspace=research"), None).await.0,
+            StatusCode::NOT_FOUND
+        );
 
         let (status, _) = call(Method::DELETE, format!("{base}/admin/api/servers/notes"), None).await;
         assert_eq!(status, StatusCode::OK);

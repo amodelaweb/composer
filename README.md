@@ -229,6 +229,20 @@ MCP events. A client that cannot take pushes, such as claude.ai, calls
 `wait_for_event({ name, cursor })`. The call returns as soon as an event arrives, so the
 agent doesn't need a sleep loop.
 
+**Tags.** An agent narrows down step by step instead of loading every tool:
+`{ tags { name count description } }`, then `{ tools(tag: "shared-expenses") { name summary } }`
+or `find(query, tag:)`, then the TypeScript of the few it needs. The `search` description
+lists the workspace's tags, so the first step costs no query. A tool's tags come from:
+
+- its manifest: `tags: [finance]` for the whole server, `tool_tags: { expense_create: [money-out] }`
+  for one tool (servers added in the admin page: the **Tags** button);
+- Composer: its risk class (`read`, `write-soft`, `write-hard`), its capability (`mail`,
+  `calendar`, `tasks`), `script` for saved scripts (which take `tags` too);
+- custom tags, per workspace in the admin page's **Tags** section: a description and tool
+  patterns such as `splitwise.*` or `gmail.search_*`, to gather one use case across servers.
+  A custom tag's description also ranks its tools in `find`, so "split the bills" finds
+  Splitwise and Tricount once they share a tag described that way.
+
 **Add a server from chat.** `connect({ add: "https://mcp.linear.app/mcp" })` returns a link
 to the admin page with the server filled in. `connect({ server: "linear" })` returns a
 sign-in link once its login has expired, and `connect({})` lists every server that needs
