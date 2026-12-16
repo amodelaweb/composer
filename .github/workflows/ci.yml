@@ -20,6 +20,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The view's code formatter.
+      - run: node --test src/server/tests/code.test.js
 
   test:
     strategy:
