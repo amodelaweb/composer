@@ -429,6 +429,8 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chacha20poly1305",
+ "composer-extensions",
+ "composer-sdk",
  "futures",
  "hex",
  "hmac 0.13.0",
@@ -447,6 +449,37 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "composer-extensions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "composer-sdk",
+ "futures",
+ "http",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sse-stream",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "composer-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

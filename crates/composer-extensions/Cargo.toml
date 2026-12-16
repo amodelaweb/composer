@@ -1,0 +1,23 @@
+[package]
+name = "composer-extensions"
+version = "0.1.0"
+edition = "2024"
+description = "Composer's built-in protocol drivers: MCP (Streamable HTTP, SSE, stdio), OpenAPI and CLI."
+
+[dependencies]
+anyhow = "1.0.105"
+composer-sdk = { path = "../composer-sdk" }
+futures = "0.3.34"
+http = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+rmcp = { version = "3.14.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest", "elicitation"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_norway = "0.9.42"
+sse-stream = "0.2"
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+
+[dev-dependencies]
+axum = "0.8.9"
+rmcp = { version = "3.14.0", features = ["server", "macros", "transport-streamable-http-server"] }

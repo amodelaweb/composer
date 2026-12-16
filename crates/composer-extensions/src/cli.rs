@@ -163,21 +163,21 @@ pub async fn run(cmd: &CliCommand, args: &Value, env: &[(String, std::ffi::OsStr
 /// The CLI driver: `cli: [{name, argv, params}]`.
 pub struct Cli;
 
-fn commands_of(config: &super::driver::Config) -> anyhow::Result<Vec<CliCommand>> {
+fn commands_of(config: &composer_sdk::Config) -> anyhow::Result<Vec<CliCommand>> {
     serde_json::from_value(config.get("cli").cloned().unwrap_or_default())
         .map_err(|e| anyhow::anyhow!("reading `cli`: {e}"))
 }
 
-impl super::driver::Driver for Cli {
-    fn accepts(&self, config: &super::driver::Config) -> bool {
+impl composer_sdk::Driver for Cli {
+    fn accepts(&self, config: &composer_sdk::Config) -> bool {
         config.contains_key("cli")
     }
 
-    fn kind(&self, _: &super::driver::Config) -> &'static str {
+    fn kind(&self, _: &composer_sdk::Config) -> &'static str {
         "cli"
     }
 
-    fn describe(&self, config: &super::driver::Config) -> String {
+    fn describe(&self, config: &composer_sdk::Config) -> String {
         match commands_of(config) {
             Ok(cmds) => {
                 let programs: Vec<&str> = cmds.iter().filter_map(|c| c.argv.first().map(String::as_str)).collect();
@@ -189,13 +189,13 @@ impl super::driver::Driver for Cli {
 
     fn connect<'a>(
         &'a self,
-        config: &'a super::driver::Config,
-        setup: super::driver::Setup<'a>,
-    ) -> futures::future::BoxFuture<'a, anyhow::Result<super::driver::Connected>> {
+        config: &'a composer_sdk::Config,
+        setup: composer_sdk::Setup<'a>,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<composer_sdk::Connected>> {
         Box::pin(async move {
             let commands = commands_of(config)?;
             let tools = tools(&commands);
-            Ok(super::driver::Connected {
+            Ok(composer_sdk::Connected {
                 session: Box::new(CliSession { commands, env: setup.env }),
                 tools,
                 version: None,
@@ -203,7 +203,7 @@ impl super::driver::Driver for Cli {
         })
     }
 
-    fn probe<'a>(&'a self, _: &'a str) -> futures::future::BoxFuture<'a, Option<super::detect::Detected>> {
+    fn probe<'a>(&'a self, _: &'a str) -> futures::future::BoxFuture<'a, Option<composer_sdk::Detected>> {
         // Command templates are written by hand, not detected.
         Box::pin(async { None })
     }
@@ -211,20 +211,20 @@ impl super::driver::Driver for Cli {
 
 struct CliSession {
     commands: Vec<CliCommand>,
-    env: super::driver::ChildEnv,
+    env: composer_sdk::ChildEnv,
 }
 
-impl super::driver::Session for CliSession {
+impl composer_sdk::Session for CliSession {
     fn invoke<'a>(
         &'a self,
         tool: &'a str,
         args: Value,
-    ) -> futures::future::BoxFuture<'a, Result<Value, super::driver::Failure>> {
+    ) -> futures::future::BoxFuture<'a, Result<Value, composer_sdk::Failure>> {
         Box::pin(async move {
             let Some(cmd) = self.commands.iter().find(|c| c.name == tool) else {
-                return Err(super::driver::Failure::Upstream(format!("{tool} does not exist")));
+                return Err(composer_sdk::Failure::Upstream(format!("{tool} does not exist")));
             };
-            run(cmd, &args, &(self.env)()).await.map_err(super::driver::Failure::Upstream)
+            run(cmd, &args, &(self.env)()).await.map_err(composer_sdk::Failure::Upstream)
         })
     }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "composer-sdk"
+version = "0.1.0"
+edition = "2024"
+description = "The ports Composer extensions implement: protocol drivers, sessions and detection."
+
+[dependencies]
+anyhow = "1.0.105"
+futures = "0.3.34"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+rmcp = "3.14.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"

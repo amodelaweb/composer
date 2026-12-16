@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use rmcp::model::Tool;
 use serde_json::{Map, Value};
 
-use super::{Forwarder, detect::Detected};
+use crate::{AskFn, Detected};
 
 /// A manifest's `upstream:` keys other than the shared ones (`token_env`, `oauth`, `env`, `timeout`).
 pub type Config = Map<String, Value>;
@@ -16,15 +16,27 @@ pub type Config = Map<String, Value>;
 /// Child processes get only this: PATH, HOME, TMPDIR and the variables the manifest names.
 pub type ChildEnv = Arc<dyn Fn() -> Vec<(String, OsString)> + Send + Sync>;
 
+/// The files a plugin carries (adapters, OpenAPI documents), by path inside the plugin.
+pub trait Files: Send + Sync {
+    fn read(&self, rel: &str) -> anyhow::Result<String>;
+}
+
+/// Who answers an upstream's questions (elicitation) for the calls running now, if anyone.
+pub trait Asker: Send + Sync {
+    fn current(&self) -> Option<Arc<AskFn>>;
+}
+
 /// What the registry hands a driver to connect with.
 pub struct Setup<'a> {
-    pub source: &'a super::Source,
+    /// The plugin's name, shown to the human beside any question its upstream asks.
+    pub plugin: &'a str,
+    pub files: &'a dyn Files,
     /// Bearer token from `token_env` or `oauth`, if the upstream has one.
     pub token: Option<String>,
     /// Read at each start of a child, so a changed secret applies without a reconnect.
     pub env: ChildEnv,
     /// Routes an upstream's questions to the human of the calls in flight.
-    pub forwarder: Forwarder,
+    pub asker: Arc<dyn Asker>,
     /// How long one call may take.
     pub call_timeout: std::time::Duration,
 }
@@ -65,18 +77,4 @@ pub trait Session: Send + Sync {
     }
     /// Ends the connection; calls still running on it fail.
     fn close(&self) {}
-}
-
-/// Built-in drivers, in the order detection tries them.
-pub fn all() -> [&'static dyn Driver; 3] {
-    [&super::mcp::Mcp, &super::openapi::OpenApi, &super::cli::Cli]
-}
-
-/// The driver for an upstream section.
-pub fn for_config(config: &Config) -> anyhow::Result<&'static dyn Driver> {
-    let mut accepting = all().into_iter().filter(|d| d.accepts(config));
-    match (accepting.next(), accepting.next()) {
-        (Some(d), None) => Ok(d),
-        _ => anyhow::bail!("upstream needs exactly one of url, command, openapi or cli"),
-    }
 }

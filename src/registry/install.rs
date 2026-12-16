@@ -255,7 +255,7 @@ fn read_plugin_dir(p: &Path) -> anyhow::Result<Fetched> {
 
 fn describe_upstream(m: &Manifest) -> String {
     let u = &m.upstream;
-    let Ok(driver) = super::driver::for_config(&u.config) else { return "upstream: (incomplete)".into() };
+    let Ok(driver) = super::drivers::for_config(&u.config) else { return "upstream: (incomplete)".into() };
     let auth = if u.oauth.is_some() {
         " with OAuth"
     } else if u.token_env.is_some() {

@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use crate::{
     auth::{Auth, Principal},
     policy,
-    registry::{self, Entry, Registry, detect, oauth},
+    registry::{self, Entry, Registry, oauth},
     secrets::{self, Secrets},
 };
 
@@ -240,8 +240,8 @@ struct DetectArgs {
     input: String,
 }
 
-async fn detect_kind(Json(a): Json<DetectArgs>) -> Json<detect::Detected> {
-    Json(detect::detect(&a.input).await)
+async fn detect_kind(Json(a): Json<DetectArgs>) -> Json<composer_sdk::Detected> {
+    Json(registry::drivers::detect(&a.input).await)
 }
 
 fn summary(e: &Entry) -> Value {

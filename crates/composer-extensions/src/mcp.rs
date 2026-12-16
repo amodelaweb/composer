@@ -1,6 +1,8 @@
 //! The MCP driver: Streamable HTTP (`url`), the legacy HTTP+SSE transport (`url` with
 //! `transport: sse`) and stdio servers (`command`, `args`).
 
+use std::sync::Arc;
+
 use anyhow::{Context as _, bail};
 use futures::future::BoxFuture;
 use rmcp::{
@@ -18,14 +20,34 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::runtime::{Answer, Question};
+use composer_sdk::{Answer, Asker, Config, Connected, Detected, Driver, Failure, Question, Session, Setup};
 
-use super::{
-    CONNECT_TIMEOUT, Forwarder,
-    detect::{self, Detected},
-    driver::{Config, Connected, Driver, Failure, Session, Setup},
-    sse,
-};
+use crate::{probe as detect, sse};
+
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Upstream client handler: questions an upstream asks (elicitation, either as a request or
+/// inside a multi-round-trip result) go to whoever is asking the human for the calls in flight.
+#[derive(Clone)]
+pub struct Forwarder {
+    plugin: String,
+    asker: Arc<dyn Asker>,
+}
+
+impl Forwarder {
+    pub fn new(plugin: &str, asker: Arc<dyn Asker>) -> Self {
+        Self { plugin: plugin.into(), asker }
+    }
+}
+
+/// Nobody to ask: for probes and tests.
+pub struct NoAsker;
+
+impl Asker for NoAsker {
+    fn current(&self) -> Option<Arc<composer_sdk::AskFn>> {
+        None
+    }
+}
 
 pub type Client = RunningService<RoleClient, Forwarder>;
 
@@ -85,26 +107,33 @@ impl Driver for Mcp {
                             preferred_versions: vec![rmcp::model::ProtocolVersion::LATEST],
                             legacy_version: None,
                         };
-                        let start = setup.forwarder.clone().serve_with_lifecycle(transport(), lifecycle);
+                        let start = Forwarder::new(setup.plugin, setup.asker.clone())
+                            .serve_with_lifecycle(transport(), lifecycle);
                         match tokio::time::timeout(CONNECT_TIMEOUT, start).await.context("upstream timed out")? {
                             Ok(client) => client,
                             // Some servers answer discovery with the versions they speak, all
                             // older ones: that is an invitation to `initialize`, not a refusal.
                             Err(rmcp::service::ClientInitializeError::NoCompatibleProtocolVersion { .. }) => {
-                                let start =
-                                    setup.forwarder.serve_with_lifecycle(transport(), ClientLifecycleMode::Initialize);
+                                let start = Forwarder::new(setup.plugin, setup.asker.clone())
+                                    .serve_with_lifecycle(transport(), ClientLifecycleMode::Initialize);
                                 tokio::time::timeout(CONNECT_TIMEOUT, start).await.context("upstream timed out")??
                             }
                             Err(e) => return Err(e.into()),
                         }
                     }
-                    Some("sse") => serve(setup.forwarder, sse::SseTransport::connect(url, setup.token).await?).await?,
+                    Some("sse") => {
+                        serve(
+                            Forwarder::new(setup.plugin, setup.asker.clone()),
+                            sse::SseTransport::connect(url, setup.token).await?,
+                        )
+                        .await?
+                    }
                     Some(other) => bail!("unknown transport {other:?}; use streamable-http or sse"),
                 },
                 (None, Some(cmd)) => {
                     let mut command = tokio::process::Command::new(cmd);
                     command.args(&c.args).env_clear().envs((setup.env)());
-                    serve(setup.forwarder, TokioChildProcess::new(command)?).await?
+                    serve(Forwarder::new(setup.plugin, setup.asker.clone()), TokioChildProcess::new(command)?).await?
                 }
                 (None, None) => bail!("an MCP upstream needs url or command"),
             };
@@ -166,7 +195,7 @@ impl Session for McpSession {
             let mut meta = rmcp::model::RequestMetaObject::new();
             meta.0.0.insert(
                 "io.modelcontextprotocol/clientCapabilities".into(),
-                serde_json::json!({"extensions": {crate::events::EXTENSION: {}}}),
+                serde_json::json!({"extensions": {composer_sdk::EVENTS_EXTENSION: {}}}),
             );
             request.extensions.insert(meta);
             let sent = tokio::time::timeout(self.1, self.0.send_request(ClientRequest::CustomRequest(request))).await;
@@ -239,10 +268,17 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    use super::{
-        super::driver::{Driver, Setup},
-        Mcp,
-    };
+    use composer_sdk::{Driver, Files, Setup};
+
+    use super::Mcp;
+
+    struct NoFiles;
+
+    impl Files for NoFiles {
+        fn read(&self, rel: &str) -> anyhow::Result<String> {
+            anyhow::bail!("no file {rel}")
+        }
+    }
 
     #[derive(Clone)]
     struct Echo;
@@ -317,10 +353,11 @@ mod tests {
         let url = served(Some(|req, next| Box::pin(older_versions_only(req, next)))).await;
         let config = json!({"url": url}).as_object().unwrap().clone();
         let setup = Setup {
-            source: &crate::registry::Source::Store(Default::default()),
+            plugin: "test",
+            files: &NoFiles,
             token: None,
             env: std::sync::Arc::new(Vec::new),
-            forwarder: Default::default(),
+            asker: std::sync::Arc::new(super::NoAsker),
             call_timeout: std::time::Duration::from_secs(5),
         };
         let c = Mcp.connect(&config, setup).await.unwrap_or_else(|e| panic!("{e:#}"));
@@ -342,10 +379,11 @@ mod tests {
             let url = upstream(modern_only).await;
             let config = json!({"url": url}).as_object().unwrap().clone();
             let setup = Setup {
-                source: &crate::registry::Source::Store(Default::default()),
+                plugin: "test",
+                files: &NoFiles,
                 token: None,
                 env: std::sync::Arc::new(Vec::new),
-                forwarder: Default::default(),
+                asker: std::sync::Arc::new(super::NoAsker),
                 call_timeout: std::time::Duration::from_secs(5),
             };
             let c = Mcp.connect(&config, setup).await.unwrap_or_else(|e| panic!("modern_only={modern_only}: {e:#}"));
@@ -360,15 +398,16 @@ mod tests {
         let url = upstream(false).await;
         let config = json!({"url": url}).as_object().unwrap().clone();
         let setup = Setup {
-            source: &crate::registry::Source::Store(Default::default()),
+            plugin: "test",
+            files: &NoFiles,
             token: None,
             env: std::sync::Arc::new(Vec::new),
-            forwarder: Default::default(),
+            asker: std::sync::Arc::new(super::NoAsker),
             call_timeout: std::time::Duration::from_secs(1),
         };
         let c = Mcp.connect(&config, setup).await.unwrap();
         match c.session.invoke("slow", json!({})).await {
-            Err(super::Failure::Upstream(e)) => assert_eq!(e, "timed out after 1s"),
+            Err(composer_sdk::Failure::Upstream(e)) => assert_eq!(e, "timed out after 1s"),
             Ok(v) => panic!("answered {v}"),
             Err(_) => panic!("wrong failure"),
         }
