@@ -21,11 +21,14 @@ CMD ["cargo", "test", "--release", "--locked"]
 FROM docker.io/library/debian:bookworm-slim
 # bubblewrap: the executor sandbox. git: `composer add <git url>`.
 RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap ca-certificates git && rm -rf /var/lib/apt/lists/*
-# Stdio upstreams are mostly `npx …` or `uvx …`: Node and uv from their official images.
+# Stdio upstreams are mostly `npx …`, `uvx …` or `bunx …`: Node, uv and Bun from their official images.
 COPY --from=docker.io/library/node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 COPY --from=docker.io/library/node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+# Bun, for tools shipped as Bun scripts (e.g. `bunx @crafter/rappi-cli mcp`).
+COPY --from=docker.io/oven/bun:1-debian /usr/local/bin/bun /usr/local/bin/bun
+RUN ln -s bun /usr/local/bin/bunx
 # Fixed uid, so a host data directory can be owned by it: chown 10001 <dir>.
 RUN useradd --system --uid 10001 --home /var/lib/composer --create-home composer
 COPY --from=build /src/target/release/composer /usr/local/bin/composer

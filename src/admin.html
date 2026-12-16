@@ -177,7 +177,9 @@ async function loadServers() {
       h("td", {}, h("span", { class: "tag" }, s.kind)),
       h("td", {}, ...status),
       h("td", {},
-        s.oauth ? h("button", { class: s.signIn ? "primary" : "", onclick: () => signInAgain(s.name) }, "Sign in again") : "", " ",
+        s.oauth || s.signinAdapter
+          ? h("button", { class: s.signIn || (s.missing || []).length ? "primary" : "", onclick: () => signInAgain(s.name) }, s.signinAdapter ? "Sign in" : "Sign in again")
+          : "", " ",
         h("button", { onclick: () => openReview(s.name) }, "Review"), " ",
         h("button", { onclick: () => removeServer(s.name) }, "Remove")));
   });
@@ -212,10 +214,37 @@ async function deleteSecret(name) {
 }
 
 async function signInAgain(name) {
+  // Opened now, while the click still counts, and pointed at the sign-in once it is known.
+  const tab = window.open("about:blank", "_blank");
   try {
+    const server = await api("GET", `/servers/${encodeURIComponent(name)}`);
+    if (server.signinAdapter) return await adapterSignIn(name, tab);
     const { authorize } = await api("POST", `/servers/${encodeURIComponent(name)}/sign-in`, { origin: location.origin });
-    window.open(authorize, "_blank");
-  } catch (e) { alert(e.message); }
+    tab.location = authorize;
+  } catch (e) { tab && tab.close(); alert(e.message); }
+}
+
+// Sign-in through an adapter: the tab shows the site in a browser on the server; this page
+// waits for the adapter to capture the session, then reloads the server list.
+async function adapterSignIn(name, tab) {
+  const { id, link } = await api("POST", `/servers/${encodeURIComponent(name)}/signin-link`);
+  tab.location = link;
+  $("banner").hidden = false;
+  $("banner-text").textContent = `Sign in to ${name} in the new tab. This page updates when it is done.`;
+  $("banner-go").hidden = true;
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const s = await api("GET", `/signin/${encodeURIComponent(id)}`);
+    if (s.state === "waiting") continue;
+    $("banner-text").textContent = s.state === "done"
+      ? `Signed in to ${name}: stored ${s.stored.join(", ")}.`
+      : `Sign-in to ${name} failed: ${s.error}`;
+    $("banner-go").hidden = false;
+    $("banner-go").textContent = "Close";
+    $("banner-go").onclick = () => { $("banner").hidden = true; };
+    if (tab && !tab.closed) tab.close();
+    return loadServers();
+  }
 }
 
 $("logout").onclick = async () => { await api("POST", "/logout").catch(() => {}); location.reload(); };

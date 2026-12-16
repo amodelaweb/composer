@@ -58,6 +58,7 @@ fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
     let (provides, provides_calls) = load_provides(&m, plugin_dir)?;
     Ok(Some(Entry {
         workspaces: m.workspaces,
+        signin: m.signin,
         provides,
         provides_calls,
         namespace: namespace(&m.name),
@@ -146,6 +147,9 @@ pub struct Manifest {
     /// Workspaces that may see and call this connection. Absent: `default` only.
     #[serde(default = "default_grants")]
     pub workspaces: Vec<String>,
+    /// How a human signs in when the service has no API login: a sign-in adapter and its
+    /// settings, which only the adapter reads (see `signin.rs`).
+    pub signin: Option<crate::signin::SigninSpec>,
 }
 
 fn default_grants() -> Vec<String> {
@@ -178,6 +182,11 @@ pub struct UpstreamSpec {
     pub env: Vec<String>,
     /// Seconds one call may take (default 60), for upstreams that are slow to answer.
     pub timeout: Option<u64>,
+    /// Files written into a private home folder for this upstream's processes before they
+    /// start, with `{{NAME}}` replaced by the secret NAME (from `env`), for tools that read
+    /// their session from a file, e.g. `.rappi-config.json`.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
     #[serde(flatten)]
     pub config: driver::Config,
 }
@@ -251,6 +260,8 @@ pub struct Entry {
     pub name: String,
     /// Workspaces granted this connection.
     pub workspaces: Vec<String>,
+    /// How a human signs in through an adapter, if the service has no API login.
+    pub signin: Option<crate::signin::SigninSpec>,
     pub namespace: String,
     pub dir: PathBuf,
     pub risk: BTreeMap<String, String>,
@@ -396,10 +407,17 @@ impl Entry {
         pins: BTreeMap<String, String>,
         tools: Result<Vec<Tool>, String>,
     ) -> Self {
-        let spec =
-            UpstreamSpec { token_env: None, oauth: None, env: vec![], timeout: None, config: Default::default() };
+        let spec = UpstreamSpec {
+            token_env: None,
+            oauth: None,
+            env: vec![],
+            timeout: None,
+            files: BTreeMap::new(),
+            config: Default::default(),
+        };
         Entry {
             workspaces: vec![crate::auth::DEFAULT_WORKSPACE.into()],
+            signin: None,
             namespace: namespace(name),
             name: name.into(),
             dir: PathBuf::new(),
@@ -428,9 +446,21 @@ impl Entry {
     async fn connect(&self) -> anyhow::Result<Conn> {
         let driver = driver::for_config(&self.spec.config)?;
         let (token, expires) = self.token().await?;
+        // Tools that read their session from a file get it written into a home of their own.
+        let home = (!self.spec.files.is_empty()).then(|| homes_dir().join(&self.name));
+        if let Some(h) = &home {
+            crate::signin::write_files(h, &self.spec.files, crate::secrets::lookup)?;
+        }
         let env = {
             let (names, base) = (self.spec.env.clone(), BASE_ENV);
-            Arc::new(move || child_env(&base, &names)) as driver::ChildEnv
+            Arc::new(move || {
+                let mut env = child_env(&base, &names);
+                if let Some(h) = &home {
+                    env.retain(|(k, _)| k != "HOME");
+                    env.push(("HOME".into(), h.clone().into_os_string()));
+                }
+                env
+            }) as driver::ChildEnv
         };
         let call_timeout = self.spec.timeout.map_or(CALL_TIMEOUT, Duration::from_secs);
         let setup = driver::Setup { dir: &self.dir, token, env, forwarder: self.forwarder.clone(), call_timeout };
@@ -660,6 +690,11 @@ impl Registry {
         self.approvals.finish(id, &outcome);
         outcome
     }
+}
+
+/// Where upstreams with `files` get their homes: `COMPOSER_HOMES`, else `homes` beside the data.
+fn homes_dir() -> PathBuf {
+    std::env::var("COMPOSER_HOMES").map_or_else(|_| PathBuf::from("homes"), PathBuf::from)
 }
 
 /// PATH, HOME, TMPDIR and the variables the manifest names; nothing else reaches a child.

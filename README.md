@@ -254,6 +254,8 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_UNSAFE_NO_SANDBOX` | unset | `1` runs snippets without an OS sandbox (development only) |
 | `COMPOSER_TRIGGERS` | `$COMPOSER_PLUGINS/triggers` | trigger files (reloaded when they or their scripts change) |
 | `COMPOSER_WORKSPACE` | `default` | the workspace CLI commands act in |
+| `COMPOSER_ADAPTER_<NAME>` | none | URL of a sign-in adapter, e.g. `COMPOSER_ADAPTER_BROWSER=http://127.0.0.1:8790` |
+| `COMPOSER_HOMES` | `homes` | where upstreams with `files:` get their private homes |
 | `COMPOSER_RUN_LOG`, `COMPOSER_SCRIPTS` | `runs.jsonl`, `$COMPOSER_PLUGINS/scripts` | metrics log, saved scripts |
 
 ## Adding servers
@@ -267,6 +269,31 @@ encrypted in the store, never in a file.
 
 A call to an upstream may take 60 s; for a slow one, set `timeout: 120` (seconds) under
 `upstream:` in its manifest.
+
+**Sites with no API login** (Rappi, Splitwise) sign in through an adapter: you open a
+link from the admin page, log in to the real site in a browser the adapter runs, and the
+adapter hands the session back. The Composer stores it encrypted, keeping only names the
+manifest's `env` lists, and reconnects. It never reads the adapter's settings; the adapter
+does:
+
+```yaml
+name: splitwise
+signin:
+  adapter: browser                     # COMPOSER_ADAPTER_BROWSER=http://127.0.0.1:8790
+  start: https://secure.splitwise.com/login
+  capture:
+    SPLITWISE_COOKIE: { cookies: https://secure.splitwise.com }
+    SPLITWISE_CSRF_TOKEN: { script: "document.querySelector('meta[name=csrf-token]')?.content" }
+upstream:
+  env: [SPLITWISE_COOKIE, SPLITWISE_CSRF_TOKEN]
+  cli: [...]
+```
+
+For a tool that reads its session from a file, `files:` under `upstream:` writes it into a
+home of the upstream's own (`COMPOSER_HOMES`, default `homes/<name>`), with `{{ NAME }}`
+replaced by the secret: e.g. `files: { .rappi-config.json: '{"token": "{{ RAPPI_TOKEN }}"}' }`.
+An adapter is any program that speaks the small HTTP protocol in `src/signin.rs`, so you can
+write your own.
 
 Your own plugins live in `plugins/`, which this repo ignores: keep that folder in a
 private repo. `composer add [todoist | ./folder | git-url#subdir]` installs a plugin from
