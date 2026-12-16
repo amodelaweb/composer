@@ -44,6 +44,8 @@ pub struct Admin {
     auth: Arc<Auth>,
     logins: Mutex<HashMap<String, Pending>>,
     sessions: Mutex<HashMap<String, (Principal, Instant)>>,
+    /// Sign-ins in progress at sign-in adapters (`signin.rs`).
+    signins: crate::signin::Sessions,
 }
 
 /// A sign-in between the authorize redirect and the callback.
@@ -71,7 +73,15 @@ fn fail(status: StatusCode, msg: impl std::fmt::Display) -> (StatusCode, Json<Va
 
 impl Admin {
     pub fn new(registry: Arc<Registry>, secrets: Arc<Secrets>, plugins: PathBuf, auth: Arc<Auth>) -> Self {
-        Self { registry, secrets, plugins, auth, logins: Mutex::default(), sessions: Mutex::default() }
+        Self {
+            registry,
+            secrets,
+            plugins,
+            auth,
+            logins: Mutex::default(),
+            sessions: Mutex::default(),
+            signins: Default::default(),
+        }
     }
 
     /// The approver behind a session cookie, if it is still valid.
@@ -132,6 +142,15 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/servers/{name}", get(server).delete(remove_server))
         .route("/admin/api/servers/{name}/review", post(review))
         .route("/admin/api/servers/{name}/sign-in", post(sign_in_again))
+        .route("/admin/api/servers/{name}/signin-link", post(signin_link))
+        .route("/admin/api/signin/{id}", get(signin_status))
+        // The adapter's view: what the human signs in through, behind this page's sign-in.
+        .route(
+            "/admin/signin/{id}",
+            get(|Path(id): Path<String>| async move { Redirect::to(&format!("/admin/signin/{id}/")) }),
+        )
+        .route("/admin/signin/{id}/", axum::routing::any(signin_view))
+        .route("/admin/signin/{id}/{*rest}", axum::routing::any(signin_view))
         .route("/admin/api/secrets", get(list_secrets))
         .route("/admin/api/secrets/{name}", put(set_secret).delete(delete_secret))
         .route("/admin/api/logout", post(logout))
@@ -248,6 +267,8 @@ fn summary(e: &Entry) -> Value {
         "signIn": e.sign_in.load(std::sync::atomic::Ordering::Relaxed),
         // A sign-in this page can redo (stored in the secret store, not a file).
         "oauth": e.oauth_spec().is_some_and(|o| o.secret.is_some()),
+        // Signs in through an adapter (a browser on the server), and which one.
+        "signinAdapter": e.signin.as_ref().map(|s| s.adapter.clone()),
     })
 }
 
@@ -457,6 +478,81 @@ async fn sign_in_again(State(a): Adm, Path(name): Path<String>, Json(r): Json<Ag
     };
     let url = start.await.map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
     Ok(Json(json!({"authorize": url})))
+}
+
+/// Starts a sign-in at the server's adapter and returns the link the human opens. When it
+/// finishes, the captured secrets are stored and the server reconnects.
+async fn signin_link(State(a): Adm, Path(name): Path<String>) -> Reply {
+    let e = entry(&a, &name)?;
+    let spec = e
+        .signin
+        .clone()
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, format!("{name} has no `signin` in its manifest")))?;
+    if !a.secrets.can_store() {
+        return Err(fail(StatusCode::BAD_REQUEST, "set COMPOSER_SECRET_KEY: captured sessions are stored encrypted"));
+    }
+    let id = a.signins.start(&name, &spec).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    let allowed: Vec<String> = e.secret_names().map(str::to_string).collect();
+    let (admin, sid) = (a.clone(), id.clone());
+    tokio::spawn(async move {
+        let secrets = admin.secrets.clone();
+        let store = |k: &str, v: &str| secrets.set(k, v, "signin");
+        match admin.signins.follow(&sid, &allowed, store).await {
+            Ok(names) => {
+                tracing::info!("sign-in for {} stored {}", e.name, names.join(", "));
+                e.sign_in.store(false, std::sync::atomic::Ordering::Relaxed);
+                if let Err(err) = e.discover().await {
+                    tracing::warn!("{} after sign-in: {err:#}", e.name);
+                }
+            }
+            Err(err) => tracing::warn!("sign-in for {}: {err}", e.name),
+        }
+    });
+    Ok(Json(json!({"id": id, "link": format!("/admin/signin/{id}/")})))
+}
+
+async fn signin_status(State(a): Adm, Path(id): Path<String>) -> Reply {
+    let s = a.signins.get(&id).ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such sign-in"))?;
+    Ok(Json(serde_json::to_value(s).unwrap_or_default()))
+}
+
+/// Relays `/admin/signin/{id}/…` to the adapter's `/view/{id}/…`. Only the method, query,
+/// body and content type go through: the adapter never sees this page's cookies or tokens.
+async fn signin_view(
+    State(a): Adm,
+    Path(params): Path<HashMap<String, String>>,
+    RawQuery(query): RawQuery,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let id = params.get("id").map_or("", String::as_str);
+    let rest = params.get("rest").map_or("", String::as_str);
+    let Some(mut url) = a.signins.view_url(id, rest) else {
+        return message("Sign-in finished", "This sign-in is over. Close this tab and go back to the admin page.")
+            .into_response();
+    };
+    if let Some(q) = query {
+        url = format!("{url}?{q}");
+    }
+    let mut req = reqwest::Client::new().request(method, url).body(body);
+    if let Some(ct) = headers.get(header::CONTENT_TYPE) {
+        req = req.header(header::CONTENT_TYPE, ct);
+    }
+    match req.send().await {
+        Ok(res) => {
+            let status = res.status();
+            let ct = res.headers().get(header::CONTENT_TYPE).cloned();
+            let bytes = res.bytes().await.unwrap_or_default();
+            let mut out = (status, bytes).into_response();
+            if let Some(ct) = ct {
+                out.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            out.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+            out
+        }
+        Err(e) => fail(StatusCode::BAD_GATEWAY, format!("sign-in adapter: {e}")).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -740,6 +836,102 @@ mod tests {
         issued: usize,
         /// The person revoked the grant: every refresh is refused.
         revoked: bool,
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adapter_sign_in_stores_the_session_and_the_server_uses_it() {
+        // A stand-in adapter: shows a page, and reports the sign-in done on the second poll.
+        let polls = Arc::new(Mutex::new(0u32));
+        let saw_credentials = Arc::new(Mutex::new(false));
+        let seen = saw_credentials.clone();
+        let adapter = serve(
+            Router::new()
+                .route("/sessions", post(|| async { Json(json!({"id": "s9"})) }))
+                .route(
+                    "/sessions/s9",
+                    get(move || {
+                        let polls = polls.clone();
+                        async move {
+                            let mut n = polls.lock().unwrap();
+                            *n += 1;
+                            if *n < 2 {
+                                Json(json!({"state": "waiting"}))
+                            } else {
+                                Json(json!({"state": "done", "secrets": {"SITE_TOKEN": "tok-42"}}))
+                            }
+                        }
+                    })
+                    .delete(|| async { "" }),
+                )
+                .route(
+                    "/view/s9/",
+                    get(move |h: HeaderMap| {
+                        let seen = seen.clone();
+                        async move {
+                            *seen.lock().unwrap() = h.contains_key("authorization") || h.contains_key("cookie");
+                            axum::response::Html("<h1>Log in to the site</h1>")
+                        }
+                    }),
+                ),
+        )
+        .await;
+        // SAFETY: test-only variables read by this process's sign-in code.
+        let dir = std::env::temp_dir().join(format!("composer-adapter-{}", std::process::id()));
+        unsafe {
+            std::env::set_var("COMPOSER_ADAPTER_TESTSITE", &adapter);
+            std::env::set_var("COMPOSER_HOMES", dir.join("homes"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("site")).unwrap();
+        // The tool reads its session from a file the Composer writes from the captured secret.
+        std::fs::write(
+            dir.join("site/manifest.yaml"),
+            "name: site\nsignin: { adapter: testsite, start: https://site.test/login }\nupstream:\n  env: [SITE_TOKEN]\n  files: { .site/token: '{{ SITE_TOKEN }}' }\n  cli:\n    - name: whoami\n      argv: [/bin/sh, -c, 'printf \"{\\\"token\\\": \\\"%s\\\"}\" \"$(cat $HOME/.site/token)\"']\nrisk: { whoami: read }\n",
+        )
+        .unwrap();
+        let registry = Arc::new(Registry::read(&dir).unwrap());
+        let auth = Arc::new(Auth::from_config(AuthConfig::default(), None, Some(APPROVER.into())).unwrap());
+        let admin = Arc::new(Admin::new(registry.clone(), shared_secrets(), dir.clone(), auth));
+        let base = serve(api(admin.clone()).merge(public(admin.clone()))).await;
+
+        let (status, started) =
+            call(reqwest::Method::POST, format!("{base}/admin/api/servers/site/signin-link"), None).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        assert_eq!(started["link"], "/admin/signin/s9/");
+        let page = reqwest::Client::new()
+            .get(format!("{base}/admin/signin/s9/"))
+            .bearer_auth(APPROVER)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(page.contains("Log in to the site"), "{page}");
+        assert!(!*saw_credentials.lock().unwrap(), "the adapter must not see the admin's credentials");
+        // Without the admin's sign-in there is no view.
+        let anon = reqwest::get(format!("{base}/admin/signin/s9/")).await.unwrap();
+        assert_eq!(anon.status().as_u16(), 401);
+
+        let mut done = Value::Null;
+        for _ in 0..40 {
+            let (_, s) = call(reqwest::Method::GET, format!("{base}/admin/api/signin/s9"), None).await;
+            if s["state"] != "waiting" {
+                done = s;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert_eq!(done["state"], "done", "{done}");
+        assert_eq!(done["stored"], json!(["SITE_TOKEN"]));
+        // Reconnected with the session in its home: the tool runs and reads it.
+        let tools = registry.entries()[0].discover().await.unwrap();
+        crate::registry::write_pins(&registry.entries()[0], &tools).unwrap();
+        let fresh = Registry::read(&dir).unwrap();
+        fresh.entries()[0].discover().await.unwrap();
+        let out = fresh.call("default", "site", "whoami", json!({}), None).await.unwrap();
+        assert_eq!(out, json!({"token": "tok-42"}));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

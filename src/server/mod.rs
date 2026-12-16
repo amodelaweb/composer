@@ -230,7 +230,8 @@ impl Composer {
 
     fn server_link(&self, e: &crate::registry::Entry) -> String {
         let oauth = e.oauth_spec().is_some_and(|o| o.secret.is_some());
-        if oauth && e.sign_in.load(std::sync::atomic::Ordering::Relaxed) {
+        let signed_out = e.sign_in.load(std::sync::atomic::Ordering::Relaxed) || !e.missing_secrets().is_empty();
+        if (oauth || e.signin.is_some()) && signed_out {
             self.admin_link(&[("signin", &e.name)])
         } else {
             self.admin_link(&[("server", &e.name)])
