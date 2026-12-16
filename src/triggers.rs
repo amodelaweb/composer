@@ -354,6 +354,76 @@ impl Triggers {
         Ok(out)
     }
 
+    /// The event types every active trigger but `key` declares.
+    fn declared_except(&self, key: &str) -> Vec<EventType> {
+        let loaded = self.loaded.lock().expect("loaded lock");
+        loaded
+            .1
+            .values()
+            .filter(|t| t.key() != key)
+            .flat_map(|t| {
+                t.emits.iter().filter_map(|(name, e)| {
+                    EventType::new(name, &e.description, &e.payload).ok().map(|d| d.in_workspace(&t.workspace))
+                })
+            })
+            .collect()
+    }
+
+    /// The file that declares `name` in `workspace`'s folder, or where a new one goes (`false`).
+    fn file_of(&self, workspace: &str, name: &str) -> (PathBuf, bool) {
+        let folder = scripts::dir_for(&self.dir, workspace);
+        let found = std::fs::read_dir(&folder)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
+            .find(|p| {
+                std::fs::read_to_string(p)
+                    .ok()
+                    .and_then(|t| serde_norway::from_str::<Trigger>(&t).ok())
+                    .is_some_and(|t| t.name == name)
+            });
+        match found {
+            Some(p) => (p, true),
+            None => (folder.join(format!("{name}.yaml")), false),
+        }
+    }
+
+    /// Saves a trigger an agent wrote, after the checks a file gets, and starts it at once.
+    pub fn save(self: &Arc<Self>, workspace: &str, spec: Value, replace: bool) -> Result<Value, String> {
+        let t: Trigger = serde_json::from_value(spec.clone()).map_err(|e| format!("trigger: {e}"))?;
+        let t = Trigger { workspace: workspace.to_string(), ..t };
+        let scripts = scripts::load(&scripts::dir_for(&self.composer.scripts_dir, workspace)).0;
+        self.check(&t, &scripts, &self.declared_except(&t.key()))?;
+        let (path, exists) = self.file_of(workspace, &t.name);
+        if exists && !replace {
+            return Err(format!("trigger {} exists; pass replace: true to overwrite it", t.name));
+        }
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, serde_norway::to_string(&spec).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        self.reload();
+        let mut summary = self.summary(workspace);
+        let me = summary["triggers"].as_array_mut().and_then(|l| l.iter().position(|x| x["name"] == t.name.as_str()));
+        Ok(match me {
+            Some(i) => json!({"saved": true, "trigger": summary["triggers"][i].take()}),
+            // Saved but not started: another trigger's problem, or a race with a file edit.
+            None => json!({"saved": true, "errors": summary["errors"].take()}),
+        })
+    }
+
+    /// Stops `name` and deletes its file.
+    pub fn remove(self: &Arc<Self>, workspace: &str, name: &str) -> Result<(), String> {
+        let (path, exists) = self.file_of(workspace, name);
+        if !exists {
+            return Err(format!("no trigger {name}"));
+        }
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        self.reload();
+        Ok(())
+    }
+
     fn trigger(&self, name: &str) -> Option<Trigger> {
         self.loaded.lock().expect("loaded lock").1.get(name).cloned()
     }
@@ -700,6 +770,64 @@ mod end_to_end {
         panic!("nothing emitted on {name}");
     }
 
+    async fn triggers_in(dir: &std::path::Path) -> (Arc<Triggers>, Arc<Bus>) {
+        let registry = Arc::new(Registry::load(dir).await.unwrap());
+        let store = crate::memory::open("memory").unwrap();
+        let bus = Arc::new(Bus::new(store.clone()));
+        let composer = Composer {
+            run_log: Arc::new(crate::telemetry::RunLog::new(dir.join("runs.jsonl"))),
+            catalog: crate::server::catalog::schema(registry.clone(), dir.join("scripts"), dir.join("runs.jsonl")),
+            registry,
+            paused: Arc::default(),
+            host_approvals: false,
+            scripts_dir: dir.join("scripts"),
+            launcher: Arc::new(crate::sandbox::Launcher::for_tests()),
+            store: store.clone(),
+            admin_url: "https://composer.test/admin".into(),
+            judge: Arc::new(crate::judge::Judge::new(Default::default()).unwrap()),
+            bus: bus.clone(),
+        };
+        (Triggers::new(dir.join("triggers"), composer, bus.clone(), store), bus)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_save_triggers_that_run_and_emit_then_remove_them() {
+        let dir = std::env::temp_dir().join(format!("composer-saved-triggers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(
+            dir.join("scripts/checkChats.yaml"),
+            "name: checkChats\ndescription: test\nuses:\n  events: { tools: [emit] }\ncode: |\n  async () => events.emit({ name: \"chat.message\", data: { from: \"Ana\" }, id: \"m1\" })\n",
+        )
+        .unwrap();
+        let (triggers, bus) = triggers_in(&dir).await;
+        triggers.reload();
+        let spec = |run: &str| {
+            json!({"name": "chats", "when": {"every": "5m"}, "run": run,
+                "emits": {"chat.message": {"description": "A new chat message.", "payload": {"from": "string"}}}})
+        };
+        assert!(triggers.save("default", spec("nope"), false).unwrap_err().contains("no saved script nope"));
+        let bad = json!({"name": "../x", "when": {"every": "5m"}, "run": "checkChats"});
+        assert!(triggers.save("default", bad, false).unwrap_err().contains("name must be"));
+        assert!(!dir.join("triggers").exists(), "nothing written for a refused trigger");
+
+        let saved = triggers.save("default", spec("checkChats"), false).unwrap();
+        assert_eq!(saved["trigger"]["when"], json!({"every": "5m"}), "{saved}");
+        assert!(dir.join("triggers/chats.yaml").exists());
+        assert!(bus.has("chat.message"), "its event type is declared at once");
+        assert!(triggers.save("default", spec("checkChats"), false).unwrap_err().contains("replace: true"));
+        assert!(triggers.save("default", spec("checkChats"), true).is_ok(), "its own events are not a clash");
+
+        triggers.fire("chats", None).await.unwrap();
+        assert_eq!(emitted(&bus, "chat.message").await, vec![json!({"id": "m1", "data": {"from": "Ana"}})]);
+
+        triggers.remove("default", "chats").unwrap();
+        assert!(!dir.join("triggers/chats.yaml").exists());
+        assert!(!bus.has("chat.message"));
+        assert!(triggers.remove("default", "chats").unwrap_err().contains("no trigger chats"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn triggers_wake_agents_from_webhooks_and_upstream_events() {
         let feed = Feed::default();
@@ -759,23 +887,7 @@ mod end_to_end {
         // SAFETY: test-only variable read through secrets::lookup by this test.
         unsafe { std::env::set_var("COMPOSER_TEST_HOOK", "hook-secret") };
 
-        let registry = Arc::new(Registry::load(&dir).await.unwrap());
-        let store = crate::memory::open("memory").unwrap();
-        let bus = Arc::new(Bus::new(store.clone()));
-        let composer = Composer {
-            run_log: Arc::new(crate::telemetry::RunLog::new(dir.join("runs.jsonl"))),
-            catalog: crate::server::catalog::schema(registry.clone(), dir.join("scripts"), dir.join("runs.jsonl")),
-            registry,
-            paused: Arc::default(),
-            host_approvals: false,
-            scripts_dir: dir.join("scripts"),
-            launcher: Arc::new(crate::sandbox::Launcher::for_tests()),
-            store: store.clone(),
-            admin_url: "https://composer.test/admin".into(),
-            judge: Arc::new(crate::judge::Judge::new(Default::default()).unwrap()),
-            bus: bus.clone(),
-        };
-        let triggers = Triggers::new(dir.join("triggers"), composer, bus.clone(), store);
+        let (triggers, bus) = triggers_in(&dir).await;
         triggers.reload();
         let summary = triggers.summary("default");
         assert!(summary["errors"][0].as_str().unwrap().contains("too often"), "{summary}");

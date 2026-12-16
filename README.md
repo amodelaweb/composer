@@ -222,6 +222,13 @@ them, and the cursor is saved so a restart misses nothing. `{ triggers }` in `se
 shows each trigger's runs and last error. In Claude Code, subscribe with
 `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1` (Code Mode off).
 
+Agents make their own triggers too: `save_script` a poller that emits, then
+`save_trigger({ name, when: { every: "5m" }, run, emits })` writes the trigger file and
+starts it at once (`remove_trigger` stops it). This works for any server, with or without
+MCP events. A client that cannot take pushes, such as claude.ai, calls
+`wait_for_event({ name, cursor })`. The call returns as soon as an event arrives, so the
+agent doesn't need a sleep loop.
+
 **Add a server from chat.** `connect({ add: "https://mcp.linear.app/mcp" })` returns a link
 to the admin page with the server filled in. `connect({ server: "linear" })` returns a
 sign-in link once its login has expired, and `connect({})` lists every server that needs
