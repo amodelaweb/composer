@@ -119,7 +119,8 @@ fn load_provides(
 pub const RESERVED: [&str; 9] = ["memory", "scripts", "ui", "console", "mail", "calendar", "tasks", "judge", "events"];
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long one upstream call may take unless its manifest sets `timeout`.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reconnect this long before an access token expires.
 const TOKEN_MARGIN: Duration = Duration::from_secs(60);
 /// The only parent variables a stdio upstream inherits besides the ones its manifest names.
@@ -175,6 +176,8 @@ pub struct UpstreamSpec {
     /// Env vars passed to child processes; everything else except PATH, HOME and TMPDIR is withheld.
     #[serde(default)]
     pub env: Vec<String>,
+    /// Seconds one call may take (default 60), for upstreams that are slow to answer.
+    pub timeout: Option<u64>,
     #[serde(flatten)]
     pub config: driver::Config,
 }
@@ -393,7 +396,8 @@ impl Entry {
         pins: BTreeMap<String, String>,
         tools: Result<Vec<Tool>, String>,
     ) -> Self {
-        let spec = UpstreamSpec { token_env: None, oauth: None, env: vec![], config: Default::default() };
+        let spec =
+            UpstreamSpec { token_env: None, oauth: None, env: vec![], timeout: None, config: Default::default() };
         Entry {
             workspaces: vec![crate::auth::DEFAULT_WORKSPACE.into()],
             namespace: namespace(name),
@@ -428,7 +432,8 @@ impl Entry {
             let (names, base) = (self.spec.env.clone(), BASE_ENV);
             Arc::new(move || child_env(&base, &names)) as driver::ChildEnv
         };
-        let setup = driver::Setup { dir: &self.dir, token, env, forwarder: self.forwarder.clone() };
+        let call_timeout = self.spec.timeout.map_or(CALL_TIMEOUT, Duration::from_secs);
+        let setup = driver::Setup { dir: &self.dir, token, env, forwarder: self.forwarder.clone(), call_timeout };
         let connected = driver.connect(&self.spec.config, setup).await?;
         *self.tools.write().expect("tools lock") = Ok(connected.tools);
         *self.version.write().expect("version lock") = connected.version;

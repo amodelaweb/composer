@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::runtime::{Answer, Question};
 
 use super::{
-    CALL_TIMEOUT, CONNECT_TIMEOUT, Forwarder,
+    CONNECT_TIMEOUT, Forwarder,
     detect::{self, Detected},
     driver::{Config, Connected, Driver, Failure, Session, Setup},
     sse,
@@ -101,7 +101,7 @@ impl Driver for Mcp {
                 .await
                 .context("tools/list timed out")??;
             let version = client.peer_info().and_then(|i| i.server_info.as_ref().map(|s| s.version.clone()));
-            Ok(Connected { session: Box::new(McpSession(client)), tools, version })
+            Ok(Connected { session: Box::new(McpSession(client, setup.call_timeout)), tools, version })
         })
     }
 
@@ -116,7 +116,7 @@ impl Driver for Mcp {
     }
 }
 
-struct McpSession(Client);
+struct McpSession(Client, std::time::Duration);
 
 impl Session for McpSession {
     fn invoke<'a>(&'a self, tool: &'a str, args: Value) -> BoxFuture<'a, Result<Value, Failure>> {
@@ -127,10 +127,10 @@ impl Session for McpSession {
                 _ => return Err(Failure::Upstream("takes one object argument".into())),
             };
             let call = self.0.call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(arguments));
-            let res = match tokio::time::timeout(CALL_TIMEOUT, call).await {
+            let res = match tokio::time::timeout(self.1, call).await {
                 Ok(Ok(res)) => res,
                 Ok(Err(e)) => return Err(Failure::Transport(e.to_string())),
-                Err(_) => return Err(Failure::Upstream("timed out".into())),
+                Err(_) => return Err(Failure::Upstream(format!("timed out after {}s", self.1.as_secs()))),
             };
             let text = || {
                 res.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n")
@@ -158,8 +158,7 @@ impl Session for McpSession {
                 serde_json::json!({"extensions": {crate::events::EXTENSION: {}}}),
             );
             request.extensions.insert(meta);
-            let sent =
-                tokio::time::timeout(CALL_TIMEOUT, self.0.send_request(ClientRequest::CustomRequest(request))).await;
+            let sent = tokio::time::timeout(self.1, self.0.send_request(ClientRequest::CustomRequest(request))).await;
             match sent {
                 Err(_) => Err(Failure::Upstream(format!("{method} timed out"))),
                 Ok(Ok(ServerResult::CustomResult(r))) => Ok(r.0),
@@ -243,6 +242,12 @@ mod tests {
         async fn ping(&self) -> String {
             "pong".into()
         }
+
+        #[rmcp::tool(description = "Answers after two seconds")]
+        async fn slow(&self) -> String {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            "late".into()
+        }
     }
 
     /// Like Google's MCP servers: `initialize` is "Method not supported"; only discovery works.
@@ -287,11 +292,31 @@ mod tests {
                 token: None,
                 env: std::sync::Arc::new(Vec::new),
                 forwarder: Default::default(),
+                call_timeout: std::time::Duration::from_secs(5),
             };
             let c = Mcp.connect(&config, setup).await.unwrap_or_else(|e| panic!("modern_only={modern_only}: {e:#}"));
-            assert_eq!(c.tools.iter().map(|t| t.name.to_string()).collect::<Vec<_>>(), ["ping"]);
+            assert_eq!(c.tools.iter().map(|t| t.name.to_string()).collect::<Vec<_>>(), ["ping", "slow"]);
             let out = c.session.invoke("ping", json!({})).await.ok().unwrap();
             assert_eq!(out, json!("pong"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_stops_at_the_upstreams_timeout() {
+        let url = upstream(false).await;
+        let config = json!({"url": url}).as_object().unwrap().clone();
+        let setup = Setup {
+            dir: std::path::Path::new("."),
+            token: None,
+            env: std::sync::Arc::new(Vec::new),
+            forwarder: Default::default(),
+            call_timeout: std::time::Duration::from_secs(1),
+        };
+        let c = Mcp.connect(&config, setup).await.unwrap();
+        match c.session.invoke("slow", json!({})).await {
+            Err(super::Failure::Upstream(e)) => assert_eq!(e, "timed out after 1s"),
+            Ok(v) => panic!("answered {v}"),
+            Err(_) => panic!("wrong failure"),
         }
     }
 }

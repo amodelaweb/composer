@@ -265,6 +265,9 @@ dynamic client registration, PKCE), shows the tools with a suggested risk class,
 them when you save. A server whose sign-in expires shows *Sign in again*. Keys are stored
 encrypted in the store, never in a file.
 
+A call to an upstream may take 60 s; for a slow one, set `timeout: 120` (seconds) under
+`upstream:` in its manifest.
+
 Your own plugins live in `plugins/`, which this repo ignores: keep that folder in a
 private repo. `composer add [todoist | ./folder | git-url#subdir]` installs a plugin from
 the command line and shows what it will run before it does.
