@@ -1,0 +1,25 @@
+[package]
+name = "composer-plugin-host"
+version = "0.1.0"
+edition = "2024"
+description = "Starts Composer extensions, speaks composer.plugins.v1 to them, and offers their drivers."
+
+[dependencies]
+anyhow = "1.0.105"
+composer-sdk = { path = "../composer-sdk" }
+futures = "0.3.34"
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+prost = "0.14.6"
+rmcp = "3.14.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_norway = "0.9.42"
+tokio = { version = "1.54.2", features = ["full"] }
+tonic = "0.14.11"
+tonic-prost = "0.14.11"
+tower = "0.5.3"
+tracing = "0.1.45"
+
+[build-dependencies]
+protox = "0.10.0"
+tonic-prost-build = "0.14.11"

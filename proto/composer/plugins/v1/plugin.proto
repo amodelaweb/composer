@@ -1,0 +1,107 @@
+// The Composer extension API, version 1.
+//
+// An extension is a process Composer starts. It listens for gRPC on the Unix socket named by
+// the COMPOSER_PLUGIN_SOCKET environment variable and offers one or more protocol drivers.
+// Composer owns everything around a call (who may call, argument validation, approvals,
+// budgets, the audit trail); an extension only connects and invokes.
+//
+// JSON values travel as UTF-8 bytes so integers keep their precision.
+
+syntax = "proto3";
+
+package composer.plugins.v1;
+
+option go_package = "github.com/amodelaweb/composer/sdk/go/pluginv1;pluginv1";
+
+service Extension {
+  // First call after start. Composer refuses an extension whose protocol version it lacks.
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  // Opens a connection for one plugin manifest and lists its tools.
+  rpc Connect(ConnectRequest) returns (ConnectResponse);
+  // Runs one tool on an open connection.
+  rpc Invoke(InvokeRequest) returns (InvokeResponse);
+  // Ends a connection; calls still running on it may fail.
+  rpc Close(CloseRequest) returns (CloseResponse);
+}
+
+message HandshakeRequest {
+  // Versions of this API Composer speaks, e.g. "v1".
+  repeated string protocol_versions = 1;
+}
+
+message HandshakeResponse {
+  // The one version chosen from the request.
+  string protocol_version = 1;
+  // Stable id, e.g. "example.echo".
+  string extension_id = 2;
+  string extension_version = 3;
+  repeated DriverInfo drivers = 4;
+}
+
+message DriverInfo {
+  // Unique among all drivers, e.g. "echo"; shown as the upstream kind.
+  string id = 1;
+  // The manifest key under `upstream:` this driver serves, e.g. "echo" for `upstream: { echo: {...} }`.
+  string config_key = 2;
+  // One line for a human reviewing a plugin.
+  string description = 3;
+}
+
+message ConnectRequest {
+  string driver_id = 1;
+  // The plugin's name, for messages.
+  string plugin = 2;
+  // The manifest's `upstream:` section without the keys Composer handles (token_env, oauth, env, timeout), as JSON.
+  bytes config_json = 3;
+  // Bearer token from `token_env` or `oauth`, if the manifest has one.
+  optional string token = 4;
+}
+
+message ConnectResponse {
+  // Opaque to Composer; names the connection in Invoke and Close.
+  string connection_id = 1;
+  repeated Tool tools = 2;
+  // The version the upstream reports, if any.
+  optional string version = 3;
+}
+
+message Tool {
+  string name = 1;
+  string description = 2;
+  // JSON Schema of the arguments (an object schema).
+  bytes input_schema_json = 3;
+  // JSON Schema of the result, if known.
+  optional bytes output_schema_json = 4;
+}
+
+message InvokeRequest {
+  string connection_id = 1;
+  string tool = 2;
+  // The arguments, already checked by Composer against the tool's input schema.
+  bytes args_json = 3;
+}
+
+message InvokeResponse {
+  oneof outcome {
+    bytes result_json = 1;
+    Error error = 2;
+  }
+}
+
+message Error {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    // The connection is broken; Composer reconnects before the next call.
+    KIND_TRANSPORT = 1;
+    // The upstream answered with an error, or did not answer in time.
+    KIND_UPSTREAM = 2;
+  }
+  Kind kind = 1;
+  string message = 2;
+}
+
+message CloseRequest {
+  string connection_id = 1;
+}
+
+message CloseResponse {}
