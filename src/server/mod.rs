@@ -617,13 +617,18 @@ fn approve_in_chat(
         choices.push((format!("Yes, and don't ask again for {ns} edits"), Verdict::AlwaysClass));
     }
     choices.push(("No".to_string(), Verdict::Reject));
+    // The client draws the form: the question is the field's title, the reason its
+    // description, and "Yes" is preselected so approving is one click.
     let question = Question {
-        message: format!("Run {name}?\n\n{}\n\n{reason}", describe_args(args)),
+        message: format!("Run {name}?\n\n{}", describe_args(args)),
         schema: json!({
             "type": "object",
             "properties": {"decision": {
-                "type": "string", "title": "Decision",
+                "type": "string",
+                "title": format!("Run {name}?"),
+                "description": reason,
                 "enum": choices.iter().map(|(label, _)| label.clone()).collect::<Vec<_>>(),
+                "default": "Yes",
             }},
             "required": ["decision"]
         }),
