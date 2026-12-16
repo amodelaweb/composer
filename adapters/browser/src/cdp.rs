@@ -38,6 +38,9 @@ pub struct Browser {
     pub events: broadcast::Sender<(String, Value)>,
 }
 
+/// A first launch on a cold host builds Chrome's font and shader caches, which can take well over 20 s.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl Browser {
     /// Starts `chrome` headless with an empty profile and opens a page of `width` x `height`.
     pub async fn launch(chrome: &str, width: u32, height: u32) -> anyhow::Result<Self> {
@@ -64,7 +67,7 @@ impl Browser {
         // Chrome prints its DevTools address on stderr.
         let stderr = child.stderr.take().context("no stderr")?;
         let mut lines = BufReader::new(stderr).lines();
-        let ws_url = tokio::time::timeout(Duration::from_secs(20), async {
+        let ws_url = tokio::time::timeout(START_TIMEOUT, async {
             while let Some(line) = lines.next_line().await? {
                 if let Some(url) = line.strip_prefix("DevTools listening on ") {
                     return Ok(url.trim().to_string());
@@ -73,7 +76,7 @@ impl Browser {
             bail!("chrome exited before it listened")
         })
         .await
-        .context("chrome did not start in 20 s")??;
+        .with_context(|| format!("chrome did not start in {} s", START_TIMEOUT.as_secs()))??;
         // Keep draining stderr so Chrome never blocks on a full pipe.
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 

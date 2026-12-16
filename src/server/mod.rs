@@ -395,7 +395,7 @@ impl Composer {
                     std::thread::sleep(Duration::from_millis(ms));
                     return Ok(Value::Null);
                 }
-                let started = Instant::now();
+                let started = std::time::Instant::now();
                 let mut model_usage: Option<crate::judge::Usage> = None;
                 let out = (|| {
                     // Memory is the Composer's own store, not an upstream: no gate, no `uses`.
@@ -887,6 +887,48 @@ pub struct SaveScriptArgs {
     pub replace: bool,
 }
 
+/// A trigger to save in the caller's workspace: when it fires, the saved script `run` runs.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SaveTriggerArgs {
+    /// Letters, digits, `-` and `_`.
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Exactly one of `{every: "5m"}` (at least 30s), `{upstream: {server, event, arguments?}}` (an
+    /// upstream's MCP events) or `{webhook: {secret: NAME}}`. `upstream` and `webhook` runs get `{event}`.
+    pub when: Value,
+    /// The saved script to run (see `save_script`); it calls `events.emit` to wake agents.
+    pub run: String,
+    /// Event types its script may emit: name → `{description, payload: {field: type}}`.
+    #[serde(default)]
+    pub emits: BTreeMap<String, Value>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Overwrite a trigger of the same name.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct NameArgs {
+    pub name: String,
+}
+
+/// Wait for the next occurrences of an event type.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct WaitArgs {
+    /// An event type from `events/list` or `{ triggers }`.
+    pub name: String,
+    /// The `cursor` a previous wait returned; left out, waits for the next one from now.
+    pub cursor: Option<String>,
+    /// How long to wait when nothing is there yet: default 45, at most 300.
+    pub timeout_seconds: Option<u64>,
+}
+
 /// Why a server needs a human, if it does.
 fn attention(e: &crate::registry::Entry) -> Option<String> {
     if e.sign_in.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1023,7 +1065,8 @@ impl ServerHandler for Composer {
         // Each caller sees only what it may use.
         tools.retain(|t| match t.name.as_ref() {
             "search" => can("search"),
-            "execute" | "save_script" => can("execute"),
+            "execute" | "save_script" | "save_trigger" | "remove_trigger" => can("execute"),
+            "wait_for_event" => can("search"),
             "show" => views && can("execute"),
             "decide_proposal" => views && can("approve"),
             "connect" => can("search") || can("execute") || can("approve"),
@@ -1121,8 +1164,6 @@ impl Composer {
         CallToolResponse::Complete(CallToolResult::structured(body))
     }
 
-    /// Called by the approvals view only (visibility: app). It is the same approval path as
-    /// `composer approve`, so it exists only when chat approvals are switched on.
     #[tool(
         description = "Save a script in this workspace, so later runs send only its name: `execute({script: name, args})`, or a routine runs it by name. Checked like `composer lint` before it is saved: it must compile, and it may call only the upstreams in `uses` (read from the code when you leave it out). Replacing an existing one needs `replace: true`. Returns {saved, uses, problems}."
     )]
@@ -1139,6 +1180,60 @@ impl Composer {
         CallToolResponse::Complete(CallToolResult::structured(body))
     }
 
+    #[tool(
+        description = "Schedule work in Composer that wakes agents: every few minutes (`{every: \"5m\"}`), on an upstream's MCP events, or on a webhook, the saved script `run` runs headless (writes still pass approval) and may `events.emit` one of the event types declared in `emits`. Agents then get those events by push (`events/stream`), poll (`events/poll`) or `wait_for_event` — no sleep loops. Save the script first with `save_script`. Returns {saved, trigger} or {saved: false, problems}."
+    )]
+    async fn save_trigger(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(a): Parameters<SaveTriggerArgs>,
+    ) -> CallToolResponse {
+        let body = match require(&ctx, "execute").and_then(|_| self.triggers()) {
+            Err(e) => json!({"saved": false, "problems": [e]}),
+            Ok(t) => {
+                let spec = json!({
+                    "name": a.name, "description": a.description, "when": a.when, "run": a.run,
+                    "emits": a.emits, "enabled": a.enabled,
+                });
+                t.save(&workspace(&ctx), spec, a.replace).unwrap_or_else(|e| json!({"saved": false, "problems": [e]}))
+            }
+        };
+        CallToolResponse::Complete(CallToolResult::structured(body))
+    }
+
+    #[tool(description = "Stop a trigger and delete it. Its event types go with it.")]
+    async fn remove_trigger(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(NameArgs { name }): Parameters<NameArgs>,
+    ) -> CallToolResponse {
+        let body = match require(&ctx, "execute").and_then(|_| self.triggers()) {
+            Err(e) => json!({"removed": false, "error": e}),
+            Ok(t) => match t.remove(&workspace(&ctx), &name) {
+                Ok(()) => json!({"removed": true}),
+                Err(e) => json!({"removed": false, "error": e}),
+            },
+        };
+        CallToolResponse::Complete(CallToolResult::structured(body))
+    }
+
+    #[tool(
+        description = "Wait until an event arrives instead of polling with sleep: returns as soon as there are occurrences of `name` after `cursor`, or empty when `timeout_seconds` pass. Call again with the returned `cursor` to keep listening; none is missed or repeated. Returns {events: [{eventId, name, timestamp, data}], cursor, truncated, hasMore}."
+    )]
+    async fn wait_for_event(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(a): Parameters<WaitArgs>,
+    ) -> CallToolResponse {
+        let body = match require(&ctx, "search") {
+            Err(e) => json!({"error": e}),
+            Ok(_) => self.wait(&workspace(&ctx), a).await.unwrap_or_else(|e| json!({"error": e})),
+        };
+        CallToolResponse::Complete(CallToolResult::structured(body))
+    }
+
+    /// Called by the approvals view only (visibility: app). It is the same approval path as
+    /// `composer approve`, so it exists only when chat approvals are switched on.
     #[tool(
         description = "Decide a pending write from the approvals view: approve once, always (this tool runs without asking in this workspace from now on), always-class (every write-soft tool of its server does), or reject.",
         meta = ui_meta(true)
@@ -1258,6 +1353,41 @@ impl Composer {
         }
         let uses = uses.into_iter().map(|(k, tools)| (k, json!({"tools": tools}))).collect();
         (uses, scripts)
+    }
+
+    fn triggers(&self) -> Result<&'static Arc<crate::triggers::Triggers>, String> {
+        crate::triggers::active().ok_or_else(|| "triggers are not running on this server".to_string())
+    }
+
+    async fn wait(&self, workspace: &str, a: WaitArgs) -> Result<Value, String> {
+        let name = crate::auth::scoped(workspace, &a.name);
+        if !self.bus.has(&name) {
+            return Err(format!("no event type {}", a.name));
+        }
+        // Listen before reading, so nothing emitted in between is missed.
+        let mut live = self.bus.subscribe();
+        let cursor = match a.cursor {
+            Some(c) => c,
+            None => self.bus.head(&name)?.to_string(),
+        };
+        let timeout = Duration::from_secs(a.timeout_seconds.unwrap_or(45).clamp(1, 300));
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let (events, next, truncated, has_more) = self.bus.read(&name, Some(&cursor), None, None)?;
+            if !events.is_empty() || tokio::time::Instant::now() >= deadline {
+                return Ok(json!({
+                    "events": events.iter().map(|e| e.wire(false)).collect::<Vec<_>>(),
+                    "cursor": next.to_string(), "truncated": truncated, "hasMore": has_more,
+                }));
+            }
+            // Wake on this type's next occurrence (or a lag, which may hide one), else at the deadline.
+            loop {
+                match tokio::time::timeout_at(deadline, live.recv()).await {
+                    Ok(Ok(occ)) if occ.key != name => continue,
+                    _ => break,
+                }
+            }
+        }
     }
 
     async fn execute_as(
@@ -1671,7 +1801,20 @@ mod wire {
                 plain.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
             names.sort();
             // `shout` opted in with `tool: true`; `count` did not.
-            assert_eq!(names, ["connect", "execute", "save_script", "search", "shout"], "{protocol:?}");
+            assert_eq!(
+                names,
+                [
+                    "connect",
+                    "execute",
+                    "remove_trigger",
+                    "save_script",
+                    "save_trigger",
+                    "search",
+                    "shout",
+                    "wait_for_event"
+                ],
+                "{protocol:?}"
+            );
 
             let (apps, _) = connect(url, protocol.clone(), true).await;
             let tools = apps.list_all_tools().await.unwrap();
@@ -1998,6 +2141,44 @@ mod wire {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn agents_wait_for_events_instead_of_sleeping() {
+        let url = server().await;
+        let (client, _) = connect(url.clone(), ProtocolVersion::LATEST, false).await;
+        let wait = |args: Value| {
+            let client = &client;
+            async move {
+                let res = client
+                    .call_tool(
+                        CallToolRequestParams::new("wait_for_event").with_arguments(args.as_object().unwrap().clone()),
+                    )
+                    .await
+                    .unwrap();
+                res.structured_content.unwrap()
+            }
+        };
+        let quiet = wait(json!({"name": "mail.important", "timeout_seconds": 1})).await;
+        assert_eq!(quiet["events"], json!([]), "{quiet}");
+        assert_eq!(wait(json!({"name": "nope"})).await["error"], "no event type nope");
+
+        // Another agent emits while this one waits: the wait returns with it, well before its timeout.
+        let (other, _) = connect(url, ProtocolVersion::LATEST, false).await;
+        let emit = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            execute(&other, r#"async () => events.emit({ name: "mail.important", data: { subject: "Hi" }, id: "w1" })"#)
+                .await
+        });
+        let started = std::time::Instant::now();
+        let got = wait(json!({"name": "mail.important", "cursor": quiet["cursor"], "timeout_seconds": 30})).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        emit.await.unwrap();
+        assert_eq!(got["events"][0]["eventId"], "w1", "{got}");
+        assert_eq!(got["events"][0]["data"], json!({"subject": "Hi"}));
+        // From the returned cursor, the same event is not handed out again.
+        let after = wait(json!({"name": "mail.important", "cursor": got["cursor"], "timeout_seconds": 1})).await;
+        assert_eq!(after["events"], json!([]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn agents_subscribe_to_events_by_poll_and_push() {
         use rmcp::model::{ClientRequest, CustomRequest, ServerResult};
         let url = server().await;
@@ -2201,7 +2382,7 @@ mod wire {
         let (url, _) = server_as(&["search"]).await;
         let (client, _) = connect(url, ProtocolVersion::LATEST, true).await;
         let names: Vec<String> = client.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
-        assert_eq!(names, ["connect", "search"]);
+        assert_eq!(names, ["connect", "search", "wait_for_event"]);
         assert_eq!(execute(&client, "() => 1").await["error"], "token:test lacks the execute scope");
 
         // Without approve, a write is never offered for approval in chat, though this client would answer.
