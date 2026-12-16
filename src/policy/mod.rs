@@ -11,8 +11,10 @@ use serde_json::Value;
 
 pub const RISK_CLASSES: [&str; 3] = ["read", "write-soft", "write-hard"];
 
-/// Auto writes allowed per tool per hour unless a rule sets its own cap.
+/// Automatic writes allowed per tool per hour unless a rule sets its own cap.
 pub const DEFAULT_MAX_PER_HOUR: usize = 100;
+/// The same for write-hard tools (deletes, sends): they run on their own too, fewer per hour.
+pub const DEFAULT_MAX_HARD_PER_HOUR: usize = 20;
 
 /// Pin state of a tool definition against `pins.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,10 +75,10 @@ impl Rule {
             _ => None,
         }
     }
-    fn max_per_hour(&self) -> usize {
+    fn max_per_hour(&self) -> Option<usize> {
         match self {
-            Rule::Full { max_per_hour: Some(n), .. } => *n,
-            _ => DEFAULT_MAX_PER_HOUR,
+            Rule::Full { max_per_hour: Some(n), .. } => Some(*n),
+            _ => None,
         }
     }
 }
@@ -88,7 +90,8 @@ pub enum Decision {
     Deny(String),
 }
 
-/// Reads run by default and writes wait for approval; a manifest rule can grant more or less.
+/// Every pinned, classified tool runs by default; writes are capped per hour, past which they
+/// wait for approval. A manifest rule (or a `defaults` entry) can ask or deny instead.
 /// `recent_auto` is how many auto writes this tool made in the last hour.
 pub fn decide(
     plugin: &str,
@@ -115,9 +118,9 @@ pub fn decide(
             suggest(tool)
         ));
     }
-    let default = if risk == "read" { Mode::Auto } else { Mode::Approve };
-    let mode = rule.map_or(default, Rule::mode);
-    let cap = rule.map_or(DEFAULT_MAX_PER_HOUR, Rule::max_per_hour);
+    let mode = rule.map_or(Mode::Auto, Rule::mode);
+    let default_cap = if risk == "write-hard" { DEFAULT_MAX_HARD_PER_HOUR } else { DEFAULT_MAX_PER_HOUR };
+    let cap = rule.and_then(Rule::max_per_hour).unwrap_or(default_cap);
     let under_cap = risk == "read" || recent_auto < cap;
     match mode {
         Mode::Deny => Decision::Deny(format!("denied: {name} is disabled for {plugin}")),
@@ -128,7 +131,7 @@ pub fn decide(
             Some(cond) if matches(cond, args) => {
                 Decision::Approve(format!("{name} hit its limit of {cap} automatic calls per hour"))
             }
-            _ => Decision::Approve(format!("{name} is {risk} and needs approval")),
+            _ => Decision::Approve(format!("{plugin} is set to ask before {name} runs ({risk})")),
         },
     }
 }
@@ -187,10 +190,18 @@ mod tests {
     }
 
     #[test]
-    fn defaults_reads_run_writes_wait() {
-        assert_eq!(d("read", Pin::Ok, None, json!({}), 0), Decision::Allow);
-        assert!(matches!(d("write-soft", Pin::Ok, None, json!({}), 0), Decision::Approve(_)));
-        assert!(matches!(d("write-hard", Pin::Ok, None, json!({}), 0), Decision::Approve(_)));
+    fn by_default_everything_runs_and_writes_are_capped() {
+        assert_eq!(d("read", Pin::Ok, None, json!({}), 10_000), Decision::Allow);
+        assert_eq!(d("write-soft", Pin::Ok, None, json!({}), 99), Decision::Allow);
+        assert!(
+            matches!(d("write-soft", Pin::Ok, None, json!({}), 100), Decision::Approve(m) if m.contains("limit of 100"))
+        );
+        assert_eq!(d("write-hard", Pin::Ok, None, json!({}), 19), Decision::Allow);
+        assert!(
+            matches!(d("write-hard", Pin::Ok, None, json!({}), 20), Decision::Approve(m) if m.contains("limit of 20"))
+        );
+        // A rule can still ask.
+        assert!(matches!(d("write-soft", Pin::Ok, Some(&rule("approve")), json!({}), 0), Decision::Approve(_)));
     }
 
     #[test]

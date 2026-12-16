@@ -119,12 +119,12 @@ function approvals(view) {
     };
     // "Always" lets it run without asking in this workspace from now on; `composer revoke` undoes it.
     const buttons = [
-      el("button", { type: "button", class: "primary", on: { click: () => decide("approve") } }, "Approve once"),
-      el("button", { type: "button", title: "Run it now and from now on without asking", on: { click: () => decide("always") } }, "Always allow " + p.tool),
+      el("button", { type: "button", class: "primary", on: { click: () => decide("approve") } }, "Yes"),
+      el("button", { type: "button", title: "Run it now and from now on without asking", on: { click: () => decide("always") } }, "Yes, and don't ask again"),
       p.risk === "write-soft"
-        ? el("button", { type: "button", title: "Every write-soft tool of " + p.server + " runs without asking", on: { click: () => decide("always-class") } }, "Always allow " + p.server + " writes")
+        ? el("button", { type: "button", title: "Every write-soft tool of " + p.server + " runs without asking", on: { click: () => decide("always-class") } }, "Yes, and don't ask again for " + p.server + " edits")
         : null,
-      el("button", { type: "button", on: { click: () => decide("reject") } }, "Reject"),
+      el("button", { type: "button", on: { click: () => decide("reject") } }, "No"),
     ].filter(Boolean);
     return el("div", { class: "card" },
       el("strong", {}, text(p.tool)), " ", status,

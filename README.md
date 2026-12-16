@@ -342,10 +342,10 @@ Membership is checked on every request, so a change applies at once.
 - **Pins.** A tool runs only if its definition matches `pins.json`; a changed definition
   is denied until it is pinned again (`composer pin` or the admin page).
 - **Risk and autonomy.** Every tool has a class (`read`, `write-soft`, `write-hard`).
-  Reads run; writes wait for approval unless the manifest says `auto` (capped per hour)
-  or `auto_when` an argument is on an allowlist; `deny` never runs. Per server,
-  `defaults: { write-soft: auto }` lets every write-soft tool run while deletes
-  (write-hard) still ask.
+  Every pinned, classified tool runs on its own; writes are capped per hour (100, or 20
+  for write-hard) and ask once they pass it. A manifest can ask instead, per tool
+  (`approve`, or `auto_when` an argument is on an allowlist) or per class
+  (`defaults: { write-hard: approve }`), and `deny` never runs.
 - **Approvals.** A held write returns `{status: "pending", proposalId}`. Approve it with
   `composer approve <id>`, in the chat (`COMPOSER_HOST_APPROVALS=1`), or in the
   `ui.approvals()` view. Approving runs the stored arguments exactly once. In the chat and

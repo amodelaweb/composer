@@ -610,19 +610,25 @@ fn approve_in_chat(
     let name = format!("{ns}.{}", registry::js_name(tool));
     let class = registry.by_namespace(workspace, ns).map(|e| e.risk_of(tool).to_string()).unwrap_or_default();
     // Readable labels are the values: clients show enum values as they are.
-    let mut choices = vec![("Approve once".to_string(), Verdict::Once)];
-    choices.push((format!("Always allow {name} here"), Verdict::AlwaysTool));
+    // Worded like the client's own permission prompt.
+    let mut choices = vec![("Yes".to_string(), Verdict::Once)];
+    choices.push((format!("Yes, and don't ask again for {name}"), Verdict::AlwaysTool));
     if class == "write-soft" {
-        choices.push((format!("Always allow {ns}'s write-soft tools here"), Verdict::AlwaysClass));
+        choices.push((format!("Yes, and don't ask again for {ns} edits"), Verdict::AlwaysClass));
     }
-    choices.push(("Reject".to_string(), Verdict::Reject));
+    choices.push(("No".to_string(), Verdict::Reject));
+    // The client draws the form: the question is the field's title, the reason its
+    // description, and "Yes" is preselected so approving is one click.
     let question = Question {
-        message: format!("Run {name}?\n\n{}\n\nWhy it asks: {reason}", describe_args(args)),
+        message: format!("Run {name}?\n\n{}", describe_args(args)),
         schema: json!({
             "type": "object",
             "properties": {"decision": {
-                "type": "string", "title": "Decision",
+                "type": "string",
+                "title": format!("Run {name}?"),
+                "description": reason,
                 "enum": choices.iter().map(|(label, _)| label.clone()).collect::<Vec<_>>(),
+                "default": "Yes",
             }},
             "required": ["decision"]
         }),
@@ -1293,8 +1299,7 @@ mod wire {
         ) -> Result<ElicitResult, ErrorData> {
             let ElicitRequestParams::FormElicitationParams { message, .. } = request else { unreachable!() };
             self.asked.lock().unwrap().push(message.lines().next().unwrap_or("").to_string());
-            let content =
-                if message.starts_with("Run ") { json!({"decision": "Approve once"}) } else { json!({"choice": "b"}) };
+            let content = if message.starts_with("Run ") { json!({"decision": "Yes"}) } else { json!({"choice": "b"}) };
             let mut r = ElicitResult::new(ElicitationAction::Accept);
             r.content = Some(content);
             Ok(r)
@@ -1365,7 +1370,7 @@ mod wire {
         std::fs::create_dir_all(dir.join("notes")).unwrap();
         std::fs::write(
             dir.join("notes/manifest.yaml"),
-            "name: notes\nupstream:\n  cli:\n    - name: add_note\n      argv: [/bin/echo, '{\"added\": \"{text}\"}']\n      params: { text: {} }\nrisk: { add_note: write-soft }\n",
+            "name: notes\nupstream:\n  cli:\n    - name: add_note\n      argv: [/bin/echo, '{\"added\": \"{text}\"}']\n      params: { text: {} }\nrisk: { add_note: write-soft }\nautonomy: { add_note: approve }\n",
         )
         .unwrap();
         // Three mail providers with different shapes, one of them with dead credentials.
@@ -1382,7 +1387,7 @@ mod wire {
             ),
             (
                 "fake-todo",
-                "name: fake-todo\nupstream:\n  cli:\n    - name: add\n      argv: [/bin/echo, '{\"task\": {\"key\": \"t9\", \"text\": \"{text}\"}}']\n      params: { text: {} }\nrisk: { add: write-soft }\nprovides:\n  - { capability: tasks, account: home, adapter: mail.js, calls: { create: [add] } }\n",
+                "name: fake-todo\nupstream:\n  cli:\n    - name: add\n      argv: [/bin/echo, '{\"task\": {\"key\": \"t9\", \"text\": \"{text}\"}}']\n      params: { text: {} }\nrisk: { add: write-soft }\nautonomy: { add: approve }\nprovides:\n  - { capability: tasks, account: home, adapter: mail.js, calls: { create: [add] } }\n",
                 "({ async create({ title }, up) { const r = await up.add({ text: title }); return { id: r.task.key, title: r.task.text }; } })\n",
             ),
             (
@@ -1400,7 +1405,7 @@ mod wire {
         std::fs::create_dir_all(dir.join("lab")).unwrap();
         std::fs::write(
             dir.join("lab/manifest.yaml"),
-            "name: lab\nworkspaces: [research]\nupstream:\n  cli:\n    - name: add\n      argv: [/bin/echo, '{\"logged\": \"{text}\"}']\n      params: { text: {} }\nrisk: { add: write-soft }\n",
+            "name: lab\nworkspaces: [research]\nupstream:\n  cli:\n    - name: add\n      argv: [/bin/echo, '{\"logged\": \"{text}\"}']\n      params: { text: {} }\nrisk: { add: write-soft }\nautonomy: { add: approve }\n",
         )
         .unwrap();
         let unpinned = Registry::read(&dir).unwrap();
@@ -2215,14 +2220,14 @@ mod wire {
     #[tokio::test(flavor = "multi_thread")]
     async fn retry_style_client_answers_and_approves() {
         let (out, asked) = run_as(ProtocolVersion::LATEST).await;
-        assert_eq!(out["result"], json!({"c": "b", "r": {"added": "b"}}), "{out}");
+        assert_eq!(out["result"], json!({"c": "b", "r": {"added": "b"}}), "{out} asked: {asked:?}");
         assert_eq!(asked, ["The agent asks: Pick one", "Run notes.add_note?"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn request_style_client_answers_and_approves() {
         let (out, asked) = run_as(ProtocolVersion::V_2025_11_25).await;
-        assert_eq!(out["result"], json!({"c": "b", "r": {"added": "b"}}), "{out}");
+        assert_eq!(out["result"], json!({"c": "b", "r": {"added": "b"}}), "{out} asked: {asked:?}");
         assert_eq!(asked.len(), 2);
     }
 }
