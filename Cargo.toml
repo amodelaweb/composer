@@ -4,13 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace]
-members = ["crates/composer-sdk", "crates/composer-extensions"]
+members = ["crates/composer-sdk", "crates/composer-extensions", "crates/composer-plugin-host"]
 exclude = ["adapters/browser"]
 
 [dependencies]
 anyhow = "1.0.105"
 async-graphql = "7"
 composer-extensions = { path = "crates/composer-extensions" }
+composer-plugin-host = { path = "crates/composer-plugin-host" }
 composer-sdk = { path = "crates/composer-sdk" }
 axum = "0.8.9"
 base64 = "0.22"

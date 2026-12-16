@@ -263,6 +263,7 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_WORKSPACE` | `default` | the workspace CLI commands act in |
 | `COMPOSER_ADAPTER_<NAME>` | none | URL of a sign-in adapter, e.g. `COMPOSER_ADAPTER_BROWSER=http://127.0.0.1:8790` |
 | `COMPOSER_HOMES` | `homes` | where upstreams with `files:` get their private homes |
+| `COMPOSER_EXTENSIONS` | `$COMPOSER_PLUGINS/extensions` | extension programs to start (`<name>.yaml`) |
 | `COMPOSER_SCRIPTS` | `$COMPOSER_PLUGINS/scripts` | script files in git |
 | `COMPOSER_RUN_LOG` | `runs.jsonl` | an older run log, read once by `composer import` |
 
@@ -404,19 +405,46 @@ Membership is checked on every request, so a change applies at once.
 estimated tokens, and `saveAsScript`: snippets sent three or more times, ranked by the
 tokens they cost. The log keeps sizes and hashes, never code or results.
 
+## Extensions
+
+An extension adds a protocol without rebuilding Composer, written in any language with gRPC.
+Composer starts each program listed in `extensions/<name>.yaml`:
+
+```yaml
+name: echo
+command: ./composer-echo   # relative to this file, or a full path
+args: []
+```
+
+The program listens on the Unix socket in `COMPOSER_PLUGIN_SOCKET` and serves
+`composer.plugins.v1` (`proto/composer/plugins/v1/plugin.proto`): a handshake naming its drivers
+and the `upstream:` key each serves, then `Connect`, `Invoke` and `Close`. A plugin manifest then
+uses that key like a built-in one (`upstream: { echo: { greeting: hello } }`). Its tools get
+pins, risk classes, argument checks, approvals and the run log like any other. Composer restarts
+an extension that exits, and connections reopen on their next call.
+
+An extension runs as Composer's user with an empty environment (PATH, HOME, TMPDIR and its
+socket). It sees only the configuration and token of the plugins that use it, never the secret
+store. Install only extensions you trust. The Go module `sdk/go` holds the generated API, and
+`examples/extensions/go/echo` is a complete extension.
+
 ## Layout
 
 Protocols live outside the core. `composer-sdk` holds the ports an extension implements
 (`Driver`, `Session`, `Files`, `Asker`, `Detected`). `composer-extensions` holds the built-in
 drivers and depends on the SDK alone. The core in `src/` picks the driver that accepts an
 `upstream:` section and wraps every call with authorization, validation, approvals and the run
-log. To add a protocol, implement `composer_sdk::Driver` and list it in
-`src/registry/drivers.rs`.
+log. To add a protocol, write an extension (any language), or implement
+`composer_sdk::Driver` in Rust and list it in `src/registry/drivers.rs`.
 
 ```
 crates/
   composer-sdk/         extension ports: drivers, sessions, files, questions, detection, OAuth discovery
   composer-extensions/  built-in drivers: MCP (stdio, Streamable HTTP, SSE), OpenAPI, CLI; detection probes
+  composer-plugin-host/ starts extensions and offers their drivers over composer.plugins.v1
+proto/                  the extension API
+sdk/go/                 the extension API for Go
+examples/extensions/    a Go extension
 src/
   server/        MCP tools (search, execute, connect), the GraphQL catalog, views
   admin.rs       admin page: detect, add, review and remove servers; secrets; sign-in

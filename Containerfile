@@ -9,6 +9,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src src
 COPY crates crates
+COPY proto proto
 COPY official official
 RUN cargo build --release --locked
 

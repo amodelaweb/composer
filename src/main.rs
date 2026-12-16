@@ -136,6 +136,14 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     }
     secrets::install(secrets.clone());
     let store_for_issuer = store.clone();
+    // Extensions first: plugins may use their drivers.
+    let extensions =
+        std::env::var("COMPOSER_EXTENSIONS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("extensions"));
+    let (drivers, problems) = composer_plugin_host::start_all(&extensions).await;
+    for p in problems {
+        tracing::error!("extension {p}");
+    }
+    registry::drivers::add(drivers);
     let mut registry = registry::Registry::read(plugins)?.with_store(store.clone())?.connect_all().await;
     // Pending proposals live in the store, so a restart does not lose them.
     registry.approvals = policy::approvals::Approvals::with_store(store.clone()).map_err(anyhow::Error::msg)?;
