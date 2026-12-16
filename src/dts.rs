@@ -35,6 +35,8 @@ declare const judge: {
 declare const events: {
   emit(args: { name: string; data: Record<string, unknown>; id?: string }): Promise<{ emitted: boolean }>;
 };
+/** Waits `ms` milliseconds (at most 60 s at a time, 120 s per run), e.g. for a message to arrive. `setTimeout` works too. */
+declare function sleep(ms: number): Promise<void>;
 declare const ui: {
   ask(message: string): Promise<string | null>;
   confirm(message: string): Promise<boolean>;
