@@ -140,18 +140,61 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/servers/{name}/sign-in", post(sign_in_again))
         .route("/admin/api/servers/{name}/signin-link", post(signin_link))
         .route("/admin/api/signin/{id}", get(signin_status))
-        // The adapter's view: what the human signs in through, behind this page's sign-in.
-        .route(
-            "/admin/signin/{id}",
-            get(|Path(id): Path<String>| async move { Redirect::to(&format!("/admin/signin/{id}/")) }),
-        )
-        .route("/admin/signin/{id}/", axum::routing::any(signin_view))
-        .route("/admin/signin/{id}/{*rest}", axum::routing::any(signin_view))
         .route("/admin/api/secrets", get(list_secrets))
         .route("/admin/api/secrets/{name}", put(set_secret).delete(delete_secret))
         .route("/admin/api/logout", post(logout))
         .layer(middleware::from_fn_with_state(admin.clone(), guard))
+        // The adapter's view: what the human signs in through, behind this page's sign-in.
+        .merge(
+            Router::new()
+                .route(
+                    "/admin/signin/{id}",
+                    get(|Path(id): Path<String>| async move { Redirect::to(&format!("/admin/signin/{id}/")) }),
+                )
+                .route("/admin/signin/{id}/", axum::routing::any(signin_view))
+                .route("/admin/signin/{id}/{*rest}", axum::routing::any(signin_view))
+                .layer(middleware::from_fn_with_state(admin.clone(), view_guard)),
+        )
         .with_state(admin)
+}
+
+/// Needs `approve`, like `guard`. The view opens in its own tab and loads its frames as
+/// images, so it cannot send the page's header: the session cookie alone is enough here
+/// (SameSite=Lax keeps it off other sites' requests), or a bearer token. A browser that is not
+/// signed in goes through the admin sign-in and comes back to a button that starts a new
+/// sign-in for the same server.
+async fn view_guard(State(a): Adm, mut req: Request, next: Next) -> Response {
+    let bearer = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    let principal = match (a.session(req.headers()), bearer) {
+        (Some(p), _) => Ok(p),
+        (None, Some(v)) => match v.strip_prefix("Bearer ") {
+            Some(t) => a.auth.authenticate(t.trim()).await,
+            None => Err("not a bearer token".into()),
+        },
+        (None, None) if req.method() == axum::http::Method::GET && a.auth.login().is_some() => {
+            let id = req.uri().path().trim_start_matches("/admin/signin/").split('/').next().unwrap_or_default();
+            let mut to = reqwest::Url::parse("http://composer/admin/login").expect("static URL");
+            if let Some(s) = a.signins.get(id) {
+                to.query_pairs_mut().append_pair("next", &format!("signin={}", s.plugin));
+            }
+            let to = to.query().map_or_else(|| to.path().to_string(), |q| format!("{}?{q}", to.path()));
+            return Redirect::to(&to).into_response();
+        }
+        (None, None) => Err("sign in first".into()),
+    };
+    let mut res = match principal {
+        Ok(p) if p.can("approve") => {
+            req.extensions_mut().insert(p);
+            next.run(req).await
+        }
+        Ok(p) => fail(StatusCode::FORBIDDEN, format!("{} lacks scope approve", p.name)).into_response(),
+        Err(e) => fail(StatusCode::UNAUTHORIZED, e).into_response(),
+    };
+    // Another site may not frame it to steer the clicks.
+    let h = res.headers_mut();
+    h.insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    h.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static("frame-ancestors 'none'"));
+    res
 }
 
 /// The page, its sign-in, and the OAuth redirect target.
@@ -884,15 +927,22 @@ mod tests {
             call(reqwest::Method::POST, format!("{base}/admin/api/servers/site/signin-link"), None).await;
         assert_eq!(status, StatusCode::OK, "{started}");
         assert_eq!(started["link"], "/admin/signin/s9/");
-        let page = reqwest::Client::new()
+        // A tab opened from the admin page: the session cookie and nothing else.
+        let me = crate::auth::Principal {
+            name: "token:admin".into(),
+            groups: Default::default(),
+            workspace: crate::auth::DEFAULT_WORKSPACE.into(),
+            scopes: ["approve".to_string()].into(),
+        };
+        admin.sessions.lock().unwrap().insert("tab-session".into(), (me, std::time::Instant::now()));
+        let res = reqwest::Client::new()
             .get(format!("{base}/admin/signin/s9/"))
-            .bearer_auth(APPROVER)
+            .header(axum::http::header::COOKIE, format!("{}=tab-session", super::COOKIE))
             .send()
             .await
-            .unwrap()
-            .text()
-            .await
             .unwrap();
+        assert_eq!(res.headers()[axum::http::header::X_FRAME_OPTIONS], "DENY");
+        let page = res.text().await.unwrap();
         assert!(page.contains("Log in to the site"), "{page}");
         assert!(!*saw_credentials.lock().unwrap(), "the adapter must not see the admin's credentials");
         // Without the admin's sign-in there is no view.
@@ -1122,6 +1172,9 @@ mod tests {
 
         let browser = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
         let location = |r: &reqwest::Response| r.headers()["location"].to_str().unwrap().to_string();
+        // A sign-in view opened without the admin's session goes through the sign-in first.
+        let r = browser.get(format!("{base}/admin/signin/gone/")).send().await.unwrap();
+        assert_eq!((r.status().as_u16(), location(&r)), (303, "/admin/login".to_string()));
         // Signs in as whoever the IdP says; returns the session cookie, if one was set.
         let sign_in = || async {
             let r = browser.get(format!("{base}/admin")).send().await.unwrap();
