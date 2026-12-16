@@ -3,7 +3,7 @@
 pub mod catalog;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{Arc, Mutex, mpsc as std_mpsc},
     time::{Duration, Instant},
@@ -865,6 +865,28 @@ pub struct ExecuteArgs {
     pub args: Option<Value>,
 }
 
+/// A script to save in the caller's workspace.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SaveScriptArgs {
+    /// A JavaScript identifier, e.g. `debrief_facts`. Run it later with `execute({script})`.
+    pub name: String,
+    /// What it does, for whoever finds it in search.
+    pub description: String,
+    /// A function expression taking one object argument, e.g. `async ({ days }) => { ... }`.
+    pub code: String,
+    /// Its arguments: name → `{type: string|integer|number|boolean, description?, optional?, enum?}`.
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+    /// Upstreams it calls, e.g. `{todoist: {tools: [findTasks]}}`. Left out, it is read from the code.
+    pub uses: Option<BTreeMap<String, Value>>,
+    /// Also list it as its own tool (costs its definition in every request).
+    #[serde(default)]
+    pub tool: bool,
+    /// Overwrite a script of the same name.
+    #[serde(default)]
+    pub replace: bool,
+}
+
 /// Why a server needs a human, if it does.
 fn attention(e: &crate::registry::Entry) -> Option<String> {
     if e.sign_in.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1001,7 +1023,7 @@ impl ServerHandler for Composer {
         // Each caller sees only what it may use.
         tools.retain(|t| match t.name.as_ref() {
             "search" => can("search"),
-            "execute" => can("execute"),
+            "execute" | "save_script" => can("execute"),
             "show" => views && can("execute"),
             "decide_proposal" => views && can("approve"),
             "connect" => can("search") || can("execute") || can("approve"),
@@ -1102,6 +1124,22 @@ impl Composer {
     /// Called by the approvals view only (visibility: app). It is the same approval path as
     /// `composer approve`, so it exists only when chat approvals are switched on.
     #[tool(
+        description = "Save a script in this workspace, so later runs send only its name: `execute({script: name, args})`, or a routine runs it by name. Checked like `composer lint` before it is saved: it must compile, and it may call only the upstreams in `uses` (read from the code when you leave it out). Replacing an existing one needs `replace: true`. Returns {saved, uses, problems}."
+    )]
+    async fn save_script(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(a): Parameters<SaveScriptArgs>,
+    ) -> CallToolResponse {
+        if let Err(e) = require(&ctx, "execute") {
+            return CallToolResponse::Complete(CallToolResult::structured(json!({"saved": false, "problems": [e]})));
+        }
+        let body =
+            self.save(&workspace(&ctx), a).unwrap_or_else(|problems| json!({"saved": false, "problems": problems}));
+        CallToolResponse::Complete(CallToolResult::structured(body))
+    }
+
+    #[tool(
         description = "Decide a pending write from the approvals view: approve once, always (this tool runs without asking in this workspace from now on), always-class (every write-soft tool of its server does), or reject.",
         meta = ui_meta(true)
     )]
@@ -1162,6 +1200,66 @@ impl Composer {
 }
 
 impl Composer {
+    /// Writes script `a` into `workspace`'s folder if it passes lint; the old one stays otherwise.
+    fn save(&self, workspace: &str, a: SaveScriptArgs) -> Result<Value, Vec<String>> {
+        runtime::compiles(&a.code).map_err(|e| vec![format!("code does not compile: {e}")])?;
+        let dir = self.scripts_in(workspace);
+        std::fs::create_dir_all(&dir).map_err(|e| vec![e.to_string()])?;
+        let path = dir.join(format!("{}.yaml", a.name));
+        if a.name.contains(['/', '.', '\\']) {
+            return Err(vec![format!("name {:?} must be a JavaScript identifier", a.name)]);
+        }
+        let previous = std::fs::read_to_string(&path).ok();
+        if previous.is_some() && !a.replace {
+            return Err(vec![format!("script {} exists; pass replace: true to overwrite it", a.name)]);
+        }
+        let (uses, scripts) = match a.uses {
+            Some(u) => (u, vec![]),
+            None => self.uses_of(workspace, &a.code),
+        };
+        let script = json!({
+            "name": a.name, "description": a.description, "params": a.params, "code": a.code,
+            "tool": a.tool, "uses": uses, "scripts": scripts,
+        });
+        let yaml = serde_norway::to_string(&script).map_err(|e| vec![e.to_string()])?;
+        std::fs::write(&path, yaml).map_err(|e| vec![e.to_string()])?;
+        let report = crate::lint::lint(&self.registry, workspace, &dir, std::slice::from_ref(&a.name), false);
+        let (mut errors, mut warnings) = (vec![], vec![]);
+        for (_, problems) in report {
+            for p in problems {
+                if p.level == crate::lint::Level::Error { errors.push(p.message) } else { warnings.push(p.message) }
+            }
+        }
+        if !errors.is_empty() {
+            // Not saved: the folder is left as it was.
+            let _ = match previous {
+                Some(old) => std::fs::write(&path, old),
+                None => std::fs::remove_file(&path),
+            };
+            return Err(errors);
+        }
+        Ok(json!({"saved": true, "name": a.name, "uses": uses, "problems": warnings}))
+    }
+
+    /// The `uses` and `scripts` a script needs, from the calls in its code.
+    fn uses_of(&self, workspace: &str, code: &str) -> (BTreeMap<String, Value>, Vec<String>) {
+        let entries = self.registry.entries_in(workspace);
+        let mut namespaces: Vec<&str> = entries.iter().map(|e| e.namespace.as_str()).collect();
+        namespaces.extend(["events", "judge", "mail", "calendar", "tasks"]);
+        let mut uses: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut scripts = vec![];
+        for (ns, tool) in crate::lint::calls(code, &namespaces) {
+            if ns == "scripts" {
+                scripts.push(tool);
+                continue;
+            }
+            let key = entries.iter().find(|e| e.namespace == ns).map_or(ns, |e| e.name.clone());
+            uses.entry(key).or_default().push(tool);
+        }
+        let uses = uses.into_iter().map(|(k, tools)| (k, json!({"tools": tools}))).collect();
+        (uses, scripts)
+    }
+
     async fn execute_as(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -1573,7 +1671,7 @@ mod wire {
                 plain.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
             names.sort();
             // `shout` opted in with `tool: true`; `count` did not.
-            assert_eq!(names, ["connect", "execute", "search", "shout"], "{protocol:?}");
+            assert_eq!(names, ["connect", "execute", "save_script", "search", "shout"], "{protocol:?}");
 
             let (apps, _) = connect(url, protocol.clone(), true).await;
             let tools = apps.list_all_tools().await.unwrap();
@@ -1749,6 +1847,57 @@ mod wire {
         assert_eq!(out["result"], json!([true, true, false]), "{out}");
         let too_long = execute(&client, "async () => sleep(61000)").await;
         assert_eq!(too_long["error"], "sleep takes at most 60 s at a time");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agents_save_scripts_that_pass_lint_and_run_them_by_name() {
+        let url = server().await;
+        let (client, _) = connect(url, ProtocolVersion::LATEST, false).await;
+        let save = |args: Value| {
+            let client = &client;
+            async move {
+                client
+                    .call_tool(
+                        CallToolRequestParams::new("save_script").with_arguments(args.as_object().unwrap().clone()),
+                    )
+                    .await
+                    .unwrap()
+                    .structured_content
+                    .unwrap()
+            }
+        };
+        let code = "async ({ text }) => (await notes.add_note({ text })).added";
+        let saved =
+            save(json!({"name": "jot", "description": "Adds a note.", "code": code, "params": {"text": {}}})).await;
+        assert_eq!(saved["saved"], true, "{saved}");
+        assert_eq!(saved["uses"], json!({"notes": {"tools": ["add_note"]}}), "read from the code");
+
+        // Runs by name, through the gate like any other call.
+        let res = client
+            .call_tool(
+                CallToolRequestParams::new("execute")
+                    .with_arguments(json!({"script": "jot", "args": {"text": "hi"}}).as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(res["result"], "hi", "{res}");
+
+        // No silent overwrite; a script that calls what it does not declare is refused and the
+        // saved one stays.
+        let again = save(json!({"name": "jot", "description": "x", "code": "async () => 1"})).await;
+        assert!(again["problems"][0].as_str().unwrap().contains("replace: true"), "{again}");
+        let sneaky = save(json!({
+            "name": "jot", "description": "x", "replace": true,
+            "code": "async () => notes.add_note({ text: 'x' })", "uses": {"notes": {"tools": []}},
+        }))
+        .await;
+        assert_eq!(sneaky["saved"], false, "{sneaky}");
+        let broken = save(json!({"name": "oops", "description": "x", "code": "async () => {"})).await;
+        assert!(broken["problems"][0].as_str().unwrap().starts_with("code does not compile"), "{broken}");
+        let still = execute(&client, r#"async () => typeof scripts.jot"#).await;
+        assert_eq!(still["result"], "function");
     }
 
     #[tokio::test(flavor = "multi_thread")]
