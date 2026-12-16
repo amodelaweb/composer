@@ -8,7 +8,6 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_OUTPUT: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,7 +123,13 @@ pub fn argv(cmd: &CliCommand, args: &Value) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-pub async fn run(cmd: &CliCommand, args: &Value, env: &[(String, std::ffi::OsString)]) -> Result<Value, String> {
+/// Runs `cmd` with `args`; it is killed after `timeout` (the upstream's `timeout`).
+pub async fn run(
+    cmd: &CliCommand,
+    args: &Value,
+    env: &[(String, std::ffi::OsString)],
+    timeout: Duration,
+) -> Result<Value, String> {
     let argv = argv(cmd, args)?;
     let (program, rest) = argv.split_first().ok_or_else(|| format!("{}: empty argv", cmd.name))?;
     let mut child = tokio::process::Command::new(program)
@@ -145,9 +150,9 @@ pub async fn run(cmd: &CliCommand, args: &Value, env: &[(String, std::ffi::OsStr
         r1.and(r2)?;
         Ok::<_, std::io::Error>((o, e, child.wait().await?))
     };
-    let (stdout, stderr, status) = tokio::time::timeout(TIMEOUT, collect)
+    let (stdout, stderr, status) = tokio::time::timeout(timeout, collect)
         .await
-        .map_err(|_| format!("{}: timed out after {TIMEOUT:?}", cmd.name))?
+        .map_err(|_| format!("{}: timed out after {}s", cmd.name, timeout.as_secs()))?
         .map_err(|e| format!("{}: {e}", cmd.name))?;
     if stdout.len() > MAX_OUTPUT {
         return Err(format!("{}: output exceeds {MAX_OUTPUT} bytes", cmd.name));
@@ -196,7 +201,7 @@ impl composer_sdk::Driver for Cli {
             let commands = commands_of(config)?;
             let tools = tools(&commands);
             Ok(composer_sdk::Connected {
-                session: Box::new(CliSession { commands, env: setup.env }),
+                session: Box::new(CliSession { commands, env: setup.env, timeout: setup.call_timeout }),
                 tools,
                 version: None,
             })
@@ -212,6 +217,7 @@ impl composer_sdk::Driver for Cli {
 struct CliSession {
     commands: Vec<CliCommand>,
     env: composer_sdk::ChildEnv,
+    timeout: Duration,
 }
 
 impl composer_sdk::Session for CliSession {
@@ -224,7 +230,7 @@ impl composer_sdk::Session for CliSession {
             let Some(cmd) = self.commands.iter().find(|c| c.name == tool) else {
                 return Err(composer_sdk::Failure::Upstream(format!("{tool} does not exist")));
             };
-            run(cmd, &args, &(self.env)()).await.map_err(composer_sdk::Failure::Upstream)
+            run(cmd, &args, &(self.env)(), self.timeout).await.map_err(composer_sdk::Failure::Upstream)
         })
     }
 }
@@ -232,6 +238,8 @@ impl composer_sdk::Session for CliSession {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    use std::time::Duration;
 
     use super::{CliCommand, argv, run, tools};
 
@@ -287,9 +295,13 @@ params:
             serde_norway::from_str("name: echo\nargv: [/bin/echo, '{\"said\": \"{word}\"}']\nparams: { word: {} }")
                 .unwrap();
         let path = std::env::var_os("PATH").unwrap();
-        let out = run(&c, &json!({"word": "$(id)"}), &[("PATH".into(), path)]).await.unwrap();
+        let second = Duration::from_secs(1);
+        let out = run(&c, &json!({"word": "$(id)"}), &[("PATH".into(), path)], second).await.unwrap();
         assert_eq!(out, json!({"said": "$(id)"}));
         let fail: CliCommand = serde_norway::from_str("name: f\nargv: [/bin/sh, -c, 'echo nope >&2; exit 3']").unwrap();
-        assert!(run(&fail, &json!({}), &[]).await.unwrap_err().contains("nope"));
+        assert!(run(&fail, &json!({}), &[], second).await.unwrap_err().contains("nope"));
+        // The upstream's `timeout` bounds each run.
+        let slow: CliCommand = serde_norway::from_str("name: slow\nargv: [/bin/sleep, '5']").unwrap();
+        assert_eq!(run(&slow, &json!({}), &[], second).await.unwrap_err(), "slow: timed out after 1s");
     }
 }
