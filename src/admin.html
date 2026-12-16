@@ -4,139 +4,272 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Composer admin</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Roboto+Mono:wght@300;400;500&display=swap" rel="stylesheet">
 <style>
-  :root { color-scheme: light dark; --line: #8884; --muted: #888; --accent: #2f6fde; --bad: #c33; --ok: #2a8a4a; }
+  :root { --pino: #004E52; --pino-dark: #003A3D; --ciruela: #680039; --negro: #252C30; --agua: #C5FFF7; --rosa: #F7DFEB;
+    --g1: #F2F2F2; --g2: #E6E6E6; --g3: #CCCCCC; --muted: #5C6367; }
   * { box-sizing: border-box; }
-  body { font: 15px/1.45 system-ui, sans-serif; margin: 0 auto; max-width: 960px; padding: 1.5rem; }
-  h1 { font-size: 1.4rem; margin: 0 0 1rem; }
-  h2 { font-size: 1.1rem; margin: 2rem 0 .6rem; }
-  section { border: 1px solid var(--line); border-radius: 10px; padding: 1rem 1.2rem; margin-bottom: 1rem; }
-  input, select, button, textarea { font: inherit; padding: .45rem .6rem; border-radius: 6px; border: 1px solid var(--line); }
-  input, textarea { background: transparent; color: inherit; }
-  button { cursor: pointer; background: transparent; color: inherit; }
-  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
-  button:disabled { opacity: .5; cursor: default; }
-  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin: .4rem 0; }
-  .grow { flex: 1; min-width: 14rem; }
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: .45rem .4rem; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { font-weight: 600; font-size: .85rem; color: var(--muted); }
-  .muted { color: var(--muted); font-size: .9rem; }
-  .tag { display: inline-block; font-size: .8rem; padding: .05rem .45rem; border-radius: 99px; border: 1px solid var(--line); margin-right: .25rem; }
-  .bad { color: var(--bad); } .ok { color: var(--ok); }
-  .err { color: var(--bad); white-space: pre-wrap; margin: .4rem 0; }
-  label { font-size: .85rem; color: var(--muted); display: block; margin-top: .6rem; }
-  code { font-size: .85rem; }
+  body { margin: 0; font: 14px/1.5 "Roboto Mono", ui-monospace, Menlo, monospace; color: var(--negro); background: #fff; }
+  a { color: var(--pino); } a:hover { color: var(--ciruela); }
+  button, input, select, textarea { font: inherit; font-size: 13px; color: var(--negro); }
+  input, select, textarea { min-height: 34px; padding: 0 10px; border: 1px solid var(--g3); border-radius: 8px; background: #fff; }
+  textarea { padding: 8px 10px; resize: vertical; }
+  button { min-height: 34px; padding: 0 14px; border: 1px solid var(--g3); border-radius: 8px; background: #fff; cursor: pointer; }
+  button:hover { background: var(--g1); } button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--pino); border-color: var(--pino); color: #fff; } button.primary:hover { background: var(--pino-dark); }
+  button.danger { color: var(--ciruela); }
+  :focus-visible { outline: 2px solid var(--pino); outline-offset: 1px; }
   [hidden] { display: none !important; }
+  .layout { display: flex; flex-wrap: wrap; min-height: 100vh; }
+  nav.side { flex: 1 1 220px; max-width: 240px; background: var(--g1); border-right: 1px solid var(--g2); padding: 16px 12px; display: flex; flex-direction: column; gap: 18px; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 4px 10px; }
+  .brand .mark { width: 28px; height: 28px; border-radius: 7px; background: var(--pino); color: var(--agua); display: flex; align-items: center; justify-content: center; font-weight: 500; }
+  .group { display: flex; flex-direction: column; gap: 2px; }
+  .group-title { font-size: 11px; font-weight: 500; color: var(--muted); padding: 0 10px 4px; }
+  .nav { display: flex; align-items: center; min-height: 36px; padding: 0 10px; border-radius: 8px; text-decoration: none; color: var(--negro); }
+  .nav:hover { background: var(--g2); color: var(--negro); }
+  .nav[aria-current="page"] { background: var(--pino); color: #fff; font-weight: 500; }
+  .nav .count { margin-left: auto; font-size: 12px; color: var(--muted); } .nav[aria-current="page"] .count { color: var(--agua); }
+  .side-foot { margin-top: auto; padding: 10px; border-radius: 10px; background: #fff; border: 1px solid var(--g2); font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
+  main { flex: 999 1 640px; min-width: 0; padding: 32px 40px 64px; }
+  .page { max-width: 1120px; display: flex; flex-direction: column; gap: 22px; }
+  .head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .head > div { flex: 1 1 320px; display: flex; flex-direction: column; gap: 6px; }
+  h1 { margin: 0; font-size: 28px; font-weight: 500; color: var(--pino); }
+  h2 { margin: 0; font-size: 16px; font-weight: 500; }
+  p { margin: 0; }
+  .lead { font-size: 14px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .err { color: var(--ciruela); white-space: pre-wrap; font-size: 13px; }
+  .err:empty { display: none; }
+  .tag { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 12px; background: var(--agua); color: var(--pino); white-space: nowrap; }
+  .tag.gray { background: var(--g1); color: var(--negro); } .tag.rosa { background: var(--rosa); color: var(--ciruela); } .tag.mid { background: var(--g2); color: var(--pino); }
+  .tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chips button[aria-pressed="true"] { background: var(--pino); border-color: var(--pino); color: #fff; }
+  .box { border: 1px solid var(--g3); border-radius: 10px; overflow: hidden; }
+  .box > h2 { padding: 12px 16px; background: var(--g1); }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .grow { flex: 1 1 240px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-weight: 500; font-size: 12px; padding: 10px 16px; background: var(--negro); color: #fff; }
+  td { padding: 10px 16px; border-top: 1px solid var(--g2); vertical-align: top; }
+  tbody tr:nth-child(even) > td { background: var(--g1); }
+  .sub th { background: var(--g1); color: var(--muted); padding: 8px 10px; }
+  .sub td { padding: 6px 10px; background: #fff !important; }
+  .scroll { overflow-x: auto; }
+  .list { border: 1px solid var(--g3); border-radius: 10px; overflow: hidden; }
+  .list-head, .item > button.line { display: grid; align-items: center; gap: 14px; width: 100%; padding: 10px 16px; border: 0; border-radius: 0; text-align: left; }
+  .list-head { background: var(--negro); color: #fff; font-size: 12px; font-weight: 500; min-height: 38px; }
+  .item { border-top: 1px solid var(--g2); }
+  .item:nth-child(odd) > button.line { background: var(--g1); }
+  .item.open > button.line, .item.open > .detail { background: var(--g2); }
+  .item > button.line { min-height: 60px; font-size: 14px; background: #fff; }
+  .item > button.line:hover { filter: brightness(.97); }
+  .detail { padding: 6px 16px 20px 50px; display: flex; flex-direction: column; gap: 16px; }
+  .detail .card { background: #fff; border: 1px solid var(--g2); border-radius: 8px; overflow-x: auto; }
+  .name { font-weight: 500; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 4px; background: var(--pino); flex: none; } .dot.bad { background: var(--ciruela); }
+  .chev { color: var(--pino); font-weight: 500; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); border: 1px solid var(--g3); border-radius: 10px; overflow: hidden; }
+  .stat { padding: 16px 18px; display: flex; flex-direction: column; gap: 6px; border-right: 1px solid var(--g2); }
+  .stat:first-child { background: var(--agua); }
+  .stat b { font-size: 26px; font-weight: 300; color: var(--pino); }
+  .bars { display: flex; align-items: flex-end; gap: 6px; height: 140px; border-bottom: 1px solid var(--g3); }
+  .bar { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; }
+  .bar i { display: block; background: var(--pino); } .bar i.fail { background: var(--ciruela); border-radius: 3px 3px 0 0; }
+  .editor { border-radius: 10px; overflow: hidden; background: var(--negro); color: #fff; }
+  .editor-bar { display: flex; align-items: center; gap: 8px; padding: 0 12px; min-height: 38px; background: #1C2124; font-size: 12px; }
+  .editor-bar .tab { padding: 6px 10px; border-radius: 6px; background: var(--negro); }
+  .editor-bar button { min-height: 28px; padding: 0 10px; border-color: #5C6367; background: transparent; color: #fff; font-size: 12px; }
+  .editor-body { display: flex; font-size: 13px; line-height: 1.75; overflow-x: auto; }
+  .gutter { padding: 14px 12px 14px 16px; text-align: right; color: #8A9195; user-select: none; border-right: 1px solid #3A4247; white-space: pre; }
+  .editor code { display: block; padding: 14px 16px; white-space: pre; font-family: inherit; flex: 1; }
+  .tk-kw { color: var(--agua); } .tk-str { color: var(--rosa); } .tk-com { color: var(--g3); font-style: italic; } .tk-num { color: #F7DFEB; } .tk-fn { font-weight: 500; }
+  pre.feed { margin: 0; padding: 14px 16px; border-radius: 10px; background: var(--negro); color: #fff; font-family: inherit; font-size: 12.5px; line-height: 1.8; white-space: pre-wrap; overflow-x: auto; }
+  .banner { padding: 12px 16px; border-radius: 10px; background: var(--agua); color: var(--pino); display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .panel { padding: 16px; border: 1px solid var(--g3); border-radius: 10px; display: flex; flex-direction: column; gap: 12px; }
+  label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  details summary { cursor: pointer; }
 </style>
 </head>
 <body>
-<div class="row" style="justify-content:space-between"><h1>Composer</h1><button id="logout" hidden>Sign out</button></div>
-
-<section id="gate" hidden>
-  <p>Paste a token with the <code>approve</code> scope. It stays in this tab only.</p>
-  <div class="row"><input id="token" class="grow" type="password" autocomplete="off" placeholder="Bearer token"><button class="primary" id="unlock">Unlock</button></div>
+<section id="gate" hidden style="max-width: 560px; margin: 10vh auto; padding: 24px; border: 1px solid var(--g3); border-radius: 12px; display: flex; flex-direction: column; gap: 12px">
+  <h1>Composer</h1>
+  <p class="lead">Paste a token with the <code>approve</code> scope. It stays in this tab only.</p>
+  <div class="row"><input id="token" class="grow" type="password" autocomplete="off" placeholder="Bearer token" aria-label="Token"><button class="primary" id="unlock">Unlock</button></div>
   <div class="err" id="gate-err"></div>
 </section>
 
-<div id="app" hidden>
-  <section id="banner" hidden>
-    <p id="banner-text"></p>
-    <div class="row"><button class="primary" id="banner-go"></button></div>
-  </section>
-  <section>
-    <h2 style="margin-top:0">Add a server</h2>
-    <p class="muted">A URL (MCP over HTTP or SSE, or an API with an OpenAPI document) or a command such as <code>npx -y @scope/server</code>.</p>
-    <div class="row"><input id="input" class="grow" placeholder="https://… or npx -y …"><button class="primary" id="detect">Detect</button></div>
-    <div class="err" id="add-err"></div>
-    <div id="found" hidden>
-      <p><span class="tag" id="found-kind"></span> <span id="found-detail"></span></p>
-      <label for="name">Name</label>
-      <input id="name" placeholder="e.g. linear">
-      <div id="token-box" hidden>
-        <label for="key">API key or token</label>
-        <input id="key" class="grow" type="password" autocomplete="off" style="width:100%">
-      </div>
-      <div id="env-box" hidden>
-        <label>Environment variables (stored encrypted)</label>
-        <div id="env-rows"></div>
-        <button id="env-add">Add variable</button>
-      </div>
-      <div id="oauth-box" hidden>
-        <p class="muted">Signs in with OAuth at <span id="oauth-as"></span>. A new tab opens; come back here after.</p>
-        <label for="oauth-scopes">Scopes (space-separated; ask only for what agents need)</label>
-        <input id="oauth-scopes">
-        <details id="client-box"><summary class="muted" id="client-why">Use your own client (when the server has no dynamic registration)</summary>
-          <div id="google-steps" hidden class="muted">
-            <p>Google needs a client of yours: in Google Cloud, enable the Gmail API and the Gmail MCP API
-            (or the API of this server), then create an OAuth client of type <b>Web application</b> with
-            <b>Use this client for an AI-powered agent</b> selected and the redirect URI below
-            (<a href="https://console.cloud.google.com/auth/clients/create" target="_blank" rel="noopener">create a client</a>).</p>
-          </div>
-          <div class="row"><input id="client-id" placeholder="Client id"><input id="client-secret" type="password" placeholder="Client secret (optional)"></div>
-          <p class="muted">Redirect URI: <code id="redirect"></code></p>
-        </details>
-      </div>
-      <div class="row" style="margin-top:1rem"><button class="primary" id="add">Add server</button><label style="margin:0"><input type="checkbox" id="replace"> replace existing</label></div>
+<div id="app" class="layout" hidden>
+  <nav class="side" aria-label="Composer">
+    <div class="brand"><div class="mark" aria-hidden="true">C</div><div><div style="font-weight:500">Composer</div><div class="muted" id="host"></div></div></div>
+    <label class="field" style="padding: 0 10px">Workspace<input id="ws" value="default" aria-label="Workspace"></label>
+    <div class="group"><div class="group-title">Activity</div>
+      <a class="nav" href="#/overview">Overview</a>
+      <a class="nav" href="#/executions">Executions</a>
+      <a class="nav" href="#/pipelines">Pipelines</a>
+      <a class="nav" href="#/events">Events</a>
+      <a class="nav" href="#/clients">Clients</a>
     </div>
-  </section>
+    <div class="group"><div class="group-title">Manage</div>
+      <a class="nav" href="#/servers">Servers<span class="count" id="count-servers"></span></a>
+      <a class="nav" href="#/scripts">Scripts<span class="count" id="count-scripts"></span></a>
+      <a class="nav" href="#/tags">Tags</a>
+      <a class="nav" href="#/network">Network</a>
+      <a class="nav" href="#/secrets">Secrets<span class="count" id="count-secrets"></span></a>
+    </div>
+    <div class="side-foot"><div class="name"><span class="dot"></span>Plugins jailed</div><button id="logout" hidden>Sign out</button></div>
+  </nav>
 
-  <section id="review" hidden>
-    <h2 style="margin-top:0">Review <span id="review-name"></span></h2>
-    <p class="muted">Agents can only call pinned tools with a risk class. <b>read</b> runs freely, <b>write-soft</b> runs within limits, <b>write-hard</b> waits for approval.</p>
-    <table><thead><tr><th>Tool</th><th>Risk</th><th>Pin</th><th>Tags</th></tr></thead><tbody id="review-rows"></tbody></table>
-    <div class="row" style="margin-top:.8rem"><button class="primary" id="pin">Save and pin</button><button id="review-close">Close</button></div>
-    <div class="err" id="review-err"></div>
-    <h3>Tags</h3>
-    <p class="muted">Agents find tools by tag. Tags for the whole server apply to every tool; a tool's own field adds to them. Lower-case words, separated by commas. <span id="retag-note"></span></p>
-    <div class="row"><label class="muted" for="server-tags">Whole server</label><input id="server-tags" class="grow" placeholder="finance, shared-expenses"></div>
-    <div class="row"><button class="primary" id="save-tags">Save tags</button><button id="reset-tags">Back to the manifest's</button></div>
-    <div class="err" id="tags-err"></div>
-    <div id="review-net"></div>
-  </section>
+  <main>
+    <div id="banner" class="banner" hidden style="max-width:1120px;margin-bottom:16px"><span id="banner-text" class="grow"></span><button class="primary" id="banner-go"></button></div>
 
-  <section>
-    <h2 style="margin-top:0">Servers</h2>
-    <table><thead><tr><th>Name</th><th>Kind</th><th>Status</th><th></th></tr></thead><tbody id="servers"></tbody></table>
-  </section>
+    <!-- Overview -->
+    <div class="page" data-view="overview" hidden>
+      <div class="head"><div><h1>Overview</h1><p class="lead">What agents ran, and what is waiting on you.</p></div>
+        <label class="field">Period<select id="ov-days"><option value="1">24 hours</option><option value="7">7 days</option><option value="30">30 days</option></select></label></div>
+      <div class="stats" id="ov-stats"></div>
+      <section class="panel"><div class="row"><h2>Runs per hour</h2><span class="muted">last 24 hours · ok and failed</span></div>
+        <div class="bars" id="ov-bars" role="img" aria-label="Runs per hour"></div>
+        <div class="row muted" style="justify-content:space-between"><span>24 h ago</span><span>now</span></div></section>
+      <div class="row" style="align-items:flex-start;gap:20px">
+        <section class="box grow" style="flex:1 1 420px"><h2>Busiest tools</h2><div class="scroll"><table><thead><tr><th>Tool</th><th>Calls</th><th>Errors</th><th>p50</th></tr></thead><tbody id="ov-tools"></tbody></table></div></section>
+        <section class="box" style="flex:1 1 320px"><h2>Waiting on you</h2><table><tbody id="ov-wait"></tbody></table></section>
+      </div>
+      <div class="err" id="ov-err"></div>
+    </div>
 
-  <section>
-    <h2 style="margin-top:0">Scripts</h2>
-    <p class="muted">Saved scripts: what they take and return, and the tags agents find them by.</p>
-    <div class="row"><label class="muted" for="script-ws">Workspace</label><input id="script-ws" value="default" style="width:10rem"><button id="script-load">Show</button></div>
-    <table><thead><tr><th>Script</th><th>Signature</th><th>Tags</th><th></th></tr></thead><tbody id="scripts"></tbody></table>
-    <div class="err" id="script-err"></div>
-  </section>
+    <!-- Executions -->
+    <div class="page" data-view="executions" hidden>
+      <div class="head"><div><h1>Executions</h1><p class="lead">Every run: who started it, what it called, how long it took and how it ended.</p></div>
+        <input id="ex-q" type="search" placeholder="Search" aria-label="Search runs">
+        <select id="ex-result" aria-label="Result"><option value="">all results</option><option value="ok">ok</option><option value="failed">failed</option></select></div>
+      <div class="list scroll"><div style="min-width:820px">
+        <div class="list-head" style="grid-template-columns:20px 150px minmax(220px,1.6fr) minmax(130px,1fr) 80px 70px 80px"><span></span><span>When</span><span>Run</span><span>Started by</span><span>Time</span><span>Calls</span><span>Result</span></div>
+        <div id="ex-list"></div></div></div>
+      <div class="err" id="ex-err"></div>
+    </div>
 
-  <section>
-    <h2 style="margin-top:0">Secrets</h2>
-    <p class="muted" id="store-note"></p>
-    <table><thead><tr><th>Name</th><th>Used by</th><th>Set</th><th></th></tr></thead><tbody id="secrets"></tbody></table>
-    <div class="row" style="margin-top:.8rem"><input id="sec-name" placeholder="NAME"><input id="sec-value" class="grow" type="password" autocomplete="off" placeholder="value"><button id="sec-save">Save</button></div>
-    <div class="err" id="sec-err"></div>
-  </section>
+    <!-- Pipelines -->
+    <div class="page" data-view="pipelines" hidden>
+      <div class="head"><div><h1>Pipelines</h1><p class="lead">Work that runs without an agent asking: on a schedule, an upstream's event or a webhook. Each runs a script and may emit events that wake agents.</p></div></div>
+      <section class="box scroll"><table><thead><tr><th>Pipeline</th><th>When</th><th>Runs</th><th>Emits</th><th>Last run</th><th></th></tr></thead><tbody id="pl-rows"></tbody></table></section>
+      <p class="muted">Agents create pipelines with <code>save_trigger</code>; pipelines kept in git show here too and change there.</p>
+      <div class="err" id="pl-err"></div>
+    </div>
 
-  <section>
-    <h2 style="margin-top:0">Tags</h2>
-    <p class="muted">Group tools for a use case, across servers. Agents list tags first and open only the group they need; a tag's description also ranks its tools when they search. Patterns are callable names, <code>*</code> for any run of characters: <code>splitwise.*</code>, <code>gmail.search_*</code>, <code>scripts.today</code>.</p>
-    <div class="row"><label class="muted" for="tag-ws">Workspace</label><input id="tag-ws" value="default" style="width:10rem"><button id="tag-load">Show</button></div>
-    <table><thead><tr><th>Tag</th><th>Description</th><th>Tools</th><th></th></tr></thead><tbody id="tags"></tbody></table>
-    <div class="row" style="margin-top:.8rem"><input id="tag-name" placeholder="shared-expenses"><input id="tag-desc" class="grow" placeholder="What it is for, in words people would search with"></div>
-    <div class="row"><textarea id="tag-tools" class="grow" rows="3" placeholder="splitwise.*&#10;tricount.*&#10;gmail.search_threads"></textarea><button id="tag-save">Save tag</button></div>
-    <div class="err" id="tag-err"></div>
-  </section>
+    <!-- Events -->
+    <div class="page" data-view="events" hidden>
+      <div class="head"><div><h1>Events</h1><p class="lead">The event types agents can wait for, by push, poll or <code>wait_for_event</code>, with their latest occurrences.</p></div></div>
+      <section class="box scroll"><table><thead><tr><th>Event type</th><th>Emitted</th><th>Last</th></tr></thead><tbody id="ev-rows"></tbody></table></section>
+      <section style="display:flex;flex-direction:column;gap:10px"><h2>Latest occurrences</h2><pre class="feed" id="ev-feed"></pre></section>
+      <div class="err" id="ev-err"></div>
+    </div>
+
+    <!-- Clients -->
+    <div class="page" data-view="clients" hidden>
+      <div class="head"><div><h1>Clients</h1><p class="lead">Who called in the last 7 days, and the apps registered to sign in. Revoking an app ends its tokens.</p></div></div>
+      <section class="box scroll"><h2>Active callers</h2><table><thead><tr><th>Caller</th><th>Runs</th><th>Success</th><th>p50</th></tr></thead><tbody id="cl-active"></tbody></table></section>
+      <section class="box scroll"><h2>Registered apps</h2><table><thead><tr><th>App</th><th>Redirects to</th><th>Registered</th><th></th></tr></thead><tbody id="cl-apps"></tbody></table></section>
+      <div class="err" id="cl-err"></div>
+    </div>
+
+    <!-- Servers -->
+    <div class="page" data-view="servers" hidden>
+      <div class="head"><div><h1>Servers</h1><p class="lead" id="sv-lead"></p></div>
+        <input id="sv-q" type="search" placeholder="Search" aria-label="Search servers">
+        <button class="primary" id="sv-add">Add server</button></div>
+
+      <section class="panel" id="add-panel" hidden>
+        <h2>Add a server</h2>
+        <p class="muted">A URL (MCP over HTTP or SSE, or an API with an OpenAPI document) or a command such as <code>npx -y @scope/server</code>.</p>
+        <div class="row"><input id="input" class="grow" placeholder="https://… or npx -y …" aria-label="URL or command"><button class="primary" id="detect">Detect</button></div>
+        <div class="err" id="add-err"></div>
+        <div id="found" hidden style="display:flex;flex-direction:column;gap:10px">
+          <div class="row"><span class="tag" id="found-kind"></span><span id="found-detail"></span></div>
+          <label class="field">Name<input id="name" placeholder="e.g. linear"></label>
+          <label class="field" id="token-box" hidden>API key or token<input id="key" type="password" autocomplete="off"></label>
+          <div id="env-box" hidden><div class="muted">Environment variables (stored encrypted)</div><div id="env-rows"></div><button id="env-add">Add variable</button></div>
+          <div id="oauth-box" hidden style="display:flex;flex-direction:column;gap:8px">
+            <p class="muted">Signs in with OAuth at <span id="oauth-as"></span>. A new tab opens; come back here after.</p>
+            <label class="field">Scopes (space-separated; ask only for what agents need)<input id="oauth-scopes"></label>
+            <details id="client-box"><summary class="muted" id="client-why">Use your own client (when the server has no dynamic registration)</summary>
+              <div id="google-steps" hidden class="muted"><p>Google needs a client of yours: in Google Cloud, enable the Gmail API and the Gmail MCP API (or the API of this server), then create an OAuth client of type <b>Web application</b> with <b>Use this client for an AI-powered agent</b> selected and the redirect URI below (<a href="https://console.cloud.google.com/auth/clients/create" target="_blank" rel="noopener">create a client</a>).</p></div>
+              <div class="row"><input id="client-id" placeholder="Client id" aria-label="Client id"><input id="client-secret" type="password" placeholder="Client secret (optional)" aria-label="Client secret"></div>
+              <p class="muted">Redirect URI: <code id="redirect"></code></p>
+            </details>
+          </div>
+          <div class="row"><button class="primary" id="add">Add server</button><label class="muted"><input type="checkbox" id="replace" style="min-height:0"> replace existing</label></div>
+        </div>
+      </section>
+
+      <div class="chips" role="group" aria-label="Filter by tag" id="sv-filters"></div>
+      <div class="list scroll"><div style="min-width:820px">
+        <div class="list-head" style="grid-template-columns:20px minmax(220px,1.6fr) minmax(150px,1fr) minmax(170px,1.2fr) 90px"><span></span><span>Server</span><span>Tools by risk</span><span>Tags</span><span>Network</span></div>
+        <div id="sv-list"></div></div></div>
+    </div>
+
+    <!-- Scripts -->
+    <div class="page" data-view="scripts" hidden>
+      <div class="head"><div><h1>Scripts</h1><p class="lead">Saved functions agents call by name. Their description and tags are how agents find them, next to the tools.</p></div>
+        <input id="sc-q" type="search" placeholder="Search" aria-label="Search scripts"></div>
+      <div class="list scroll"><div style="min-width:820px">
+        <div class="list-head" style="grid-template-columns:20px minmax(200px,1fr) minmax(260px,1.6fr) minmax(160px,1fr) 90px"><span></span><span>Script</span><span>Description</span><span>Tags</span><span>Returns</span></div>
+        <div id="sc-list"></div></div></div>
+      <div class="err" id="script-err"></div>
+    </div>
+
+    <!-- Tags -->
+    <div class="page" data-view="tags" hidden>
+      <div class="head"><div><h1>Tags</h1><p class="lead">Agents list tags first and open only the group they need. Servers and tools get tags on the Servers page; a use case gathers tools across servers here.</p></div></div>
+      <div class="chips" role="group" aria-label="Kind" id="tg-kinds"></div>
+      <section class="box scroll"><table><thead><tr><th>Tag</th><th>Kind</th><th>Covers</th><th></th></tr></thead><tbody id="tags"></tbody></table></section>
+      <section class="panel">
+        <h2>Use case</h2>
+        <div class="row"><label class="field grow" style="flex:1 1 200px">Name<input id="tag-name" placeholder="shared-expenses"></label>
+          <label class="field" style="flex:2 1 320px">Description<input id="tag-desc" placeholder="What it is for, in words people would search with"></label></div>
+        <label class="field"><span>Tools, one pattern per line (<code>*</code> stands for any run of characters)</span><textarea id="tag-tools" rows="3" placeholder="splitwise.*&#10;tricount.*&#10;gmail.search_threads"></textarea></label>
+        <div class="row"><span class="grow"></span><button class="primary" id="tag-save">Save use case</button></div>
+        <div class="err" id="tag-err"></div>
+      </section>
+    </div>
+
+    <!-- Network -->
+    <div class="page" data-view="network" hidden>
+      <div class="head"><div><h1>Network</h1><p class="lead">Plugins reach the network only through the Composer, from a jail that hides the store, other homes and /secrets. Without a list a plugin learns: public hosts pass and are recorded; private addresses need a list.</p></div></div>
+      <section class="box scroll"><table><thead><tr><th>Server</th><th>Mode</th><th>Hosts reached</th><th>Refused</th><th></th></tr></thead><tbody id="nw-rows"></tbody></table></section>
+      <div class="err" id="nw-err"></div>
+    </div>
+
+    <!-- Secrets -->
+    <div class="page" data-view="secrets" hidden>
+      <div class="head"><div><h1>Secrets</h1><p class="lead" id="store-note"></p></div></div>
+      <section class="box scroll"><table><thead><tr><th>Name</th><th>Used by</th><th>Set</th><th></th></tr></thead><tbody id="secrets"></tbody></table></section>
+      <section class="panel"><div class="row" style="align-items:flex-end">
+        <label class="field" style="flex:1 1 220px">Name<input id="sec-name" placeholder="NAME"></label>
+        <label class="field" style="flex:2 1 320px">Value<input id="sec-value" type="password" autocomplete="off" placeholder="value"></label>
+        <button class="primary" id="sec-save">Save</button></div>
+        <div class="err" id="sec-err"></div></section>
+    </div>
+  </main>
 </div>
 
 <script>
 const $ = (id) => document.getElementById(id);
 const h = (tag, attrs = {}, ...kids) => {
   const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) k.startsWith("on") ? el.addEventListener(k.slice(2), v) : el.setAttribute(k, v);
-  for (const k of kids) el.append(k);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    k.startsWith("on") ? el.addEventListener(k.slice(2), v) : el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k !== undefined && k !== null && k !== false) el.append(k);
   return el;
 };
 let token = sessionStorage.getItem("composer-token") || "";
 let detected = null;
+const state = { servers: [], scripts: [], custom: [], openServer: null, openScript: null, openRun: null, tag: "all", kind: "all" };
 
 async function api(method, path, body) {
   const res = await fetch("/admin/api" + path, {
@@ -151,9 +284,28 @@ async function api(method, path, body) {
   return data;
 }
 const busy = async (btn, errEl, fn) => {
-  btn.disabled = true; errEl.textContent = "";
-  try { await fn(); } catch (e) { errEl.textContent = e.message; } finally { btn.disabled = false; }
+  if (btn) btn.disabled = true; if (errEl) errEl.textContent = "";
+  try { await fn(); } catch (e) { if (errEl) errEl.textContent = e.message; else alert(e.message); } finally { if (btn) btn.disabled = false; }
 };
+const ws = () => encodeURIComponent($("ws").value.trim() || "default");
+const words = (text) => text.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean);
+const chips = (tags, cls = "") => (tags || []).length ? h("span", { class: "tags" }, (tags || []).map((t) => h("span", { class: "tag " + cls }, t))) : h("span", { class: "muted" }, "—");
+const ago = (ms) => { if (!ms) return "—"; const s = Math.round((Date.now() - ms) / 1000); return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : s < 86400 ? `${Math.round(s / 3600)}h ago` : new Date(ms).toLocaleDateString(); };
+const ms = (n) => n == null ? "—" : n < 1000 ? `${n} ms` : `${(n / 1000).toFixed(1)} s`;
+const empty = (cols, text) => h("tr", {}, h("td", { colspan: cols, class: "muted" }, text));
+
+// ---- routing --------------------------------------------------------------------------
+const views = { overview: loadOverview, executions: loadExecutions, pipelines: loadPipelines, events: loadEvents, clients: loadClients,
+  servers: loadServers, scripts: loadScripts, tags: loadTags, network: loadNetwork, secrets: loadSecrets };
+function route() {
+  const name = (location.hash.match(/^#\/(\w+)/) || [])[1] || "servers";
+  const view = views[name] ? name : "servers";
+  for (const el of document.querySelectorAll("[data-view]")) el.hidden = el.dataset.view !== view;
+  for (const a of document.querySelectorAll(".nav")) if (a.getAttribute("href") === "#/" + view) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  views[view]().catch((e) => alert(e.message));
+}
+window.addEventListener("hashchange", route);
+$("ws").addEventListener("change", route);
 
 $("unlock").onclick = () => busy($("unlock"), $("gate-err"), async () => {
   token = $("token").value.trim();
@@ -163,133 +315,367 @@ $("unlock").onclick = () => busy($("unlock"), $("gate-err"), async () => {
 });
 
 async function show() {
+  await api("GET", "/servers");
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
+  $("host").textContent = location.host;
   $("redirect").textContent = location.origin + "/admin/oauth/callback";
-  await Promise.all([loadServers(), loadSecrets(), loadTags(), loadScripts()]);
   followLink();
+  route();
 }
 
 // Links from the `connect` tool: ?add=<url or command>, ?signin=<server>, ?server=<server>.
 function followLink() {
   const q = new URLSearchParams(location.search);
-  history.replaceState(null, "", location.pathname);
-  if (q.get("add")) { $("input").value = q.get("add"); $("detect").click(); }
+  history.replaceState(null, "", location.pathname + location.hash);
+  if (q.get("add")) { location.hash = "#/servers"; $("add-panel").hidden = false; $("input").value = q.get("add"); setTimeout(() => $("detect").click()); }
   const again = q.get("signin");
   if (again) {
     // A button, not an automatic popup: browsers block tabs a click did not open.
-    $("banner").hidden = false;
-    $("banner-text").textContent = `${again} needs you to sign in again.`;
-    $("banner-go").textContent = "Sign in to " + again;
-    $("banner-go").onclick = () => { $("banner").hidden = true; signInAgain(again); };
+    banner(`${again} needs you to sign in again.`, "Sign in to " + again, () => { $("banner").hidden = true; signInAgain(again); });
   }
-  if (q.get("server")) openReview(q.get("server")).catch((e) => alert(e.message));
+  if (q.get("server")) { state.openServer = q.get("server"); location.hash = "#/servers"; }
+}
+function banner(text, button, onclick) {
+  $("banner").hidden = false; $("banner-text").textContent = text;
+  $("banner-go").hidden = !button; $("banner-go").textContent = button || ""; $("banner-go").onclick = onclick;
 }
 
-async function loadServers() {
-  const list = await api("GET", "/servers");
-  const rows = list.map((s) => {
-    const status = [];
-    if (!s.connected) status.push(h("span", { class: "bad" }, "down: " + (s.error || "")));
-    else status.push(h("span", { class: "ok" }, `${s.tools} tool${s.tools === 1 ? "" : "s"}`), " ");
-    if (s.signIn) status.push(h("div", { class: "bad" }, "sign-in expired"));
-    else if (s.missing.length) status.push(h("div", { class: "bad" }, "needs " + s.missing.join(", ")));
-    const attention = s.unpinned + s.changed + s.unclassified;
-    if (s.connected && attention) status.push(h("div", { class: "bad" }, `${s.unpinned} unpinned, ${s.changed} changed, ${s.unclassified} unclassified`));
+// ---- overview -------------------------------------------------------------------------
+$("ov-days").onchange = () => loadOverview();
+async function loadOverview() {
+  const o = await api("GET", `/overview?workspace=${ws()}&days=${$("ov-days").value}`);
+  const runs = o.stats.runs || {};
+  const calls = Object.values(o.stats.tools || {}).reduce((n, t) => n + (t.count || 0), 0);
+  const tiles = [["Runs", runs.count ?? 0, "snippets and scripts"], ["Success", runs.count ? Math.round(runs.okRate * 100) + "%" : "—", "runs without an error"],
+    ["Upstream calls", calls, `across ${o.servers} servers`], ["p50 run", ms(runs.p50Ms), `p95 ${ms(runs.p95Ms)}`], ["Scripts", Math.round((o.stats.namedShare || 0) * 100) + "%", "of runs used a saved script"]];
+  $("ov-stats").replaceChildren(...tiles.map(([l, v, n]) => h("div", { class: "stat" }, h("span", { class: "muted" }, l), h("b", {}, String(v)), h("span", { class: "muted" }, n))));
+  const peak = Math.max(1, ...o.hourly.map((b) => b.ok + b.failed));
+  $("ov-bars").replaceChildren(...o.hourly.map((b) => h("div", { class: "bar", title: `${new Date(b.hour).getHours()}:00 · ${b.ok} ok, ${b.failed} failed` },
+    h("i", { class: "fail", style: `height:${(b.failed / peak) * 100}%` }), h("i", { style: `height:${(b.ok / peak) * 100}%` }))));
+  const tools = Object.entries(o.stats.tools || {}).sort((a, b) => b[1].count - a[1].count).slice(0, 8);
+  $("ov-tools").replaceChildren(...(tools.length ? tools.map(([n, t]) => h("tr", {}, h("td", { class: "name" }, n), h("td", {}, String(t.count)),
+    h("td", {}, String(Math.round(t.count * (1 - t.okRate)))), h("td", {}, ms(t.p50Ms)))) : [empty(4, "No tool calls in this period.")]));
+  const wait = [["Writes pending approval (approve in chat or with composer approve)", o.pending, null], ["Servers learning their network", o.learning, "#/network"],
+    ["Scripts without an output type", o.untypedScripts, "#/scripts"], ["Servers needing a sign-in", o.signIn, "#/servers"]];
+  $("ov-wait").replaceChildren(...wait.map(([l, n, href]) => h("tr", {}, h("td", {}, l), h("td", { style: "text-align:right" }, href ? h("a", { href }, String(n)) : String(n)))));
+}
+
+// ---- executions -----------------------------------------------------------------------
+$("ex-q").oninput = () => renderExecutions(); $("ex-result").onchange = () => renderExecutions();
+let runs = [];
+async function loadExecutions() { runs = (await api("GET", `/executions?workspace=${ws()}&limit=200`)).runs; renderExecutions(); }
+function renderExecutions() {
+  const q = $("ex-q").value.toLowerCase(), want = $("ex-result").value;
+  const shown = runs.filter((r) => (!want || (want === "ok") === !!r.ok) && (!q || JSON.stringify(r).toLowerCase().includes(q)));
+  const cols = "20px 150px minmax(220px,1.6fr) minmax(130px,1fr) 80px 70px 80px";
+  $("ex-list").replaceChildren(...(shown.length ? shown.map((r, i) => {
+    const open = state.openRun === r.ts + ":" + i;
+    const by = (r.client || "unknown").startsWith("trigger:") ? "pipeline" : r.client || "unknown";
+    const line = h("button", { class: "line", style: `grid-template-columns:${cols}`, "aria-expanded": String(open), onclick: () => { state.openRun = open ? null : r.ts + ":" + i; renderExecutions(); } },
+      h("span", { class: "chev", "aria-hidden": "true" }, open ? "v" : ">"),
+      h("span", { class: "muted" }, new Date(r.ts).toLocaleString()),
+      h("span", {}, h("div", { style: "font-weight:500" }, r.script || "snippet"), h("div", { class: "muted" }, r.script ? "script" : `code, ${r.code_bytes} bytes`)),
+      h("span", {}, by), h("span", {}, ms(r.duration_ms)), h("span", {}, String((r.calls || []).length)),
+      h("span", { class: "tag " + (r.ok ? "" : "rosa") }, r.ok ? "ok" : "failed"));
+    const detail = open && h("div", { class: "detail" },
+      h("div", { class: "card", style: "padding:12px 14px" }, h("div", { class: "muted" }, "Upstream calls"), (r.calls || []).length ? h("div", {}, r.calls.join(", ")) : h("div", { class: "muted" }, "none")),
+      h("div", { class: "muted" }, `Workspace ${r.workspace || "default"} · result ${r.result_bytes} bytes · ${r.log_lines} log lines · code ${String(r.code_sha256 || "").slice(0, 12)}`));
+    return h("div", { class: "item" + (open ? " open" : "") }, line, detail);
+  }) : [h("p", { class: "muted", style: "padding:16px" }, "No runs yet.")]));
+}
+
+// ---- pipelines ------------------------------------------------------------------------
+async function loadPipelines() {
+  const p = await api("GET", `/pipelines?workspace=${ws()}`);
+  const when = (w) => w.every ? "every " + w.every : w.webhook ? "webhook" : w.upstream ? `${w.upstream.server} · ${w.upstream.event}` : "—";
+  $("pl-rows").replaceChildren(...(p.triggers.length ? p.triggers.map((t) => {
+    const run = h("button", {}, "Run now");
+    run.onclick = () => busy(run, $("pl-err"), async () => { await api("POST", `/pipelines/${encodeURIComponent(t.name)}/run?workspace=${ws()}`); await loadPipelines(); });
     return h("tr", {},
-      h("td", {}, h("b", {}, s.name), h("div", { class: "muted" }, s.namespace + (s.version ? " · v" + s.version : "")),
-        (s.tags || []).length ? h("div", {}, ...s.tags.map((t) => h("span", { class: "tag" }, t))) : ""),
-      h("td", {}, h("span", { class: "tag" }, s.kind)),
-      h("td", {}, ...status),
-      h("td", {},
-        s.oauth || s.signinAdapter
-          ? h("button", { class: s.signIn || (s.missing || []).length ? "primary" : "", onclick: () => signInAgain(s.name) }, s.signinAdapter ? "Sign in" : "Sign in again")
-          : "", " ",
-        h("button", { onclick: () => openReview(s.name) }, "Review"), " ",
-        h("button", { onclick: () => openReview(s.name).then(() => $("server-tags").focus()) }, "Tags"), " ",
-        h("button", { onclick: () => removeServer(s.name) }, "Remove")));
+      h("td", {}, h("div", { class: "name" }, t.name), h("div", { class: "muted" }, t.description || "")),
+      h("td", {}, h("span", { class: "tag mid" }, when(t.when))),
+      h("td", {}, h("a", { href: "#/scripts" }, t.run)),
+      h("td", {}, chips(t.emits)),
+      h("td", {}, h("div", {}, ago(t.lastRunMs)), h("div", { class: "muted" }, `${t.runs} runs, ${t.failures} failed`), t.lastError ? h("div", { class: "err" }, t.lastError) : ""),
+      h("td", {}, run));
+  }) : [empty(6, "No pipelines in this workspace.")]));
+  $("pl-err").textContent = (p.errors || []).join("\n");
+}
+
+// ---- events ---------------------------------------------------------------------------
+async function loadEvents() {
+  const e = await api("GET", `/events?workspace=${ws()}`);
+  $("ev-rows").replaceChildren(...(e.types.length ? e.types.map((t) => h("tr", {},
+    h("td", {}, h("div", { class: "name" }, t.name), h("div", { class: "muted" }, t.description || "")),
+    h("td", {}, `${t.count} times`),
+    h("td", {}, t.latest[0] ? new Date(t.latest[0].timestamp).toLocaleString() : "—"))) : [empty(3, "No event types: pipelines declare them with emits.")]));
+  const feed = e.types.flatMap((t) => t.latest).sort((a, b) => (b.timestamp > a.timestamp ? 1 : -1)).slice(0, 15);
+  $("ev-feed").textContent = feed.length ? feed.map((o) => `${new Date(o.timestamp).toLocaleString()}  ${o.name}  ${JSON.stringify(o.data)}`).join("\n") : "Nothing emitted yet.";
+}
+
+// ---- clients --------------------------------------------------------------------------
+async function loadClients() {
+  const c = await api("GET", `/clients?workspace=${ws()}`);
+  const active = Object.entries(c.active || {}).sort((a, b) => b[1].count - a[1].count);
+  $("cl-active").replaceChildren(...(active.length ? active.map(([n, a]) => h("tr", {}, h("td", { class: "name" }, h("span", { class: "dot" }), n),
+    h("td", {}, String(a.count)), h("td", {}, Math.round(a.okRate * 100) + "%"), h("td", {}, ms(a.p50Ms)))) : [empty(4, "No runs in the last 7 days.")]));
+  $("cl-apps").replaceChildren(...(c.registered.length ? c.registered.map((r) => {
+    const revoke = h("button", { class: "danger" }, "Revoke");
+    revoke.onclick = () => { if (confirm(`Revoke ${r.name}? Its tokens stop working and it must register again.`)) busy(revoke, $("cl-err"), async () => { await api("DELETE", "/clients/" + encodeURIComponent(r.id)); await loadClients(); }); };
+    return h("tr", {}, h("td", {}, h("div", { class: "name" }, r.name), h("div", { class: "muted" }, r.id)),
+      h("td", { class: "muted" }, (r.redirectUris || []).join(", ")), h("td", {}, ago(r.registeredAt)), h("td", { style: "text-align:right" }, revoke));
+  }) : [empty(4, "No apps registered.")]));
+}
+
+// ---- servers --------------------------------------------------------------------------
+$("sv-add").onclick = () => { $("add-panel").hidden = !$("add-panel").hidden; if (!$("add-panel").hidden) $("input").focus(); };
+$("sv-q").oninput = () => renderServers();
+async function loadServers() {
+  state.servers = await api("GET", "/servers");
+  $("count-servers").textContent = state.servers.length;
+  renderServers();
+  if (state.openServer) await openServer(state.openServer, true);
+}
+function mix(s) {
+  const r = s.riskMix || {};
+  const parts = [["read", "read"], ["write-soft", "write"], ["write-hard", "hard"], ["unclassified", "unclassified"]].filter(([k]) => r[k]).map(([k, l]) => `${r[k]} ${l}`);
+  return parts.join(" · ") || "—";
+}
+let detail = {};
+function renderServers() {
+  const tools = state.servers.reduce((n, s) => n + (s.tools || 0), 0), up = state.servers.filter((s) => s.connected).length;
+  $("sv-lead").textContent = `${up} of ${state.servers.length} connected, ${tools} tools. Open one to classify its tools, tag them and set where it may reach.`;
+  const all = [...new Set(state.servers.flatMap((s) => s.tags || []))].sort();
+  $("sv-filters").replaceChildren(...["all", ...all].map((t) => h("button", { "aria-pressed": String(state.tag === t), onclick: () => { state.tag = t; renderServers(); } }, t)));
+  const q = $("sv-q").value.toLowerCase();
+  const shown = state.servers.filter((s) => (state.tag === "all" || (s.tags || []).includes(state.tag)) && (!q || s.name.includes(q)));
+  const cols = "20px minmax(220px,1.6fr) minmax(150px,1fr) minmax(170px,1.2fr) 90px";
+  $("sv-list").replaceChildren(...(shown.length ? shown.map((s) => {
+    const open = state.openServer === s.name;
+    const problems = [];
+    if (!s.connected) problems.push("down");
+    if (s.signIn) problems.push("sign-in expired"); else if ((s.missing || []).length) problems.push("needs " + s.missing.join(", "));
+    const attention = (s.unpinned || 0) + (s.changed || 0) + (s.unclassified || 0);
+    if (s.connected && attention) problems.push(`${attention} to review`);
+    const net = { learn: ["learning", "rosa"], list: ["listed", ""], none: ["no network", "gray"] }[s.networkMode] || ["—", "gray"];
+    const line = h("button", { class: "line", style: `grid-template-columns:${cols}`, "aria-expanded": String(open), onclick: () => toggleServer(s.name) },
+      h("span", { class: "chev", "aria-hidden": "true" }, open ? "v" : ">"),
+      h("span", {}, h("span", { class: "name" }, h("span", { class: "dot" + (problems.length ? " bad" : "") }), s.name),
+        h("span", { class: "muted", style: `display:block;color:${problems.length ? "var(--ciruela)" : ""}` }, [s.kind, s.inGit ? "kept in git" : "added here", problems.length ? problems.join(", ") : "connected"].join(" · "))),
+      h("span", {}, h("div", {}, `${s.tools || 0} tools`), h("div", { class: "muted" }, mix(s))),
+      chips(s.tags),
+      h("span", { class: "tag " + net[1], style: "justify-self:start" }, net[0]));
+    return h("div", { class: "item" + (open ? " open" : ""), id: "server-" + s.name }, line, open ? serverDetail(detail[s.name] || s) : "");
+  }) : [h("p", { class: "muted", style: "padding:16px" }, state.servers.length ? "No server matches." : "No servers yet: add one.")]));
+}
+async function toggleServer(name) {
+  if (state.openServer === name) { state.openServer = null; return renderServers(); }
+  await openServer(name);
+}
+async function openServer(name, quiet) {
+  state.openServer = name;
+  try { detail[name] = await api("GET", "/servers/" + encodeURIComponent(name)); } catch (e) { if (!quiet) alert(e.message); }
+  renderServers();
+}
+function serverDetail(s) {
+  const err = h("div", { class: "err" });
+  const tagsIn = h("input", { value: (s.tags || []).join(", "), "aria-label": "Server tags", style: "width:260px" });
+  const signIn = (s.oauth || s.signinAdapter) && h("button", { class: s.signIn || (s.missing || []).length ? "primary" : "", onclick: () => signInAgain(s.name) }, s.signinAdapter ? "Sign in" : "Sign in again");
+  const head = h("div", { class: "row" }, h("label", { class: "muted row" }, "Server tags ", tagsIn),
+    s.retagged ? h("span", { class: "muted" }, "set here") : s.inGit ? h("span", { class: "muted" }, "saving overrides git") : "",
+    h("span", { class: "grow" }), signIn, h("button", { class: "danger", onclick: () => removeServer(s.name) }, "Remove"));
+  let table = h("p", { class: "muted", style: "padding:12px" }, s.connected ? "No tools." : s.error || "Not connected.");
+  if (s.connected && (s.toolList || []).length) {
+    table = h("table", { class: "sub" }, h("thead", {}, h("tr", {}, h("th", {}, "Tool"), h("th", {}, "Risk"), h("th", {}, "Pin"), h("th", {}, "Own tags"), h("th", {}, "Found by"))),
+      h("tbody", {}, s.toolList.map((t) => {
+        const sel = h("select", { "data-tool": t.name, "aria-label": "Risk of " + t.name }, ["read", "write-soft", "write-hard"].map((c) => h("option", { value: c }, c)));
+        sel.value = t.risk === "unclassified" ? t.suggested : t.risk;
+        return h("tr", {},
+          h("td", {}, h("div", { style: "font-weight:500" }, t.name), h("div", { class: "muted" }, (t.description || "").slice(0, 160))),
+          h("td", {}, sel, t.risk === "unclassified" ? h("div", { class: "muted" }, "suggested") : ""),
+          h("td", { style: `color:${t.pin === "ok" ? "var(--pino)" : "var(--ciruela)"}` }, t.pin),
+          h("td", {}, h("input", { "data-tool-tags": t.name, value: ((s.toolTags || {})[t.name] || []).join(", "), placeholder: "add tags", "aria-label": "Own tags of " + t.name, style: "width:100%;min-width:140px" })),
+          h("td", {}, chips(t.tags, "gray")));
+      })));
+  }
+  const card = h("div", { class: "card" }, table);
+  const save = h("button", {}, "Save tags"), pin = h("button", { class: "primary" }, "Save and pin"), reset = s.retagged && h("button", {}, "Back to the manifest's tags");
+  save.onclick = () => busy(save, err, async () => {
+    const inputs = card.querySelectorAll("input[data-tool-tags]");
+    const tool_tags = inputs.length ? {} : s.toolTags || {};
+    for (const i of inputs) { const t = words(i.value); if (t.length) tool_tags[i.dataset.toolTags] = t; }
+    detail[s.name] = await api("PUT", `/servers/${encodeURIComponent(s.name)}/tags`, { tags: words(tagsIn.value), tool_tags });
+    await loadServers();
   });
-  $("servers").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 4, class: "muted" }, "No servers yet."))]));
+  pin.onclick = () => busy(pin, err, async () => {
+    const risk = {}; for (const sel of card.querySelectorAll("select[data-tool]")) risk[sel.dataset.tool] = sel.value;
+    detail[s.name] = await api("POST", `/servers/${encodeURIComponent(s.name)}/review`, { risk });
+    await loadServers();
+  });
+  if (reset) reset.onclick = () => busy(reset, err, async () => { detail[s.name] = await api("DELETE", `/servers/${encodeURIComponent(s.name)}/tags`); await loadServers(); });
+  return h("div", { class: "detail" }, head, card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, networkBlock(s));
+}
+function networkBlock(s) {
+  const n = s.network; if (!n) return "";
+  const err = h("div", { class: "err" });
+  const set = (network) => (ev) => busy(ev.target, err, async () => {
+    detail[s.name] = await api("PUT", `/servers/${encodeURIComponent(s.name)}/network`, { network });
+    await loadServers();
+  });
+  const reached = Object.entries(n.seen || {});
+  const mode = { learn: "Learning: any public host passes and is recorded.", none: "No network.", list: "Only: " + (Array.isArray(n.network) ? n.network.join(", ") : "") }[n.mode];
+  return h("div", { class: "card", style: "padding:12px 14px;display:flex;flex-direction:column;gap:8px" },
+    h("div", { class: "row" }, h("b", { style: "font-weight:500" }, "Network"), h("span", { class: "muted grow" }, mode),
+      s.inGit ? h("span", { class: "muted" }, "kept in git: set network: under upstream:") : [
+        n.suggested.length ? h("button", { class: "primary", onclick: set(n.suggested) }, "Allow only these") : "",
+        h("button", { onclick: set("learn") }, "Learn"), h("button", { class: "danger", onclick: set("none") }, "No network")]),
+    reached.length ? h("div", { style: "font-size:13px" }, reached.map(([host, v]) => h("span", { style: "margin-right:14px" }, host, h("span", { class: "muted" }, ` ×${v.count}`), v.denied ? h("span", { class: "err" }, ` refused ${v.denied}`) : ""))) : h("div", { class: "muted" }, "No connections seen yet."),
+    err);
 }
 
-async function loadSecrets() {
-  const { canStore, secrets } = await api("GET", "/secrets");
-  $("store-note").textContent = canStore
-    ? "Values are encrypted at rest and never shown again."
-    : "This server has no COMPOSER_SECRET_KEY: keys can only come from its environment.";
-  $("store-note").className = canStore ? "muted" : "bad";
-  $("secrets").replaceChildren(...secrets.map((s) => h("tr", {},
-    h("td", {}, h("code", {}, s.name)),
-    h("td", {}, s.usedBy.join(", ") || h("span", { class: "muted" }, "—")),
-    h("td", { class: "muted" }, new Date(s.updatedAt).toLocaleString()),
-    h("td", {},
-      h("button", { onclick: () => { $("sec-name").value = s.name; $("sec-value").focus(); } }, "Replace"), " ",
-      h("button", { onclick: () => deleteSecret(s.name) }, "Delete")))));
-}
-
-$("sec-save").onclick = () => busy($("sec-save"), $("sec-err"), async () => {
-  await api("PUT", "/secrets/" + encodeURIComponent($("sec-name").value.trim()), { value: $("sec-value").value });
-  $("sec-name").value = ""; $("sec-value").value = "";
-  await loadSecrets();
-  setTimeout(loadServers, 3000);
-});
-
-const words = (text) => text.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean);
-const chips = (tags) => (tags || []).length ? h("span", {}, ...tags.map((t) => h("span", { class: "tag" }, t))) : h("span", { class: "muted" }, "—");
-
-const scriptWs = () => encodeURIComponent($("script-ws").value.trim() || "default");
+// ---- scripts --------------------------------------------------------------------------
+$("sc-q").oninput = () => renderScripts();
 async function loadScripts() {
-  const { scripts, problems } = await api("GET", "/scripts?workspace=" + scriptWs());
-  const retag = (s) => busy($("script-load"), $("script-err"), async () => {
-    const answer = prompt(`Tags for ${s.name}, separated by commas:`, s.tags.join(", "));
-    if (answer === null) return;
-    await api("PUT", `/scripts/${encodeURIComponent(s.name)}/tags?workspace=${scriptWs()}`, { tags: words(answer) });
-    await loadScripts();
-  });
-  const reset = (s) => busy($("script-load"), $("script-err"), async () => {
-    await api("PUT", `/scripts/${encodeURIComponent(s.name)}/tags?workspace=${scriptWs()}`, { tags: null });
-    await loadScripts();
-  });
-  $("scripts").replaceChildren(...(scripts.length ? scripts.map((s) => h("tr", {},
-    h("td", {}, h("b", {}, s.name), h("div", { class: "muted" }, s.description || ""),
-      h("div", { class: "muted" }, [s.inGit ? "in git" : "saved", s.enabled ? "" : "disabled", s.tool ? "own tool" : "", s.timeout ? `${s.timeout} s` : ""].filter(Boolean).join(" · "))),
-    h("td", {}, h("code", {}, s.signature)),
-    h("td", {}, chips(s.tags), s.retagged ? h("div", { class: "muted" }, "set here") : ""),
-    h("td", {}, h("button", { onclick: () => retag(s) }, "Retag"), " ", s.retagged ? h("button", { onclick: () => reset(s) }, "Reset") : "")))
-    : [h("tr", {}, h("td", { colspan: 4, class: "muted" }, "No saved scripts in this workspace."))]));
+  const { scripts, problems } = await api("GET", "/scripts?workspace=" + ws());
+  state.scripts = scripts;
+  $("count-scripts").textContent = scripts.length;
   $("script-err").textContent = problems.length ? "Not loaded: " + problems.join("; ") : "";
+  renderScripts();
 }
-$("script-load").onclick = () => busy($("script-load"), $("script-err"), loadScripts);
+function renderScripts() {
+  const q = $("sc-q").value.toLowerCase();
+  const cols = "20px minmax(200px,1fr) minmax(260px,1.6fr) minmax(160px,1fr) 90px";
+  const shown = state.scripts.filter((s) => !q || (s.name + s.description + s.tags.join(" ")).toLowerCase().includes(q));
+  $("sc-list").replaceChildren(...(shown.length ? shown.map((s) => {
+    const open = state.openScript === s.name;
+    const typed = !/Promise<any>$/.test(s.signature);
+    const line = h("button", { class: "line", style: `grid-template-columns:${cols}`, "aria-expanded": String(open), onclick: () => { state.openScript = open ? null : s.name; renderScripts(); } },
+      h("span", { class: "chev", "aria-hidden": "true" }, open ? "v" : ">"),
+      h("span", {}, h("div", { style: "font-weight:500" }, s.name), h("div", { class: "muted" }, [s.inGit ? "in git" : "saved", s.enabled ? "enabled" : "disabled", s.tool ? "own tool" : ""].filter(Boolean).join(" · "))),
+      h("span", { style: "font-size:13px" }, s.description || h("span", { class: "muted" }, "No description: agents cannot find it by words")),
+      chips(s.tags), h("span", { class: "tag " + (typed ? "" : "rosa"), style: "justify-self:start" }, typed ? "typed" : "untyped"));
+    return h("div", { class: "item" + (open ? " open" : "") }, line, open ? scriptDetail(s) : "");
+  }) : [h("p", { class: "muted", style: "padding:16px" }, state.scripts.length ? "No script matches." : "No saved scripts in this workspace.")]));
+}
+function scriptDetail(s) {
+  const err = h("div", { class: "err" });
+  const desc = h("textarea", { rows: 2, "aria-label": "Description", readonly: s.inGit }, s.description || "");
+  const tags = h("input", { value: s.tags.join(", "), "aria-label": "Tags" });
+  const saveDesc = h("button", {}, "Save description"), saveTags = h("button", { class: "primary" }, "Save tags"), reset = s.retagged && h("button", {}, "Reset tags");
+  saveDesc.onclick = () => busy(saveDesc, err, async () => { await api("PUT", `/scripts/${encodeURIComponent(s.name)}/description?workspace=${ws()}`, { description: desc.value }); await loadScripts(); });
+  saveTags.onclick = () => busy(saveTags, err, async () => { await api("PUT", `/scripts/${encodeURIComponent(s.name)}/tags?workspace=${ws()}`, { tags: words(tags.value) }); await loadScripts(); });
+  if (reset) reset.onclick = () => busy(reset, err, async () => { await api("PUT", `/scripts/${encodeURIComponent(s.name)}/tags?workspace=${ws()}`, { tags: null }); await loadScripts(); });
+  return h("div", { class: "detail" },
+    h("label", { class: "field" }, "Description", s.inGit ? h("span", { class: "muted" }, "kept in git: change it there") : "", desc),
+    h("div", { class: "row", style: "align-items:flex-end" }, h("label", { class: "field grow" }, "Tags", tags), s.inGit ? "" : saveDesc, reset, saveTags),
+    editor(s.name + ".js", `// ${s.signature}\n` + (s.code || "").trim()),
+    typed(s) ? "" : h("p", { class: "err" }, "No output type: callers get any and its result is not checked. Save it again with output."),
+    err);
+}
+const typed = (s) => !/Promise<any>$/.test(s.signature);
 
-const tagWs = () => encodeURIComponent($("tag-ws").value.trim() || "default");
-async function loadTags() {
-  const { tags } = await api("GET", "/tags?workspace=" + tagWs());
-  $("tags").replaceChildren(...(tags.length ? tags.map((t) => h("tr", {},
-    h("td", {}, h("span", { class: "tag" }, t.name)),
-    h("td", {}, t.description || h("span", { class: "muted" }, "—")),
-    h("td", {}, h("code", {}, t.tools.join("  "))),
-    h("td", {},
-      h("button", { onclick: () => { $("tag-name").value = t.name; $("tag-desc").value = t.description; $("tag-tools").value = t.tools.join("\n"); } }, "Edit"), " ",
-      h("button", { onclick: () => deleteTag(t.name) }, "Delete"))))
-    : [h("tr", {}, h("td", { colspan: 4, class: "muted" }, "No custom tags in this workspace."))]));
+// A read-only code view: line numbers and light highlighting.
+function editor(file, source) {
+  const code = h("code", {});
+  const lines = source.split("\n");
+  code.append(...highlight(source));
+  const copy = h("button", { onclick: () => navigator.clipboard.writeText(source) }, "Copy");
+  return h("figure", { class: "editor", style: "margin:0" },
+    h("div", { class: "editor-bar" }, h("span", { class: "tab" }, file), h("span", { class: "grow" }), h("span", { style: "color:var(--g3)" }, "JavaScript · read-only"), copy),
+    h("div", { class: "editor-body" }, h("div", { class: "gutter", "aria-hidden": "true" }, lines.map((_, i) => i + 1).join("\n")), code));
 }
-$("tag-load").onclick = () => busy($("tag-load"), $("tag-err"), loadTags);
+const KEYWORDS = new Set("async await function return const let var if else for of in while try catch throw new typeof instanceof true false null undefined".split(" "));
+function highlight(src) {
+  const out = []; const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_$][\w$]*)/g;
+  let last = 0, m;
+  while ((m = re.exec(src))) {
+    if (m.index > last) out.push(src.slice(last, m.index));
+    const [t, com, str, num, word] = m;
+    if (com) out.push(h("span", { class: "tk-com" }, t));
+    else if (str) out.push(h("span", { class: "tk-str" }, t));
+    else if (num) out.push(h("span", { class: "tk-num" }, t));
+    else if (KEYWORDS.has(word)) out.push(h("span", { class: "tk-kw" }, t));
+    else if (src[re.lastIndex] === "(") out.push(h("span", { class: "tk-fn" }, t));
+    else out.push(t);
+    last = re.lastIndex;
+  }
+  out.push(src.slice(last));
+  return out;
+}
+
+// ---- tags -----------------------------------------------------------------------------
+async function loadTags() {
+  const [{ tags }] = await Promise.all([api("GET", "/tags?workspace=" + ws()), state.servers.length ? null : loadServersQuiet(), state.scripts.length ? null : loadScriptsQuiet()]);
+  state.custom = tags;
+  const rows = new Map();
+  const add = (name, kind, cover) => { const k = name + "|" + kind; if (!rows.has(k)) rows.set(k, { name, kind, covers: new Set() }); rows.get(k).covers.add(cover); };
+  for (const s of state.servers) { for (const t of s.tags || []) add(t, "server", s.name); for (const [tool, ts] of Object.entries(s.toolTags || {})) for (const t of ts) add(t, "tool", `${s.name}.${tool}`); }
+  for (const s of state.scripts) for (const t of s.tags) add(t, "script", "scripts." + s.name);
+  for (const t of tags) add(t.name, "use case", t.tools.join(", "));
+  const kinds = ["all", "server", "tool", "script", "use case"];
+  $("tg-kinds").replaceChildren(...kinds.map((k) => h("button", { "aria-pressed": String(state.kind === k), onclick: () => { state.kind = k; loadTags(); } }, k)));
+  const look = { server: "", tool: "mid", script: "gray", "use case": "rosa" };
+  const list = [...rows.values()].filter((r) => state.kind === "all" || r.kind === state.kind).sort((a, b) => a.name.localeCompare(b.name));
+  $("tags").replaceChildren(...(list.length ? list.map((r) => {
+    const custom = r.kind === "use case" && tags.find((t) => t.name === r.name);
+    return h("tr", {}, h("td", {}, h("span", { class: "tag " + look[r.kind] }, r.name), custom && custom.description ? h("div", { class: "muted" }, custom.description) : ""),
+      h("td", { class: "muted" }, r.kind), h("td", { style: "font-size:13px" }, [...r.covers].join(", ")),
+      h("td", { style: "text-align:right;white-space:nowrap" }, custom ? [h("button", { onclick: () => { $("tag-name").value = custom.name; $("tag-desc").value = custom.description; $("tag-tools").value = custom.tools.join("\n"); $("tag-name").focus(); } }, "Edit"), " ", h("button", { class: "danger", onclick: () => deleteTag(custom.name) }, "Delete")] : ""));
+  }) : [empty(4, "No tags yet.")]));
+}
+async function loadServersQuiet() { state.servers = await api("GET", "/servers"); }
+async function loadScriptsQuiet() { state.scripts = (await api("GET", "/scripts?workspace=" + ws())).scripts; }
 $("tag-save").onclick = () => busy($("tag-save"), $("tag-err"), async () => {
   const tools = $("tag-tools").value.split(/[\s,]+/).map((p) => p.trim()).filter(Boolean);
-  await api("PUT", `/tags/${encodeURIComponent($("tag-name").value.trim())}?workspace=${tagWs()}`, { description: $("tag-desc").value, tools });
+  await api("PUT", `/tags/${encodeURIComponent($("tag-name").value.trim())}?workspace=${ws()}`, { description: $("tag-desc").value, tools });
   $("tag-name").value = ""; $("tag-desc").value = ""; $("tag-tools").value = "";
   await loadTags();
 });
 async function deleteTag(name) {
   if (!confirm(`Delete tag ${name}? Its tools stay; only the group goes.`)) return;
-  try { await api("DELETE", `/tags/${encodeURIComponent(name)}?workspace=${tagWs()}`); await loadTags(); } catch (e) { $("tag-err").textContent = e.message; }
+  try { await api("DELETE", `/tags/${encodeURIComponent(name)}?workspace=${ws()}`); await loadTags(); } catch (e) { $("tag-err").textContent = e.message; }
 }
 
+// ---- network --------------------------------------------------------------------------
+async function loadNetwork() {
+  await loadServersQuiet();
+  const details = await Promise.all(state.servers.map((s) => api("GET", "/servers/" + encodeURIComponent(s.name)).catch(() => s)));
+  $("nw-rows").replaceChildren(...(details.length ? details.map((s) => {
+    const n = s.network || { mode: s.networkMode, seen: {} };
+    const seen = Object.entries(n.seen || {});
+    const refused = seen.filter(([, v]) => v.denied);
+    const mode = { learn: ["learning", "rosa"], list: ["listed", ""], none: ["no network", "gray"] }[n.mode] || ["—", "gray"];
+    return h("tr", {}, h("td", { class: "name" }, s.name), h("td", {}, h("span", { class: "tag " + mode[1] }, mode[0])),
+      h("td", { style: "font-size:13px" }, seen.filter(([, v]) => v.count > v.denied).map(([k]) => k).join(", ") || h("span", { class: "muted" }, "none yet")),
+      h("td", { style: "font-size:13px" }, refused.length ? h("span", { class: "err" }, refused.map(([k, v]) => `${k}: ${v.reason || ""}`).join("; ")) : "—"),
+      h("td", { style: "text-align:right" }, h("button", { onclick: () => { state.openServer = s.name; location.hash = "#/servers"; } }, n.mode === "learn" ? "Lock" : "Edit")));
+  }) : [empty(5, "No servers.")]));
+}
+
+// ---- secrets --------------------------------------------------------------------------
+async function loadSecrets() {
+  const { canStore, secrets } = await api("GET", "/secrets");
+  $("count-secrets").textContent = secrets.length;
+  $("store-note").textContent = canStore ? "Keys and sessions servers use. Encrypted at rest and never shown again; replace one by saving a new value."
+    : "This server has no COMPOSER_SECRET_KEY: keys can only come from its environment.";
+  $("secrets").replaceChildren(...(secrets.length ? secrets.map((s) => h("tr", {},
+    h("td", { class: "name" }, s.name), h("td", {}, s.usedBy.join(", ") || h("span", { class: "muted" }, "—")),
+    h("td", { class: "muted" }, new Date(s.updatedAt).toLocaleString()),
+    h("td", { style: "text-align:right;white-space:nowrap" }, h("button", { onclick: () => { $("sec-name").value = s.name; $("sec-value").focus(); } }, "Replace"), " ",
+      h("button", { class: "danger", onclick: () => deleteSecret(s.name) }, "Delete")))) : [empty(4, "No secrets stored.")]));
+}
+$("sec-save").onclick = () => busy($("sec-save"), $("sec-err"), async () => {
+  await api("PUT", "/secrets/" + encodeURIComponent($("sec-name").value.trim()), { value: $("sec-value").value });
+  $("sec-name").value = ""; $("sec-value").value = "";
+  await loadSecrets();
+});
 async function deleteSecret(name) {
   if (!confirm(`Delete secret ${name}? Servers that use it stop connecting.`)) return;
   try { await api("DELETE", "/secrets/" + encodeURIComponent(name)); await loadSecrets(); } catch (e) { $("sec-err").textContent = e.message; }
 }
 
+// ---- sign-in, add, remove -------------------------------------------------------------
 async function signInAgain(name) {
   // Opened now, while the click still counts, and pointed at the sign-in once it is known.
   const tab = window.open("about:blank", "_blank");
@@ -301,24 +687,17 @@ async function signInAgain(name) {
   } catch (e) { tab && tab.close(); alert(e.message); }
 }
 
-// Sign-in through an adapter: the tab shows the site in a browser on the server; this page
-// waits for the adapter to capture the session, then reloads the server list.
+// Sign-in through an adapter: the tab shows the site; this page waits for the adapter to
+// capture the session, then reloads the servers.
 async function adapterSignIn(name, tab) {
   const { id, link } = await api("POST", `/servers/${encodeURIComponent(name)}/signin-link`);
   tab.location = link;
-  $("banner").hidden = false;
-  $("banner-text").textContent = `Sign in to ${name} in the new tab. This page updates when it is done.`;
-  $("banner-go").hidden = true;
+  banner(`Sign in to ${name} in the new tab. This page updates when it is done.`);
   for (;;) {
     await new Promise((r) => setTimeout(r, 2000));
     const s = await api("GET", `/signin/${encodeURIComponent(id)}`);
     if (s.state === "waiting") continue;
-    $("banner-text").textContent = s.state === "done"
-      ? `Signed in to ${name}: stored ${s.stored.join(", ")}.`
-      : `Sign-in to ${name} failed: ${s.error}`;
-    $("banner-go").hidden = false;
-    $("banner-go").textContent = "Close";
-    $("banner-go").onclick = () => { $("banner").hidden = true; };
+    banner(s.state === "done" ? `Signed in to ${name}: stored ${s.stored.join(", ")}.` : `Sign-in to ${name} failed: ${s.error}`, "Close", () => { $("banner").hidden = true; });
     if (tab && !tab.closed) tab.close();
     return loadServers();
   }
@@ -328,7 +707,7 @@ $("logout").onclick = async () => { await api("POST", "/logout").catch(() => {})
 
 async function removeServer(name) {
   if (!confirm(`Remove ${name}? Its folder and the keys named after it are deleted.`)) return;
-  try { await api("DELETE", "/servers/" + encodeURIComponent(name)); await Promise.all([loadServers(), loadSecrets()]); }
+  try { await api("DELETE", "/servers/" + encodeURIComponent(name)); state.openServer = null; await loadServers(); }
   catch (e) { alert(e.message); }
 }
 
@@ -342,9 +721,9 @@ function suggestName(input, d) {
 
 function envRow(name = "", value = "") {
   const row = h("div", { class: "row" },
-    h("input", { placeholder: "NAME", value: name }),
-    h("input", { class: "grow", type: "password", autocomplete: "off", placeholder: "value", value }),
-    h("button", { onclick: () => row.remove() }, "×"));
+    h("input", { placeholder: "NAME", value: name, "aria-label": "Variable name" }),
+    h("input", { class: "grow", type: "password", autocomplete: "off", placeholder: "value", value, "aria-label": "Variable value" }),
+    h("button", { onclick: () => row.remove(), "aria-label": "Remove variable" }, "×"));
   $("env-rows").append(row);
 }
 $("env-add").onclick = () => envRow();
@@ -400,92 +779,18 @@ $("add").onclick = () => busy($("add"), $("add-err"), async () => {
     return;
   }
   const server = await api("POST", "/servers", body);
-  $("found").hidden = true; $("input").value = ""; $("key").value = "";
+  $("found").hidden = true; $("add-panel").hidden = true; $("input").value = ""; $("key").value = "";
+  detail[server.name] = server; state.openServer = server.name;
   await Promise.all([loadServers(), loadSecrets()]);
-  renderReview(server);
 });
 
 window.addEventListener("message", async (e) => {
   if (e.origin !== location.origin || e.data !== "composer-oauth") return;
   $("add-err").textContent = "";
-  $("found").hidden = true;
-  await Promise.all([loadServers(), loadSecrets()]);
+  $("found").hidden = true; $("add-panel").hidden = true;
   const name = $("name").value.trim();
-  if (name) openReview(name).catch(() => {});
-});
-
-let reviewing = null;
-// The tools' own tags as last loaded: kept when the tool list cannot be shown.
-let reviewToolTags = {};
-async function openReview(name) { renderReview(await api("GET", "/servers/" + encodeURIComponent(name))); }
-function renderReview(s) {
-  reviewing = s.name;
-  $("review").hidden = false; $("review-err").textContent = "";
-  $("review-name").textContent = s.name;
-  reviewToolTags = s.toolTags || {};
-  $("server-tags").value = (s.tags || []).join(", ");
-  $("retag-note").textContent = s.retagged ? "These were set here and replace the manifest's." : s.inGit ? "Saving here overrides the manifest in git." : "";
-  $("reset-tags").hidden = !s.retagged;
-  if (s.network) renderNetwork(s);
-  if (!s.connected) { $("review-rows").replaceChildren(h("tr", {}, h("td", { colspan: 4, class: "bad" }, s.error || "not connected"))); return; }
-  $("review-rows").replaceChildren(...s.toolList.map((t) => {
-    const sel = h("select", { "data-tool": t.name }, ...["read", "write-soft", "write-hard"].map((c) => h("option", { value: c }, c)));
-    sel.value = t.risk === "unclassified" ? t.suggested : t.risk;
-    return h("tr", {},
-      h("td", {}, h("b", {}, t.name), h("div", { class: "muted" }, (t.description || "").slice(0, 200))),
-      h("td", {}, sel, t.risk === "unclassified" ? h("div", { class: "muted" }, "suggested") : ""),
-      h("td", { class: t.pin === "ok" ? "ok" : "bad" }, t.pin),
-      h("td", {}, h("input", { "data-tool-tags": t.name, value: ((s.toolTags || {})[t.name] || []).join(", "), placeholder: "own tags", style: "width:100%" }),
-        h("div", { class: "muted" }, "found by: ", chips(t.tags))));
-  }));
-  $("review").scrollIntoView({ behavior: "smooth" });
-}
-
-// Where its processes went, and the list that would allow just that.
-function renderNetwork(s) {
-  const n = s.network, seen = Object.entries(n.seen || {});
-  const mode = { learn: "Learning: any public host is allowed and recorded.", none: "No network.", list: "Only the hosts listed." }[n.mode];
-  const set = (network) => (ev) => busy(ev.target, $("net-err"), async () => {
-    renderReview(await api("PUT", `/servers/${encodeURIComponent(s.name)}/network`, { network }));
-  });
-  $("review-net").replaceChildren(
-    h("h3", {}, "Network"),
-    h("p", { class: "muted" }, mode, Array.isArray(n.network) ? " " + n.network.join(", ") : ""),
-    seen.length
-      ? h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Host"), h("th", {}, "Connections"), h("th", {}, "Refused"))),
-          h("tbody", {}, ...seen.map(([host, v]) => h("tr", {},
-            h("td", {}, h("code", {}, host)), h("td", {}, String(v.count)),
-            h("td", { class: v.denied ? "bad" : "muted" }, v.denied ? `${v.denied}: ${v.reason || ""}` : "—")))))
-      : h("p", { class: "muted" }, "No connections seen yet."),
-    n.suggested.length ? h("p", {}, "Suggested list: ", h("code", {}, n.suggested.join(", "))) : "",
-    s.inGit
-      ? h("p", { class: "muted" }, "Kept in git: set ", h("code", {}, "network:"), " under ", h("code", {}, "upstream:"), " in its manifest.")
-      : h("div", { class: "row" },
-          n.suggested.length ? h("button", { class: "primary", onclick: set(n.suggested) }, "Allow only these") : "",
-          h("button", { onclick: set("learn") }, "Learn"),
-          h("button", { onclick: set("none") }, "No network")),
-    h("div", { class: "err", id: "net-err" }));
-}
-$("pin").onclick = () => busy($("pin"), $("review-err"), async () => {
-  const risk = {};
-  for (const sel of $("review-rows").querySelectorAll("select")) risk[sel.dataset.tool] = sel.value;
-  renderReview(await api("POST", `/servers/${encodeURIComponent(reviewing)}/review`, { risk }));
-  await loadServers();
-});
-$("review-close").onclick = () => { $("review").hidden = true; };
-$("save-tags").onclick = () => busy($("save-tags"), $("tags-err"), async () => {
-  const inputs = $("review-rows").querySelectorAll("input[data-tool-tags]");
-  const tool_tags = inputs.length ? {} : reviewToolTags;
-  for (const input of inputs) {
-    const tags = words(input.value);
-    if (tags.length) tool_tags[input.dataset.toolTags] = tags;
-  }
-  renderReview(await api("PUT", `/servers/${encodeURIComponent(reviewing)}/tags`, { tags: words($("server-tags").value), tool_tags }));
-  await loadServers();
-});
-$("reset-tags").onclick = () => busy($("reset-tags"), $("tags-err"), async () => {
-  renderReview(await api("DELETE", `/servers/${encodeURIComponent(reviewing)}/tags`));
-  await loadServers();
+  if (name) state.openServer = name;
+  await Promise.all([loadServers(), loadSecrets()]);
 });
 
 // A session (from signing in) or a saved token opens the app; otherwise ask for a token.

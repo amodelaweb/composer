@@ -184,6 +184,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let judge = Arc::new(judge::Judge::load(&models)?);
     // Events triggers emit and agents subscribe to.
     let bus = Arc::new(events::Bus::new(store.clone()));
+    let (admin_runs, admin_bus) = (run_log.clone(), bus.clone());
     // Run limits are deployment settings (`COMPOSER_RUN_*`); a bad value stops startup.
     let limits = runtime::Limits::from_env().map_err(anyhow::Error::msg)?;
     tracing::info!("{}", limits.describe());
@@ -251,8 +252,11 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let health = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
     // Add, review and remove servers and their keys from a browser while the server runs.
     // Sign-in: a session from `login`, or a bearer token with `approve`.
-    let admin =
-        Arc::new(admin::Admin::new(registry.clone(), secrets.clone(), auth.clone()).with_scripts(library.clone()));
+    let admin = Arc::new(
+        admin::Admin::new(registry.clone(), secrets.clone(), auth.clone())
+            .with_scripts(library.clone())
+            .with_activity(admin_runs, admin_bus),
+    );
     let admin_api = admin::api(admin.clone());
     // With a login, MCP clients need only this URL: the Composer registers them and issues
     // their tokens after a sign-in at the provider.

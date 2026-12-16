@@ -51,6 +51,49 @@ impl RunLog {
         stats(lines, days, workspace)
     }
 
+    /// Runs per hour over the last `hours`, oldest first: `{hour, ok, failed}`, `hour` in ms.
+    pub fn hourly(&self, hours: u64, workspace: Option<&str>) -> Vec<Value> {
+        let now = now_ms();
+        let start = (now / 3_600_000).saturating_sub(hours.saturating_sub(1)) * 3_600_000;
+        let mut buckets: Vec<(u64, u64)> = vec![(0, 0); hours as usize];
+        for v in self.since(start) {
+            if v["type"] == "call" || !in_workspace(&v, workspace) {
+                continue;
+            }
+            let i = ((v["ts"].as_u64().unwrap_or(0).saturating_sub(start)) / 3_600_000) as usize;
+            if let Some(b) = buckets.get_mut(i) {
+                if v["ok"].as_bool().unwrap_or(false) { b.0 += 1 } else { b.1 += 1 }
+            }
+        }
+        buckets
+            .iter()
+            .enumerate()
+            .map(|(i, (ok, failed))| json!({"hour": start + i as u64 * 3_600_000, "ok": ok, "failed": failed}))
+            .collect()
+    }
+
+    /// The latest `limit` runs, newest first.
+    pub fn recent(&self, limit: usize, workspace: Option<&str>) -> Vec<Value> {
+        let all = self.store.list(NS, "", usize::MAX).unwrap_or_default();
+        all.into_iter()
+            .rev()
+            .map(|i| i.value)
+            .filter(|v| v["type"] != "call" && in_workspace(v, workspace))
+            .take(limit)
+            .collect()
+    }
+
+    /// Records written at or after `ms`.
+    fn since(&self, ms: u64) -> impl Iterator<Item = Value> {
+        let from = format!("{ms:020}");
+        self.store
+            .list(NS, "", usize::MAX)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(move |i| i.key >= from)
+            .map(|i| i.value)
+    }
+
     /// One execute. `code` is what the agent sent: the snippet, or the script invocation.
     #[allow(clippy::too_many_arguments)]
     pub fn record(
@@ -172,6 +215,11 @@ impl Agg {
 
 fn round(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
+}
+
+/// Records written before workspaces existed count as `default`.
+fn in_workspace(v: &Value, workspace: Option<&str>) -> bool {
+    workspace.is_none_or(|w| v["workspace"].as_str().unwrap_or(crate::auth::DEFAULT_WORKSPACE) == w)
 }
 
 /// Usage over the last `days`: runs, scripts versus raw code, per-tool calls, estimated tokens,

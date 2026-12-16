@@ -179,6 +179,38 @@ impl Issuer {
     }
 }
 
+/// Apps registered to sign in here: `{id, name, redirectUris, registeredAt}`.
+pub fn registered(store: &dyn MemoryStore) -> Vec<Value> {
+    store
+        .list(NS, "client:", MAX_CLIENTS)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| {
+            json!({
+                "id": i.key.trim_start_matches("client:"),
+                "name": i.value["name"],
+                "redirectUris": i.value["redirect_uris"],
+                "registeredAt": i.updated_at,
+            })
+        })
+        .collect()
+}
+
+/// Forgets app `id` and every token issued to it; false when there is no such app.
+pub fn revoke(store: &dyn MemoryStore, id: &str) -> Result<bool, String> {
+    if !store.delete(NS, &format!("client:{id}"))? {
+        return Ok(false);
+    }
+    for prefix in ["access:", "refresh:", "code:"] {
+        for item in store.list(NS, prefix, usize::MAX)? {
+            if item.value["client"] == id {
+                store.delete(NS, &item.key)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Routes, all public: they are how a client gets a token in the first place.
 pub fn router(issuer: Arc<Issuer>) -> Router {
     Router::new()
