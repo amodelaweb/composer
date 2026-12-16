@@ -537,7 +537,10 @@ impl Entry {
         // A home of its own: the server's is hidden from jailed processes, and tools that read
         // their session from a file get it written there.
         let jailed = crate::egress::current().is_some();
-        let home = (jailed || !self.spec.files.is_empty()).then(|| homes_dir().join(&self.name));
+        // Absolute: children start in it, so a relative HOME would point inside itself.
+        let home = (jailed || !self.spec.files.is_empty())
+            .then(|| std::path::absolute(homes_dir().join(&self.name)))
+            .transpose()?;
         if let Some(h) = &home {
             std::fs::create_dir_all(h).with_context(|| format!("creating {}", h.display()))?;
             crate::signin::write_files(h, &self.spec.files, crate::secrets::lookup)?;
