@@ -20,7 +20,7 @@ const MAX_LIMIT: usize = 100;
 
 /// The `search` tool description: compact SDL so the agent never needs introspection.
 pub const SEARCH_DESCRIPTION: &str = "Query the catalog of upstream MCP servers, their tools and saved scripts with GraphQL. Start with { find(query: \"what you want to do\") { kind name summary typescript } }: it ranks saved scripts, capability verbs (mail, calendar, tasks) and upstream tools by your words and returns each one's TypeScript interface, ready to call in execute. A saved script costs less than new code. Select only the fields you need; { declarations(upstream: \"todoist\") } gives a whole upstream. Tools with risk unclassified are denied.
-type Query { find(query: String!, limit: Int = 5): [Hit!]!  triggers: JSON!  capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, limit: Int = 20): [Tool!]! }
+type Query { find(query: String!, limit: Int = 5): [Hit!]!  triggers: JSON!  grants: JSON!  capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, limit: Int = 20): [Tool!]! }
 type Upstream { name: String!  namespace: String!  connected: Boolean!  error: String  toolCount: Int!  tools(match: String, limit: Int = 20): [Tool!]! }
 type Script { name: String!  description: String!  signature: String!  enabled: Boolean!  tool: Boolean!  uses: JSON!  inputSchema: JSON! }
 type Proposal { id: String!  tool: String!  args: JSON!  reason: String!  status: String!  result: JSON  error: String  createdAt: Int! }
@@ -128,7 +128,7 @@ impl Query {
             let Ok(tools) = e.snapshot() else { continue };
             for t in &tools {
                 if let Some(rank) = rank(&words, &tool_fields(&e, t)) {
-                    let info = info(&e, t);
+                    let info = info(&e, t, registry.rule_for(workspace(ctx), &e, &t.name, e.risk_of(&t.name)));
                     hits.push((
                         rank,
                         Hit {
@@ -210,6 +210,12 @@ impl Query {
         scripts::load(&ctx.data_unchecked::<ScriptsDir>().0).1
     }
 
+    /// What runs without asking in this workspace because a human said so in an approval
+    /// prompt: one tool, or every tool of a risk class on a server. Revoke with `composer revoke`.
+    async fn grants(&self, ctx: &Context<'_>) -> Json<Value> {
+        Json(serde_json::to_value(registry(ctx).grants.list(workspace(ctx))).unwrap_or_default())
+    }
+
     /// Writes waiting for (or decided by) a human, newest first. Status: pending, running, done, failed, rejected, expired.
     async fn proposals(&self, ctx: &Context<'_>, status: Option<String>) -> Vec<ProposalInfo> {
         registry(ctx).approvals.list(workspace(ctx), status.as_deref()).into_iter().map(ProposalInfo::from).collect()
@@ -249,7 +255,7 @@ impl Query {
                 None => true,
             })
             .collect();
-        find(entries.iter().map(|e| e.as_ref()), pattern.as_deref(), limit)
+        find(ctx, entries.iter().map(|e| e.as_ref()), pattern.as_deref(), limit)
     }
 }
 
@@ -274,8 +280,13 @@ impl Upstream {
     async fn tool_count(&self) -> usize {
         self.entry.snapshot().map_or(0, |t| t.len())
     }
-    async fn tools(&self, #[graphql(name = "match")] pattern: Option<String>, limit: Option<i32>) -> Vec<ToolInfo> {
-        find(std::iter::once(self.entry.as_ref()), pattern.as_deref(), limit)
+    async fn tools(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "match")] pattern: Option<String>,
+        limit: Option<i32>,
+    ) -> Vec<ToolInfo> {
+        find(ctx, std::iter::once(self.entry.as_ref()), pattern.as_deref(), limit)
     }
 }
 
@@ -366,7 +377,12 @@ fn registry<'a>(ctx: &Context<'a>) -> &'a Registry {
     ctx.data_unchecked::<Arc<Registry>>()
 }
 
-fn find<'a>(entries: impl Iterator<Item = &'a Entry>, pattern: Option<&str>, limit: Option<i32>) -> Vec<ToolInfo> {
+fn find<'a>(
+    ctx: &Context<'_>,
+    entries: impl Iterator<Item = &'a Entry>,
+    pattern: Option<&str>,
+    limit: Option<i32>,
+) -> Vec<ToolInfo> {
     let limit = limit.map_or(DEFAULT_LIMIT, |l| (l.max(0) as usize).min(MAX_LIMIT));
     let query = pattern.map(words).unwrap_or_default();
     let mut hits: Vec<(Rank, ToolInfo)> = Vec::new();
@@ -375,7 +391,8 @@ fn find<'a>(entries: impl Iterator<Item = &'a Entry>, pattern: Option<&str>, lim
         for t in &tools {
             let rank = if query.is_empty() { Some(Rank(1, 0)) } else { rank(&query, &tool_fields(e, t)) };
             if let Some(r) = rank {
-                hits.push((r, info(e, t)));
+                let rule = registry(ctx).rule_for(workspace(ctx), e, &t.name, e.risk_of(&t.name));
+                hits.push((r, info(e, t, rule)));
             }
         }
     }
@@ -454,7 +471,8 @@ fn capital(s: &str) -> String {
     c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
 }
 
-fn info(e: &Entry, t: &Tool) -> ToolInfo {
+/// `rule` is the autonomy in force for the caller's workspace (`Registry::rule_for`).
+fn info(e: &Entry, t: &Tool, rule: Option<Rule>) -> ToolInfo {
     let name = format!("{}.{}", e.namespace, js_name(&t.name));
     let risk = e.risk_of(&t.name).to_string();
     let pin = e.pin_of(t);
@@ -464,9 +482,9 @@ fn info(e: &Entry, t: &Tool) -> ToolInfo {
         typescript: dts::tool_typescript(&e.namespace, t),
         signature: format!("{name}({})", ts_type(&schema)),
         summary: description.lines().next().unwrap_or("").chars().take(120).collect(),
-        mode: match policy::decide(&e.name, t, &risk, pin, e.autonomy.get(t.name.as_ref()), &Value::Null, 0) {
+        mode: match policy::decide(&e.name, t, &risk, pin, rule.as_ref(), &Value::Null, 0) {
             Decision::Allow => "auto",
-            Decision::Approve(_) if e.autonomy.get(t.name.as_ref()).is_some_and(Rule::has_conditions) => "conditional",
+            Decision::Approve(_) if rule.as_ref().is_some_and(Rule::has_conditions) => "conditional",
             Decision::Approve(_) => "approve",
             Decision::Deny(_) => "deny",
         }

@@ -38,6 +38,8 @@ const USAGE: &str = "usage:
   composer proposals                    list writes waiting for approval
   composer approve <id>                 show a proposal, confirm, and run it
   composer reject <id>                  reject a proposal
+  composer grants                       list what runs without asking, given from approval prompts
+  composer revoke <id>                  take a grant back
   composer add [name | path | git-url[#subdir]]   install a plugin (no argument lists official ones)
   composer lint [script...] [--no-typecheck]      check saved scripts against what is connected, and typecheck them
   composer scripts [list | enable <name>|--all | disable <name>|--all]
@@ -97,6 +99,8 @@ async fn main() -> anyhow::Result<()> {
         Some("proposals") if args.len() == 1 => proposals().await,
         Some("approve") if args.len() == 2 => decide_proposal(&args[1], true).await,
         Some("reject") if args.len() == 2 => decide_proposal(&args[1], false).await,
+        Some("grants") if args.len() == 1 => grants().await,
+        Some("revoke") if args.len() == 2 => revoke(&args[1]).await,
         _ => bail!("{USAGE}"),
     }
 }
@@ -123,6 +127,8 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let mut registry = registry::Registry::load(plugins).await?;
     // Pending proposals live in the store, so a restart does not lose them.
     registry.approvals = policy::approvals::Approvals::with_store(store.clone()).map_err(anyhow::Error::msg)?;
+    // Autonomy given from approval prompts, per workspace.
+    registry.grants = policy::grants::Grants::with_store(store.clone()).map_err(anyhow::Error::msg)?;
     let registry = Arc::new(registry);
     let scripts_dir = scripts_dir(plugins);
     let catalog = server::catalog::schema(registry.clone(), scripts_dir.clone(), PathBuf::from(&log_path));
@@ -131,6 +137,8 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         .route("/approvals/{id}", axum::routing::get(show_proposal))
         .route("/approvals/{id}/approve", axum::routing::post(approve))
         .route("/approvals/{id}/reject", axum::routing::post(reject))
+        .route("/grants", axum::routing::get(list_grants))
+        .route("/grants/{id}/revoke", axum::routing::post(revoke_grant))
         .with_state(registry.clone())
         .layer(middleware::from_fn_with_state((auth.clone(), &["approve"][..]), authenticate));
     let run_log = Arc::new(telemetry::RunLog::new(log_path.into()));
@@ -443,6 +451,17 @@ async fn approve(State(r): Reg, who: Who, id: Id) -> Reply {
     }
 }
 
+async fn list_grants(State(r): Reg, who: Who) -> axum::Json<Vec<policy::grants::Grant>> {
+    axum::Json(r.grants.list(&who.workspace))
+}
+
+async fn revoke_grant(State(r): Reg, who: Who, id: Id) -> Reply {
+    match r.grants.revoke(&who.workspace, &id_of(id)) {
+        Ok(()) => (StatusCode::OK, axum::Json(serde_json::json!({"status": "revoked"}))),
+        Err(e) => (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": e}))),
+    }
+}
+
 async fn reject(State(r): Reg, who: Who, id: Id) -> Reply {
     match r.approvals.reject(&who.workspace, &id_of(id)) {
         Ok(()) => (StatusCode::OK, axum::Json(serde_json::json!({"status": "rejected"}))),
@@ -476,6 +495,33 @@ async fn proposals() -> anyhow::Result<()> {
             p["args"]
         );
     }
+    Ok(())
+}
+
+async fn grants() -> anyhow::Result<()> {
+    let (http, base, auth) = approver_client()?;
+    let url = base.replace("/approvals", "/grants");
+    let list: Vec<serde_json::Value> =
+        http.get(&url).header("authorization", auth).send().await?.error_for_status()?.json().await?;
+    if list.is_empty() {
+        println!("no grants: every write asks");
+    }
+    for g in list {
+        let what = match (g["tool"].as_str(), g["risk"].as_str()) {
+            (Some(tool), _) => format!("{}.{tool}", g["namespace"].as_str().unwrap_or("")),
+            (None, Some(risk)) => format!("every {risk} tool of {}", g["namespace"].as_str().unwrap_or("")),
+            _ => "?".into(),
+        };
+        println!("{}  {what}  (by {})", g["id"].as_str().unwrap_or(""), g["by"].as_str().unwrap_or(""));
+    }
+    Ok(())
+}
+
+async fn revoke(id: &str) -> anyhow::Result<()> {
+    let (http, base, auth) = approver_client()?;
+    let url = format!("{}/{id}/revoke", base.replace("/approvals", "/grants"));
+    let res: serde_json::Value = http.post(url).header("authorization", auth).send().await?.json().await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }
 

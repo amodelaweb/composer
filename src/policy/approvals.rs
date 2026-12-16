@@ -211,7 +211,7 @@ fn save(store: &Arc<dyn MemoryStore>, p: &Proposal) {
     }
 }
 
-fn random_id() -> String {
+pub(crate) fn random_id() -> String {
     let mut buf = [0u8; 8];
     std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)).expect("read /dev/urandom");
     hex::encode(buf)

@@ -250,9 +250,7 @@ impl Composer {
         let channel = channel(&ctx);
         if let Some(id) = state {
             let Some(mut run) = self.paused.take(&id) else {
-                return CallToolResponse::Complete(CallToolResult::structured(
-                    json!({"result": null, "error": "this question expired or was already answered; run the snippet again", "logs": []}),
-                ));
+                return failed("this question expired or was already answered; run the snippet again".into());
             };
             if let Some(reply) = run.waiting.take() {
                 let _ = reply.send(retry_answer(responses.as_ref()));
@@ -415,7 +413,8 @@ impl Composer {
                     let out = handle.block_on(registry.call(&ws, ns, tool, args.clone(), call_ask.clone()))?;
                     match (&call_ask, out.get("status").and_then(Value::as_str)) {
                         (Some(ask), Some("pending")) if host_approvals => {
-                            approve_in_chat(&registry, &handle, ask, &ws, ns, tool, &args, out)
+                            let by = client.as_deref().unwrap_or("agent");
+                            approve_in_chat(&registry, &handle, ask, &ws, by, ns, tool, &args, out)
                         }
                         _ => Ok(out),
                     }
@@ -486,7 +485,10 @@ impl Composer {
                     // An approvals view gets the live queue, so the human decides on current data.
                     if let Some(view) = result.as_mut().and_then(|r| r.get_mut("$view")).filter(|v| v["type"] == "approvals") {
                         let queue: Vec<Value> = self.registry.approvals.list(&run.workspace, Some("pending")).into_iter()
-                            .map(|p| json!({"id": p.id, "tool": format!("{}.{}", p.namespace, registry::js_name(&p.tool)), "args": p.args, "reason": p.reason}))
+                            .map(|p| {
+                                let risk = self.registry.by_namespace(&run.workspace, &p.namespace).map(|e| e.risk_of(&p.tool).to_string());
+                                json!({"id": p.id, "tool": format!("{}.{}", p.namespace, registry::js_name(&p.tool)), "server": p.namespace, "risk": risk, "args": p.args, "reason": p.reason})
+                            })
                             .collect();
                         view["proposals"] = json!(queue);
                     }
@@ -494,7 +496,7 @@ impl Composer {
                     if run.view {
                         fit_view(&mut body);
                     }
-                    return CallToolResponse::Complete(CallToolResult::structured(body));
+                    return CallToolResponse::Complete(run_result(body));
                 }
                 Some((question, reply)) = run.questions.recv() => match &channel {
                     Channel::Request(peer) => {
@@ -516,13 +518,88 @@ impl Composer {
     }
 }
 
-/// A write is pending: ask the human right here, then run or reject it.
+/// How a human settled a pending write.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Verdict {
+    Once,
+    /// Run it, and let this tool run without asking in this workspace from now on.
+    AlwaysTool,
+    /// Run it, and let every tool of its class on this connection run without asking here.
+    AlwaysClass,
+    Reject,
+}
+
+impl Verdict {
+    fn parse(decision: &str) -> Option<Self> {
+        Some(match decision {
+            "approve" => Verdict::Once,
+            "always" => Verdict::AlwaysTool,
+            "always-class" => Verdict::AlwaysClass,
+            "reject" => Verdict::Reject,
+            _ => return None,
+        })
+    }
+}
+
+/// Runs or rejects proposal `id`, giving the grant an "always" verdict asks for first.
+async fn settle(registry: &Registry, workspace: &str, id: &str, verdict: Verdict, by: &str) -> Result<Value, String> {
+    if verdict == Verdict::Reject {
+        registry.approvals.reject(workspace, id)?;
+        return Err("rejected".into());
+    }
+    let p = registry.approvals.get(workspace, id).ok_or_else(|| format!("no proposal {id}"))?;
+    let risk = registry.by_namespace(workspace, &p.namespace).map(|e| e.risk_of(&p.tool).to_string());
+    match (verdict, risk.as_deref()) {
+        (Verdict::AlwaysTool, _) => {
+            registry.grants.give(workspace, &p.namespace, Some(&p.tool), None, by);
+        }
+        // Class-wide grants stop at write-soft: write-hard tools are granted one by one.
+        (Verdict::AlwaysClass, Some("write-soft")) => {
+            registry.grants.give(workspace, &p.namespace, None, Some("write-soft"), by);
+        }
+        (Verdict::AlwaysClass, _) => return Err("only write-soft tools can be allowed as a class".into()),
+        _ => {}
+    }
+    registry.approve(workspace, id).await
+}
+
+/// Arguments as a human reads them: one `name: value` line each, long values cut.
+fn describe_args(args: &Value) -> String {
+    const MAX_LINES: usize = 12;
+    const MAX_VALUE: usize = 200;
+    let show = |v: &Value| {
+        let text = match v {
+            Value::String(s) => s.replace('\n', " ⏎ "),
+            other => other.to_string(),
+        };
+        if text.chars().count() > MAX_VALUE {
+            format!("{}…", text.chars().take(MAX_VALUE).collect::<String>())
+        } else {
+            text
+        }
+    };
+    match args.as_object() {
+        Some(map) if !map.is_empty() => {
+            let mut lines: Vec<String> =
+                map.iter().take(MAX_LINES).map(|(k, v)| format!("  {k}: {}", show(v))).collect();
+            if map.len() > MAX_LINES {
+                lines.push(format!("  … {} more", map.len() - MAX_LINES));
+            }
+            lines.join("\n")
+        }
+        _ if args.is_null() || args.is_object() => "  (no arguments)".into(),
+        _ => format!("  {}", show(args)),
+    }
+}
+
+/// A write is pending: ask the human right here, then run, grant or reject it.
 #[allow(clippy::too_many_arguments)]
 fn approve_in_chat(
     registry: &Arc<Registry>,
     handle: &tokio::runtime::Handle,
     ask: &Arc<AskFn>,
     workspace: &str,
+    by: &str,
     ns: &str,
     tool: &str,
     args: &Value,
@@ -530,22 +607,35 @@ fn approve_in_chat(
 ) -> Result<Value, String> {
     let id = pending["proposalId"].as_str().unwrap_or_default().to_string();
     let reason = pending["reason"].as_str().unwrap_or_default();
-    let args_text = serde_json::to_string_pretty(args).unwrap_or_default();
+    let name = format!("{ns}.{}", registry::js_name(tool));
+    let class = registry.by_namespace(workspace, ns).map(|e| e.risk_of(tool).to_string()).unwrap_or_default();
+    // Readable labels are the values: clients show enum values as they are.
+    let mut choices = vec![("Approve once".to_string(), Verdict::Once)];
+    choices.push((format!("Always allow {name} here"), Verdict::AlwaysTool));
+    if class == "write-soft" {
+        choices.push((format!("Always allow {ns}'s write-soft tools here"), Verdict::AlwaysClass));
+    }
+    choices.push(("Reject".to_string(), Verdict::Reject));
     let question = Question {
-        message: format!("Composer approval: run {ns}.{tool} with these arguments?\n\n{args_text}\n\n({reason})"),
+        message: format!("Run {name}?\n\n{}\n\nWhy it asks: {reason}", describe_args(args)),
         schema: json!({
             "type": "object",
-            "properties": {"decision": {"type": "string", "title": "Decision", "enum": ["approve", "reject"]}},
+            "properties": {"decision": {
+                "type": "string", "title": "Decision",
+                "enum": choices.iter().map(|(label, _)| label.clone()).collect::<Vec<_>>(),
+            }},
             "required": ["decision"]
         }),
     };
     let answer = ask(question);
-    match (answer.action.as_str(), answer.content.as_ref().and_then(|c| c["decision"].as_str())) {
-        ("accept", Some("approve")) => handle.block_on(registry.approve(workspace, &id)),
-        ("accept", Some("reject")) => {
+    let picked = answer.content.as_ref().and_then(|c| c["decision"].as_str());
+    let verdict = choices.iter().find(|(label, _)| Some(label.as_str()) == picked).map(|(_, v)| *v);
+    match (answer.action.as_str(), verdict) {
+        ("accept", Some(Verdict::Reject)) => {
             registry.approvals.reject(workspace, &id)?;
-            Err(format!("{ns}.{tool} was rejected by the user"))
+            Err(format!("{name} was rejected by the user"))
         }
+        ("accept", Some(v)) => handle.block_on(settle(registry, workspace, &id, v, by)),
         // Dismissed: the proposal stays pending for `composer approve`.
         _ => Ok(pending),
     }
@@ -726,7 +816,8 @@ pub struct SearchArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct DecideArgs {
     pub id: String,
-    /// approve or reject
+    /// approve, always (this tool from now on, in this workspace), always-class (every
+    /// write-soft tool of this server, in this workspace) or reject
     pub decision: String,
 }
 
@@ -771,7 +862,32 @@ fn attention(e: &crate::registry::Entry) -> Option<String> {
 }
 
 fn failed(error: String) -> CallToolResponse {
-    CallToolResponse::Complete(CallToolResult::structured(json!({"result": null, "error": error, "logs": []})))
+    CallToolResponse::Complete(run_result(json!({"result": null, "error": error, "logs": []})))
+}
+
+/// A run's `{result, error, logs}` as structured content (views and scripts read that), with
+/// text that reads well where a client shows it raw: the result alone, or `Error: …`, then
+/// logs only when there are any.
+fn run_result(body: Value) -> CallToolResult {
+    let text = readable(&body);
+    let mut out = CallToolResult::structured(body);
+    out.content = vec![rmcp::model::ContentBlock::text(text)];
+    out
+}
+
+fn readable(body: &Value) -> String {
+    let mut text = match (&body["error"], &body["result"]) {
+        (Value::String(e), _) => format!("Error: {e}"),
+        (_, Value::String(s)) => s.clone(),
+        (_, Value::Null) => "(no result)".into(),
+        (_, v) => v.to_string(),
+    };
+    let logs: Vec<&str> = body["logs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !logs.is_empty() {
+        text.push_str("\n\nLogs:\n");
+        text.push_str(&logs.join("\n"));
+    }
+    text
 }
 
 #[tool_handler]
@@ -961,7 +1077,10 @@ impl Composer {
 
     /// Called by the approvals view only (visibility: app). It is the same approval path as
     /// `composer approve`, so it exists only when chat approvals are switched on.
-    #[tool(description = "Approve or reject a pending write from the approvals view.", meta = ui_meta(true))]
+    #[tool(
+        description = "Decide a pending write from the approvals view: approve once, always (this tool runs without asking in this workspace from now on), always-class (every write-soft tool of its server does), or reject.",
+        meta = ui_meta(true)
+    )]
     async fn decide_proposal(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -972,16 +1091,19 @@ impl Composer {
         } else if !self.host_approvals {
             json!({"status": "failed", "error": "approvals in the chat client are off; use `composer approve`"})
         } else {
-            match decision.as_str() {
-                "approve" => match self.registry.approve(&workspace(&ctx), &id).await {
-                    Ok(v) => json!({"status": "done", "result": v}),
-                    Err(e) => json!({"status": "failed", "error": e}),
-                },
-                "reject" => match self.registry.approvals.reject(&workspace(&ctx), &id) {
+            let by = principal(&ctx).map_or_else(|| "agent".to_string(), |p| p.name);
+            match Verdict::parse(&decision) {
+                Some(Verdict::Reject) => match self.registry.approvals.reject(&workspace(&ctx), &id) {
                     Ok(()) => json!({"status": "rejected"}),
                     Err(e) => json!({"status": "failed", "error": e}),
                 },
-                _ => json!({"status": "failed", "error": "decision must be approve or reject"}),
+                Some(v) => match settle(&self.registry, &workspace(&ctx), &id, v, &by).await {
+                    Ok(v) => json!({"status": "done", "result": v}),
+                    Err(e) => json!({"status": "failed", "error": e}),
+                },
+                None => {
+                    json!({"status": "failed", "error": "decision must be approve, always, always-class or reject"})
+                }
             }
         };
         CallToolResponse::Complete(CallToolResult::structured(body))
@@ -1166,11 +1288,8 @@ mod wire {
         ) -> Result<ElicitResult, ErrorData> {
             let ElicitRequestParams::FormElicitationParams { message, .. } = request else { unreachable!() };
             self.asked.lock().unwrap().push(message.lines().next().unwrap_or("").to_string());
-            let content = if message.starts_with("Composer approval") {
-                json!({"decision": "approve"})
-            } else {
-                json!({"choice": "b"})
-            };
+            let content =
+                if message.starts_with("Run ") { json!({"decision": "Approve once"}) } else { json!({"choice": "b"}) };
             let mut r = ElicitResult::new(ElicitationAction::Accept);
             r.content = Some(content);
             Ok(r)
@@ -1522,6 +1641,63 @@ mod wire {
         let polled = request(lab, "events/poll", json!({"name": "lab.logged", "cursor": "0"})).await.unwrap();
         assert_eq!(polled["events"][0]["name"], "lab.logged");
         assert_eq!(polled["events"][0]["data"], json!({"text": "hi"}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn always_allow_lets_a_tool_run_without_asking_until_revoked() {
+        let url = server().await;
+        let (apps, _) = connect(url.clone(), ProtocolVersion::LATEST, true).await;
+        let (quiet, _) = connect_with(url, ProtocolVersion::LATEST, false, false).await;
+        let add = r#"async () => (await notes.add_note({ text: "hi" }))"#;
+        let pending = execute(&quiet, add).await;
+        let id = pending["result"]["proposalId"].as_str().expect("asks the first time").to_string();
+
+        let queue = call(&apps, "show", "() => ui.approvals()").await;
+        assert_eq!(queue["result"]["$view"]["proposals"][0]["risk"], "write-soft");
+        let decide = |decision: &'static str, id: String| {
+            let apps = &apps;
+            async move {
+                apps.call_tool(
+                    CallToolRequestParams::new("decide_proposal")
+                        .with_arguments(json!({"id": id, "decision": decision}).as_object().unwrap().clone()),
+                )
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap()
+            }
+        };
+        assert_eq!(decide("always", id).await, json!({"status": "done", "result": {"added": "hi"}}));
+
+        // From now on it runs, and the catalog says so.
+        assert_eq!(execute(&quiet, add).await["result"], json!({"added": "hi"}));
+        let search = |query: &'static str| {
+            let apps = &apps;
+            async move {
+                let r = apps
+                    .call_tool(
+                        CallToolRequestParams::new("search")
+                            .with_arguments(json!({"query": query}).as_object().unwrap().clone()),
+                    )
+                    .await
+                    .unwrap();
+                r.content[0].as_text().unwrap().text.clone()
+            }
+        };
+        let mode = search(r#"{ tools(match: "add_note") { mode } }"#).await;
+        assert!(mode.contains(r#""mode":"auto""#), "{mode}");
+        let grants = search("{ grants }").await;
+        assert!(grants.contains(r#""tool":"add_note""#), "{grants}");
+    }
+
+    #[test]
+    fn results_read_well_as_text() {
+        assert_eq!(super::readable(&json!({"result": {"a": 1}, "error": null, "logs": []})), r#"{"a":1}"#);
+        assert_eq!(super::readable(&json!({"result": "done", "error": null, "logs": ["x"]})), "done\n\nLogs:\nx");
+        assert_eq!(super::readable(&json!({"result": null, "error": "boom", "logs": []})), "Error: boom");
+        let args = super::describe_args(&json!({"to": "a@x.com", "body": "line 1\nline 2", "n": 3}));
+        assert_eq!(args, "  body: line 1 ⏎ line 2\n  n: 3\n  to: a@x.com");
+        assert_eq!(super::describe_args(&json!({})), "  (no arguments)");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1969,7 +2145,7 @@ mod wire {
     async fn retry_style_client_answers_and_approves() {
         let (out, asked) = run_as(ProtocolVersion::LATEST).await;
         assert_eq!(out["result"], json!({"c": "b", "r": {"added": "b"}}), "{out}");
-        assert_eq!(asked, ["The agent asks: Pick one", "Composer approval: run notes.add_note with these arguments?"]);
+        assert_eq!(asked, ["The agent asks: Pick one", "Run notes.add_note?"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

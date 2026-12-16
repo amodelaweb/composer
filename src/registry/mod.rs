@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     capabilities,
-    policy::{self, Decision, Pin, Rule, approvals::Approvals},
+    policy::{self, Decision, Pin, Rule, approvals::Approvals, grants::Grants},
     runtime::AskFn,
 };
 
@@ -49,6 +49,9 @@ fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
     if RESERVED.contains(&namespace(&m.name).as_str()) {
         anyhow::bail!("plugin {} would shadow the built-in `{}` namespace; rename it", m.name, namespace(&m.name));
     }
+    if let Some(bad) = m.defaults.keys().find(|k| !policy::RISK_CLASSES.contains(&k.as_str())) {
+        anyhow::bail!("plugin {}: defaults key {bad:?} is not a risk class (read, write-soft, write-hard)", m.name);
+    }
     if let Some(bad) = m.workspaces.iter().find(|w| !crate::auth::valid_workspace(w)) {
         anyhow::bail!("plugin {}: workspace {bad:?} is not a valid name", m.name);
     }
@@ -64,6 +67,7 @@ fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
         risk: m.risk,
         pins,
         autonomy: m.autonomy,
+        defaults: m.defaults,
         spec: m.upstream,
         tools: RwLock::new(Err("not connected".into())),
         version: RwLock::new(None),
@@ -131,6 +135,10 @@ pub struct Manifest {
     /// Per-tool autonomy; tools not listed: reads auto, writes approve.
     #[serde(default)]
     pub autonomy: BTreeMap<String, Rule>,
+    /// Per risk class, for every tool of that class the `autonomy` map does not name, e.g.
+    /// `{ write-soft: auto }` (deletes, being write-hard, still ask).
+    #[serde(default)]
+    pub defaults: BTreeMap<String, policy::Mode>,
     /// Capabilities this plugin implements for an account, through an adapter file.
     #[serde(default)]
     pub provides: Vec<ProvidesSpec>,
@@ -245,6 +253,7 @@ pub struct Entry {
     pub risk: BTreeMap<String, String>,
     pub pins: BTreeMap<String, String>,
     pub autonomy: BTreeMap<String, Rule>,
+    pub defaults: BTreeMap<String, policy::Mode>,
     /// Capability accounts this plugin backs.
     pub provides: Vec<capabilities::Provider>,
     /// Per provided capability: verb -> provider tools it calls.
@@ -393,6 +402,7 @@ impl Entry {
             risk,
             pins,
             autonomy: BTreeMap::new(),
+            defaults: BTreeMap::new(),
             provides: vec![],
             provides_calls: BTreeMap::new(),
             spec,
@@ -459,11 +469,36 @@ pub struct Registry {
     /// Changes at runtime when the admin page adds or removes a server; readers take a snapshot.
     entries: RwLock<Vec<Arc<Entry>>>,
     pub approvals: Approvals,
+    pub grants: Grants,
 }
 
 impl Registry {
     pub fn from_entries(entries: Vec<Entry>) -> Self {
-        Self { entries: RwLock::new(entries.into_iter().map(Arc::new).collect()), approvals: Approvals::default() }
+        Self {
+            entries: RwLock::new(entries.into_iter().map(Arc::new).collect()),
+            approvals: Approvals::default(),
+            grants: Grants::default(),
+        }
+    }
+
+    /// The autonomy rule for `tool` of class `risk` on `entry`, acting in `workspace`, most
+    /// specific first: the manifest's `deny` always wins; then a grant for the tool or its class;
+    /// then the manifest's rule for the tool, then its `defaults` for the class.
+    pub fn rule_for(&self, workspace: &str, entry: &Entry, tool: &str, risk: &str) -> Option<Rule> {
+        let manifest = entry.autonomy.get(tool);
+        if manifest.is_some_and(|r| r.mode() == policy::Mode::Deny) {
+            return manifest.cloned();
+        }
+        if risk != "read" && self.grants.covering(workspace, &entry.namespace, tool, risk).is_some() {
+            // Keeps the manifest's hourly cap, if it set one.
+            return Some(match manifest {
+                Some(Rule::Full { max_per_hour, .. }) => {
+                    Rule::Full { mode: policy::Mode::Auto, auto_when: BTreeMap::new(), max_per_hour: *max_per_hour }
+                }
+                _ => Rule::Mode(policy::Mode::Auto),
+            });
+        }
+        manifest.cloned().or_else(|| entry.defaults.get(risk).map(|m| Rule::Mode(*m)))
     }
 
     /// The upstreams right now. Cheap: shared handles.
@@ -573,9 +608,9 @@ impl Registry {
         // Reserved before the call, so overlapping writes cannot all pass the hourly cap.
         let reserved = (risk != "read").then(|| self.approvals.reserve_auto(&key));
         let recent = reserved.map_or(0, |(n, _)| n);
-        let gate = |def: &Tool| {
-            policy::decide(&entry.name, def, &risk, entry.pin_of(def), entry.autonomy.get(tool), &args, recent)
-        };
+        let rule = self.rule_for(workspace, &entry, tool, &risk);
+        let gate =
+            |def: &Tool| policy::decide(&entry.name, def, &risk, entry.pin_of(def), rule.as_ref(), &args, recent);
         let outcome = entry.call(tool, args.clone(), ask, gate).await;
         if let Some((_, at)) = reserved
             && !matches!(outcome, Ok(Outcome::Done(_)))
@@ -739,6 +774,29 @@ mod tests {
             (Arc::new(|_| Answer::unavailable()), Arc::new(|_| Answer::unavailable()));
         assert!(timed(vec![Some(a), Some(b)]).await >= 800);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grants_and_defaults_yield_to_a_manifest_deny() {
+        use crate::policy::{Mode, Rule};
+        let mut e = super::Entry::fixture("todo", Default::default(), Default::default(), Ok(vec![]));
+        e.autonomy.insert("purge".into(), Rule::Mode(Mode::Deny));
+        e.defaults.insert("write-soft".into(), Mode::Auto);
+        let r = Registry::from_entries(vec![]);
+        let mode = |ws: &str, tool: &str, risk: &str| r.rule_for(ws, &e, tool, risk).map(|x| x.mode());
+
+        // Manifest defaults: write-soft runs, write-hard still asks.
+        assert_eq!(mode("default", "add", "write-soft"), Some(Mode::Auto));
+        assert_eq!(mode("default", "delete", "write-hard"), None);
+        // A class grant covers its class only; a tool grant covers that tool.
+        r.grants.give("default", "todo", None, Some("write-soft"), "me");
+        r.grants.give("default", "todo", Some("delete"), None, "me");
+        assert_eq!(mode("default", "delete", "write-hard"), Some(Mode::Auto));
+        assert_eq!(mode("default", "wipe", "write-hard"), None);
+        assert_eq!(mode("research", "delete", "write-hard"), None, "grants are per workspace");
+        // Nothing overrides the manifest's deny.
+        r.grants.give("default", "todo", Some("purge"), None, "me");
+        assert_eq!(mode("default", "purge", "write-hard"), Some(Mode::Deny));
     }
 
     #[test]
