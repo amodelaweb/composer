@@ -255,9 +255,29 @@ pub struct UpstreamSpec {
     /// `ghcr.io/vendor/server:1.2`), for a server that needs a runtime the Composer's own image
     /// does not have. Without `command` (and `url`), the image's entrypoint runs.
     pub image: Option<String>,
+    /// Turns a sign-in secret into the server's own login state before it starts (e.g. a
+    /// WHOOP cookie into totem's token file): run in its jail and home, once per new input.
+    pub login: Option<LoginSpec>,
     #[serde(flatten)]
     pub config: driver::Config,
 }
+
+/// A server's login step. It runs again only when its rendered input changes, so a server that
+/// rotates its own tokens afterwards is never set back to the first ones.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LoginSpec {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Fed on stdin, with `{{NAME}}` replaced by secret NAME (listed in `env`).
+    pub input: Option<String>,
+    /// What the admin page tells a person who sets the secret by hand.
+    pub help: Option<String>,
+}
+
+/// Where the login step records the input it last ran with (a hash, never the input).
+const LOGIN_MARK: &str = ".composer-login";
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 
 impl UpstreamSpec {
     /// The driver's config, with the image's entrypoint as the command when it names none.
@@ -556,6 +576,7 @@ impl Entry {
             files: BTreeMap::new(),
             network: None,
             image: None,
+            login: None,
             config: Default::default(),
         };
         Entry {
@@ -605,7 +626,7 @@ impl Entry {
         // their session from a file get it written there.
         let jailed = crate::egress::current().is_some();
         // Absolute: children start in it, so a relative HOME would point inside itself.
-        let home = (jailed || !self.spec.files.is_empty())
+        let home = (jailed || !self.spec.files.is_empty() || self.spec.login.is_some())
             .then(|| std::path::absolute(homes_dir().join(&self.name)))
             .transpose()?;
         if let Some(h) = &home {
@@ -620,6 +641,7 @@ impl Entry {
             crate::egress::net_for(&self.name, self.spec.network.as_ref(), home.as_deref(), folder, image.as_ref())
                 .context("setting up its network")?;
         // On its own image, the image's environment (PATH above all) replaces the Composer's.
+        let login_home = home.clone();
         let image_env: Vec<(String, std::ffi::OsString)> =
             image.iter().flat_map(|i| i.env.iter().map(|(k, v)| (k.clone(), v.into()))).collect();
         let env = {
@@ -637,6 +659,9 @@ impl Entry {
                 env
             }) as driver::ChildEnv
         };
+        if let (Some(login), Some(h)) = (&self.spec.login, &login_home) {
+            run_login(&self.name, login, h, &net, &env).await?;
+        }
         let call_timeout = self.spec.timeout.map_or(CALL_TIMEOUT, Duration::from_secs);
         let setup = driver::Setup {
             plugin: &self.name,
@@ -885,6 +910,28 @@ impl Registry {
         Ok(Self::from_entries(entries))
     }
 
+    /// Reconnects every upstream that reads secret `name`, so a new value (a sign-in pasted on
+    /// the admin page) takes effect: its login step runs again with it.
+    pub async fn reconnect_using(&self, name: &str) {
+        let entries = self.entries();
+        let using = entries.iter().filter(|e| e.secret_names().any(|n| n == name));
+        let attempts = using.map(|e| async move {
+            match e.discover().await {
+                Ok(t) => tracing::info!("upstream {} reconnected: {} tools", e.name, t.len()),
+                Err(err) => {
+                    tracing::warn!("upstream {}: {err:#}", e.name);
+                    *e.tools.write().expect("tools lock") = Err(format!("{err:#}"));
+                }
+            }
+        });
+        futures::future::join_all(attempts).await;
+    }
+
+    /// What the admin page tells a person who sets this server's sign-in by hand.
+    pub fn login_help(e: &Entry) -> Option<&str> {
+        e.spec.login.as_ref().and_then(|l| l.help.as_deref())
+    }
+
     /// Retries every upstream that is not connected; logs what came back.
     pub async fn reconnect_failed(&self) {
         let entries = self.entries();
@@ -1066,6 +1113,63 @@ impl Registry {
 }
 
 /// Where upstreams with `files` get their homes: `COMPOSER_HOMES`, else `homes` beside the data.
+/// Runs `login` in the server's jail unless it already ran with this input: the input goes in
+/// on stdin, and a hash of it is kept in the home once it succeeds. Without its secrets it
+/// does not run.
+async fn run_login(
+    name: &str,
+    login: &LoginSpec,
+    home: &Path,
+    net: &composer_sdk::Net,
+    env: &driver::ChildEnv,
+) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    // No value yet: nothing to log in with, so the server starts as it is (it may hold a
+    // login already), and the admin page asks for the value.
+    let input = match &login.input {
+        Some(t) => match crate::signin::render(t, crate::secrets::lookup) {
+            Ok(text) => text,
+            Err(e) => {
+                tracing::info!("upstream {name}: no login yet ({e})");
+                return Ok(());
+            }
+        },
+        None => String::new(),
+    };
+    let what = serde_json::json!([login.command, login.args, input]).to_string();
+    let mark = hex::encode(Sha256::digest(what.as_bytes()));
+    let marked = home.join(LOGIN_MARK);
+    if std::fs::read_to_string(&marked).is_ok_and(|m| m.trim() == mark) {
+        return Ok(());
+    }
+    let mut command = net.command(&login.command);
+    command
+        .args(&login.args)
+        .envs(env())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().with_context(|| format!("{name}: starting its login"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).await?;
+    }
+    let out = tokio::time::timeout(LOGIN_TIMEOUT, child.wait_with_output())
+        .await
+        .with_context(|| format!("{name}: its login took over {} s", LOGIN_TIMEOUT.as_secs()))??;
+    if !out.status.success() {
+        // The last lines say why, and what to do: tools put the hint after the reason.
+        let err = String::from_utf8_lossy(&out.stderr);
+        let mut lines: Vec<&str> = err.lines().map(str::trim).filter(|l| !l.is_empty()).rev().take(3).collect();
+        lines.reverse();
+        let why = if lines.is_empty() { "it failed".to_string() } else { lines.join(" ") };
+        anyhow::bail!("{name}: its login failed: {why}");
+    }
+    crate::signin::write_private(&marked, &mark)?;
+    tracing::info!("upstream {name}: logged in");
+    Ok(())
+}
+
 /// The result shapes learned for server `name`'s tools.
 fn shapes_in(store: &dyn crate::memory::MemoryStore, name: &str) -> BTreeMap<String, Value> {
     let prefix = format!("{name}/");
@@ -1212,6 +1316,44 @@ mod tests {
             (Arc::new(|_| Answer::unavailable()), Arc::new(|_| Answer::unavailable()));
         assert!(timed(vec![Some(a), Some(b)]).await >= 800);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_login_step_runs_once_per_new_value_and_reports_failure() {
+        let home = std::env::temp_dir().join(format!("composer-login-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let (h, path) = (home.clone(), std::env::var_os("PATH").unwrap());
+        let env: crate::registry::driver::ChildEnv =
+            Arc::new(move || vec![("HOME".into(), h.clone().into_os_string()), ("PATH".into(), path.clone())]);
+        let login = |script: &str| super::LoginSpec {
+            command: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            input: Some("{{LOGIN_TEST_COOKIE}}".into()),
+            help: None,
+        };
+        let append = login(r#"cat >> "$HOME/got"; echo >> "$HOME/got""#);
+        let net = composer_sdk::Net::open();
+        let run = |l: super::LoginSpec| {
+            let (home, net, env) = (home.clone(), &net, env.clone());
+            async move { super::run_login("t", &l, &home, net, &env).await }
+        };
+        run(append.clone()).await.unwrap();
+        assert!(!home.join("got").exists(), "no value yet: nothing runs, and the server starts as it is");
+        unsafe { std::env::set_var("LOGIN_TEST_COOKIE", "c1") };
+        run(append.clone()).await.unwrap();
+        run(append.clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(home.join("got")).unwrap(), "c1\n", "the same value logs in once");
+        unsafe { std::env::set_var("LOGIN_TEST_COOKIE", "c2") };
+        run(append.clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(home.join("got")).unwrap(), "c1\nc2\n", "a new value logs in again");
+        assert!(!std::fs::read_to_string(home.join(".composer-login")).unwrap().contains("c2"), "only a hash is kept");
+
+        let failing = login("echo 'WHOOP refused it' >&2; exit 3");
+        let err = run(failing.clone()).await.unwrap_err().to_string();
+        assert_eq!(err, "t: its login failed: WHOOP refused it");
+        assert!(run(failing).await.is_err(), "a failed login is tried again, not marked done");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
