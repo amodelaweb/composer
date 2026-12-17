@@ -197,6 +197,8 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/secrets/{name}", put(set_secret).delete(delete_secret))
         .route("/admin/api/tags", get(list_tags))
         .route("/admin/api/tags/{name}", put(put_tag).delete(delete_tag))
+        .route("/admin/api/flows", get(list_flows).post(add_flow))
+        .route("/admin/api/flows/{id}", axum::routing::delete(remove_flow))
         .route("/admin/api/servers/{name}/tags", put(server_tags).delete(reset_server_tags))
         .route("/admin/api/scripts", get(list_scripts))
         .route("/admin/api/scripts/{name}/tags", put(script_tags))
@@ -1339,6 +1341,30 @@ async fn delete_tag(State(a): Adm, Path(name): Path<String>, Query(q): Query<InW
     }
 }
 
+/// Which servers' data may reach which other servers' writes in a workspace.
+async fn list_flows(State(a): Adm, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.name()?;
+    Ok(Json(json!({"workspace": ws, "flows": a.registry.flows.list(&ws)})))
+}
+
+#[derive(Deserialize)]
+struct FlowBody {
+    source: String,
+    sink: String,
+}
+
+async fn add_flow(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>, Json(b): Json<FlowBody>) -> Reply {
+    let ws = q.name()?;
+    let flow = a.registry.flows.allow(&ws, b.source.trim(), b.sink.trim(), &p.name);
+    Ok(Json(json!(flow.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?)))
+}
+
+async fn remove_flow(State(a): Adm, Path(id): Path<String>, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.name()?;
+    a.registry.flows.remove(&ws, &id).map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({"removed": id})))
+}
+
 #[derive(Deserialize)]
 struct ServerTags {
     #[serde(default)]
@@ -1712,7 +1738,8 @@ mod tests {
         let call = |who: Option<&'static str>| {
             let r = registry.clone();
             async move {
-                r.call_pre("default", who, "pnotes", "listNotes", json!({}), None, crate::registry::Pre::None).await
+                r.call_pre("default", who, "pnotes", "listNotes", json!({}), None, crate::registry::Pre::None, &[])
+                    .await
             }
         };
         let alice = call(Some("oidc:alice")).await.unwrap();
@@ -2518,6 +2545,24 @@ mod tests {
             call(Method::DELETE, format!("{base}/admin/api/tags/journal?workspace=research"), None).await.0,
             StatusCode::NOT_FOUND
         );
+
+        // Flows: allowed per workspace, checked, removed.
+        let flow = json!({"source": "github", "sink": "notes.add_note"});
+        let (status, added) =
+            call(Method::POST, format!("{base}/admin/api/flows?workspace=research"), Some(flow)).await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        let read = [("github".to_string(), "get_file".to_string())];
+        assert!(admin.registry.flows.check("research", &read, "notes", "add_note").is_ok());
+        assert!(admin.registry.flows.check("default", &read, "notes", "add_note").is_err());
+        assert_eq!(call(Method::GET, format!("{base}/admin/api/flows"), None).await.1["flows"], json!([]));
+        let bad = json!({"source": "git hub", "sink": "notes"});
+        assert_eq!(
+            call(Method::POST, format!("{base}/admin/api/flows?workspace=research"), Some(bad)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let gone = format!("{base}/admin/api/flows/{}?workspace=research", added["id"].as_str().unwrap());
+        assert_eq!(call(Method::DELETE, gone.clone(), None).await.0, StatusCode::OK);
+        assert_eq!(call(Method::DELETE, gone, None).await.0, StatusCode::NOT_FOUND);
 
         let (status, _) = call(Method::DELETE, format!("{base}/admin/api/servers/notes"), None).await;
         assert_eq!(status, StatusCode::OK);

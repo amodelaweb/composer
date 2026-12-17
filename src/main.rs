@@ -164,6 +164,8 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     registry.approvals = policy::approvals::Approvals::with_store(store.clone()).map_err(anyhow::Error::msg)?;
     // Autonomy given from approval prompts, per workspace.
     registry.grants = policy::grants::Grants::with_store(store.clone()).map_err(anyhow::Error::msg)?;
+    // Cross-server flows admins allowed, per workspace.
+    registry.flows = policy::flows::Flows::with_store(store.clone()).map_err(anyhow::Error::msg)?;
     // Autonomy agents asked for at the start of a task.
     registry.leases = policy::leases::Leases::with_store(store.clone()).map_err(anyhow::Error::msg)?;
     let registry = Arc::new(registry);

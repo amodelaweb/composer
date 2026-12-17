@@ -39,6 +39,7 @@ Each row was checked against the source.
 | Sandbox filesystem | bubblewrap bound `/` read-only and Seatbelt allowed every read | The child sees only system programs and libraries, `/dev` and itself; the data directory and home are unreadable |
 | Principals | Scopes `search`, `execute`, `approve`; one registry, one store | Workspaces and roles resolved per request; connections granted per workspace |
 | Memory and approvals | Split by namespace, not by owner | Memory, proposals, events, scripts, triggers and run log kept per workspace |
+| Cross-server data | A snippet could pass any server's results to any other server's tools | A run remembers which upstream tools it read; a write to another server needs a flow (`server[.tool] -> server[.tool]`) an admin allowed in that workspace (admin page, Flows); memory items carry their run's sources to the run that reads them, and approving a proposal checks its flows again |
 | Outputs | Inputs are checked against the tool schema; outputs are not | Phase 3 |
 
 ## Architecture
