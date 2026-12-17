@@ -119,6 +119,11 @@ impl Admin {
         !self.auth.workspaces_of(p).is_empty()
     }
 
+    /// Runs this page: an approver of `default`, or an organization admin.
+    fn manages(&self, p: &Principal) -> bool {
+        p.can("approve") || self.auth.is_admin(p)
+    }
+
     fn remember(&self, login: oauth::Login, target: Target) -> anyhow::Result<String> {
         let state = oauth::random_hex()?;
         let url = login.authorize_url(&state)?.to_string();
@@ -152,7 +157,7 @@ async fn guard(State(a): Adm, mut req: Request, next: Next) -> Response {
         },
     };
     match principal {
-        Ok(p) if p.can("approve") || (self_service(req.method(), req.uri().path()) && a.member(&p)) => {
+        Ok(p) if a.manages(&p) || (self_service(req.method(), req.uri().path()) && a.member(&p)) => {
             req.extensions_mut().insert(p);
             next.run(req).await
         }
@@ -206,6 +211,10 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/network", get(network))
         .route("/admin/api/logout", post(logout))
         .route("/admin/api/me", get(me))
+        .route("/admin/api/org", get(org))
+        .route("/admin/api/org/workspaces", post(create_workspace))
+        .route("/admin/api/org/workspaces/{name}", axum::routing::delete(delete_workspace))
+        .route("/admin/api/org/workspaces/{name}/members", post(add_member).delete(remove_member))
         .layer(middleware::from_fn_with_state(admin.clone(), guard))
         // The adapter's view: what the human signs in through, behind this page's sign-in.
         .merge(
@@ -247,7 +256,7 @@ async fn view_guard(State(a): Adm, mut req: Request, next: Next) -> Response {
     };
     let mut res = match principal {
         // `signin_view` lets a member see only a sign-in of their own.
-        Ok(p) if p.can("approve") || a.member(&p) => {
+        Ok(p) if a.manages(&p) || a.member(&p) => {
             req.extensions_mut().insert(p);
             next.run(req).await
         }
@@ -446,7 +455,111 @@ async fn me(State(a): Adm, Extension(p): Who) -> Json<Value> {
             v
         })
         .collect();
-    Json(json!({"name": p.name, "approver": p.can("approve"), "personal": personal}))
+    Json(json!({"name": p.name, "approver": a.manages(&p), "admin": a.auth.is_admin(&p), "personal": personal}))
+}
+
+/// Only an organization admin changes workspaces and members.
+fn require_admin(a: &Admin, p: &Principal) -> Result<(), Failed> {
+    if a.auth.is_admin(p) {
+        Ok(())
+    } else {
+        Err(fail(StatusCode::FORBIDDEN, format!("{} is not an organization admin", p.name)))
+    }
+}
+
+/// The organization: its admins, each workspace with its members and servers, and the people
+/// who signed in with their roles and their own sign-ins (names only, never values).
+async fn org(State(a): Adm, Extension(p): Who) -> Reply {
+    require_admin(&a, &p)?;
+    let entries = a.registry.entries();
+    let workspaces: Vec<Value> = a
+        .auth
+        .workspace_names()
+        .into_iter()
+        .map(|w| {
+            let members: Vec<Value> = a
+                .auth
+                .members(&w)
+                .unwrap_or_default()
+                .iter()
+                .map(|m| {
+                    let mut v = json!(m);
+                    v["fromConfig"] = json!(a.auth.in_config(&w, m));
+                    v
+                })
+                .collect();
+            let servers: Vec<Value> = entries
+                .iter()
+                .filter(|e| e.granted(&w))
+                .map(|e| json!({"name": e.name, "personal": e.personal}))
+                .collect();
+            json!({"name": w, "fromConfig": a.auth.workspace_in_config(&w), "members": members, "servers": servers})
+        })
+        .collect();
+    let people: Vec<Value> = a
+        .auth
+        .people()
+        .into_iter()
+        .map(|(who, seen)| {
+            let roles: Vec<Value> = a
+                .auth
+                .workspace_names()
+                .iter()
+                .filter_map(|w| a.auth.resolve(&who, w).filter(|r| !r.scopes.is_empty()))
+                .map(|r| json!({"workspace": r.workspace, "scopes": r.scopes}))
+                .collect();
+            let own = a.secrets.personal_names(&who.name).unwrap_or_default();
+            let signed_in: Vec<&str> = entries
+                .iter()
+                .filter(|e| e.personal && e.secret_names().any(|n| own.iter().any(|(o, _)| o == n)))
+                .map(|e| e.name.as_str())
+                .collect();
+            json!({
+                "name": who.name, "groups": who.groups, "lastSeen": seen,
+                "admin": a.auth.is_admin(&who), "workspaces": roles, "signedIn": signed_in,
+            })
+        })
+        .collect();
+    Ok(Json(json!({"admins": a.auth.admins(), "workspaces": workspaces, "people": people})))
+}
+
+#[derive(Deserialize)]
+struct NewWorkspace {
+    name: String,
+}
+
+async fn create_workspace(State(a): Adm, Extension(p): Who, Json(w): Json<NewWorkspace>) -> Reply {
+    require_admin(&a, &p)?;
+    a.auth.create_workspace(&w.name, &p.name).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"created": w.name})))
+}
+
+async fn delete_workspace(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
+    require_admin(&a, &p)?;
+    a.auth.delete_workspace(&name).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"deleted": name})))
+}
+
+async fn add_member(
+    State(a): Adm,
+    Extension(p): Who,
+    Path(name): Path<String>,
+    Json(m): Json<crate::auth::Member>,
+) -> Reply {
+    require_admin(&a, &p)?;
+    a.auth.add_member(&name, m, &p.name).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"members": a.auth.members(&name)})))
+}
+
+async fn remove_member(
+    State(a): Adm,
+    Extension(p): Who,
+    Path(name): Path<String>,
+    Json(m): Json<crate::auth::Member>,
+) -> Reply {
+    require_admin(&a, &p)?;
+    a.auth.remove_member(&name, &m, &p.name).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"members": a.auth.members(&name)})))
 }
 
 /// `name`, if `p` may sign in to it: an approver any server, a member a personal one granted
@@ -454,14 +567,14 @@ async fn me(State(a): Adm, Extension(p): Who) -> Json<Value> {
 fn sign_in_target(a: &Admin, name: &str, p: &Principal) -> Result<(Arc<Entry>, Option<String>), Failed> {
     let e = entry(a, name)?;
     if e.personal {
-        let granted = p.can("approve") || a.auth.workspaces_of(p).iter().any(|w| e.granted(w));
+        let granted = a.manages(p) || a.auth.workspaces_of(p).iter().any(|w| e.granted(w));
         return if granted {
             Ok((e, Some(p.name.clone())))
         } else {
             Err(fail(StatusCode::NOT_FOUND, format!("no server {name}")))
         };
     }
-    if p.can("approve") {
+    if a.manages(p) {
         Ok((e, None))
     } else {
         Err(fail(StatusCode::FORBIDDEN, format!("{name} is shared: only an approver signs it in")))
@@ -789,7 +902,7 @@ async fn signin_link(State(a): Adm, Extension(p): Who, Path(name): Path<String>)
 fn may_see_signin(a: &Admin, id: &str, p: &Principal) -> bool {
     match a.signin_owners.lock().expect("signin owners lock").get(id) {
         Some(Some(owner)) => *owner == p.name,
-        Some(None) => p.can("approve"),
+        Some(None) => a.manages(p),
         None => false,
     }
 }
@@ -907,7 +1020,7 @@ async fn page_session(a: &Admin, login: oauth::Login, code: &str, next: &str) ->
     .await;
     let p = match principal {
         // Members who are not approvers come in to sign in to their personal servers.
-        Ok(p) if p.can("approve") || a.member(&p) => p,
+        Ok(p) if a.manages(&p) || a.member(&p) => p,
         Ok(p) => return message("Not allowed", &format!("{} may not manage this Composer.", p.name)).into_response(),
         Err(e) => return message("Sign-in failed", &format!("{e:#}")).into_response(),
     };
@@ -1040,7 +1153,7 @@ struct SecretValue {
 fn secret_owner(a: &Admin, name: &str, p: &Principal) -> Result<Option<String>, (StatusCode, Json<Value>)> {
     if personal_secret(a, name) {
         Ok(Some(p.name.clone()))
-    } else if p.can("approve") {
+    } else if a.manages(p) {
         Ok(None)
     } else {
         Err(fail(StatusCode::FORBIDDEN, format!("{name} is shared: only an approver sets it")))
@@ -1500,6 +1613,53 @@ mod tests {
         assert_eq!(as_(MEMBER, Method::GET, "/servers", None).await.0, 403);
         assert_eq!(as_(MEMBER, Method::GET, "/secrets", None).await.0, 403);
         assert_eq!(as_(MEMBER, Method::DELETE, "/servers/mnotes", None).await.0, 403);
+    }
+
+    /// Only an organization admin sees the organization and changes workspaces and members;
+    /// being one also opens the rest of the page.
+    #[tokio::test]
+    async fn org_admins_manage_workspaces_and_members() {
+        const ADMIN: &str = "org-admin-token";
+        let config: AuthConfig = serde_norway::from_str("admins:\n  - { token: dev }\n").unwrap();
+        let auth = Arc::new(Auth::from_config(config, Some(ADMIN.into()), Some(APPROVER.into())).unwrap());
+        let registry = stored_registry();
+        auth.use_store(registry.store().unwrap().clone()).unwrap();
+        let base = serve(api(Arc::new(Admin::new(registry, shared_secrets(), auth.clone())))).await;
+        let as_ = |token: &'static str, method: reqwest::Method, path: &str, body: Option<Value>| {
+            let mut req = reqwest::Client::new().request(method, format!("{base}/admin/api{path}")).bearer_auth(token);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            async move {
+                let res = req.send().await.unwrap();
+                (res.status().as_u16(), res.json::<Value>().await.unwrap_or_default())
+            }
+        };
+        use reqwest::Method;
+
+        assert_eq!(as_(APPROVER, Method::GET, "/org", None).await.0, 403, "an approver is not an org admin");
+        let made = as_(APPROVER, Method::POST, "/org/workspaces", Some(json!({"name": "lab"}))).await;
+        assert_eq!(made.0, 403);
+        assert_eq!(as_(ADMIN, Method::GET, "/servers", None).await.0, 200, "an org admin runs the page");
+
+        let made = as_(ADMIN, Method::POST, "/org/workspaces", Some(json!({"name": "lab"}))).await;
+        assert_eq!(made.0, 200, "{}", made.1);
+        let ana = json!({"token": "approver", "role": "runner"});
+        let added = as_(ADMIN, Method::POST, "/org/workspaces/lab/members", Some(ana.clone())).await;
+        assert_eq!(added.0, 200, "{}", added.1);
+
+        let (_, org) = as_(ADMIN, Method::GET, "/org", None).await;
+        let lab = org["workspaces"].as_array().unwrap().iter().find(|w| w["name"] == "lab").unwrap().clone();
+        assert_eq!(lab["members"], json!([{"token": "approver", "role": "runner", "fromConfig": false}]));
+        let person = |name: &str| org["people"].as_array().unwrap().iter().find(|p| p["name"] == name).cloned();
+        let approver = person("token:approver").expect("seen when it called");
+        assert!(approver["workspaces"].as_array().unwrap().iter().any(|w| w["workspace"] == "lab"), "{approver}");
+        assert_eq!(person("token:dev").unwrap()["admin"], true);
+
+        let removed = as_(ADMIN, Method::DELETE, "/org/workspaces/lab/members", Some(ana)).await;
+        assert_eq!(removed.1["members"], json!([]));
+        assert_eq!(as_(ADMIN, Method::DELETE, "/org/workspaces/lab", None).await.0, 200);
+        assert_eq!(as_(ADMIN, Method::DELETE, "/org/workspaces/default", None).await.0, 400, "auth.yaml's stay");
     }
 
     /// A registry with no plugins yet that keeps the ones the admin adds.

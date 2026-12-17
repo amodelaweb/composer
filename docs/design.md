@@ -124,6 +124,14 @@ person their own (GitHub, mail, anything tied to one account):
   **My sign-ins**: the personal servers of their workspaces, with their own status, keys
   and sign-in buttons. Every shared server and secret stays approver-only.
 
+**Organization admins.** `admins:` in `auth.yaml` names who runs the organization. They
+create workspaces and add, change or remove members from the admin page; those memberships
+are kept in the store and apply on top of `auth.yaml`, whose own workspaces and members
+change only in the file. A workspace made in the page can be deleted there; its stored
+data stays. The People page lists everyone who signed in (noted at most once an hour), the
+roles they hold in each workspace, and which personal servers they signed in to. Being an
+org admin opens the whole admin page; it grants no scopes in any workspace.
+
 **Approvals.** Any `approver` of the workspace a write was proposed in may decide it,
 including writes proposed by that workspace's triggers.
 

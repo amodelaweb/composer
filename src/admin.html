@@ -110,6 +110,10 @@
     <div class="group"><div class="group-title">You</div>
       <a class="nav" href="#/mine">My sign-ins</a>
     </div>
+    <div class="group" data-admin><div class="group-title">Organization</div>
+      <a class="nav" href="#/workspaces">Workspaces</a>
+      <a class="nav" href="#/people">People<span class="count" id="count-people"></span></a>
+    </div>
     <div class="group" data-approver><div class="group-title">Activity</div>
       <a class="nav" href="#/overview">Overview</a>
       <a class="nav" href="#/executions">Executions</a>
@@ -250,6 +254,21 @@
     </div>
 
     <!-- Secrets -->
+    <!-- Organization: workspaces and their members (org admins only) -->
+    <div class="page" data-view="workspaces" hidden>
+      <div class="head"><div><h1>Workspaces</h1><p class="lead">Who acts where. Members from auth.yaml change only there; the ones added here apply at once.</p></div></div>
+      <section class="panel"><div class="row" style="align-items:flex-end">
+        <label class="field" style="flex:1 1 220px">New workspace<input id="ws-new" placeholder="research"></label>
+        <button class="primary" id="ws-create">Create</button></div>
+        <div class="err" id="ws-err"></div></section>
+      <div id="ws-list"></div>
+    </div>
+
+    <div class="page" data-view="people" hidden>
+      <div class="head"><div><h1>People</h1><p class="lead">Everyone who signed in, their roles in each workspace, and the personal servers they signed in to. Keys are never shown.</p></div></div>
+      <section class="box scroll"><table><thead><tr><th>Name</th><th>Groups</th><th>Workspaces</th><th>Own sign-ins</th><th>Last seen</th></tr></thead><tbody id="people"></tbody></table></section>
+    </div>
+
     <!-- My sign-ins: each person's own keys and sign-ins for servers with personal credentials -->
     <div class="page" data-view="mine" hidden>
       <div class="head"><div><h1>My sign-ins</h1><p class="lead">Servers where each person uses their own account. What you enter here is yours alone: no one else's calls use it.</p></div></div>
@@ -311,11 +330,14 @@ const empty = (cols, text) => h("tr", {}, h("td", { colspan: cols, class: "muted
 
 // ---- routing --------------------------------------------------------------------------
 const views = { overview: loadOverview, executions: loadExecutions, pipelines: loadPipelines, events: loadEvents, clients: loadClients,
-  servers: loadServers, scripts: loadScripts, tags: loadTags, network: loadNetwork, secrets: loadSecrets, mine: loadMine };
+  servers: loadServers, scripts: loadScripts, tags: loadTags, network: loadNetwork, secrets: loadSecrets, mine: loadMine,
+  workspaces: loadWorkspaces, people: loadPeople };
+const orgViews = ["workspaces", "people"];
 function route() {
   const home = me && me.approver ? "servers" : "mine";
   const name = (location.hash.match(/^#\/(\w+)/) || [])[1] || home;
-  const view = views[name] && (name === "mine" || me.approver) ? name : home;
+  const allowed = name === "mine" || (orgViews.includes(name) ? me.admin : me.approver);
+  const view = views[name] && allowed ? name : home;
   for (const el of document.querySelectorAll("[data-view]")) el.hidden = el.dataset.view !== view;
   for (const a of document.querySelectorAll(".nav")) if (a.getAttribute("href") === "#/" + view) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   views[view]().catch((e) => alert(e.message));
@@ -336,6 +358,7 @@ async function show() {
   me = await api("GET", "/me");
   if (me.approver) preloaded = await api("GET", "/servers");
   for (const el of document.querySelectorAll("[data-approver]")) el.hidden = !me.approver;
+  for (const el of document.querySelectorAll("[data-admin]")) el.hidden = !me.admin;
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
   $("host").textContent = location.host;
@@ -734,6 +757,52 @@ $("sec-save").onclick = () => busy($("sec-save"), $("sec-err"), async () => {
 async function deleteSecret(name) {
   if (!confirm(`Delete secret ${name}? Servers that use it stop connecting.`)) return;
   try { await api("DELETE", "/secrets/" + encodeURIComponent(name)); await loadSecrets(); } catch (e) { $("sec-err").textContent = e.message; }
+}
+
+// ---- organization ---------------------------------------------------------------------
+const roleOf = (scopes) => scopes.includes("approve") ? "approver" : scopes.includes("execute") ? "runner" : "viewer";
+const memberKind = (m) => m.user ? ["user", m.user] : m.group ? ["group", m.group] : ["token", m.token];
+async function loadWorkspaces() {
+  const org = await api("GET", "/org");
+  $("ws-list").replaceChildren(...org.workspaces.map((w) => {
+    const err = h("div", { class: "err" });
+    const path = "/org/workspaces/" + encodeURIComponent(w.name);
+    const rows = w.members.length ? w.members.map((m) => {
+      const [kind, value] = memberKind(m);
+      const remove = m.fromConfig ? h("span", { class: "muted" }, "auth.yaml")
+        : h("button", { class: "danger", onclick: () => busy(null, err, async () => { await api("DELETE", path + "/members", { [kind]: value, role: m.role }); await loadWorkspaces(); }) }, "Remove");
+      return h("tr", {}, h("td", { class: "name" }, value), h("td", { class: "muted" }, kind), h("td", {}, m.role), h("td", { style: "text-align:right" }, remove));
+    }) : [empty(4, "No members yet.")];
+    const kind = h("select", { "aria-label": "Member kind" }, ["user", "group", "token"].map((k) => h("option", { value: k }, k)));
+    const who = h("input", { placeholder: "authentik:ana, a group, or a token name", "aria-label": "Member", style: "flex:1 1 260px" });
+    const role = h("select", { "aria-label": "Role" }, ["viewer", "runner", "approver"].map((r) => h("option", { value: r }, r)));
+    const add = h("button", { class: "primary", onclick: () => busy(add, err, async () => {
+      await api("POST", path + "/members", { [kind.value]: who.value.trim(), role: role.value }); await loadWorkspaces();
+    }) }, "Add member");
+    const del = !w.fromConfig && h("button", { class: "danger", onclick: () => {
+      if (confirm(`Delete workspace ${w.name}? Its members go; its scripts, memory and runs stay stored.`)) busy(null, err, async () => { await api("DELETE", path); await loadWorkspaces(); });
+    } }, "Delete");
+    const servers = w.servers.map((sv) => sv.personal ? sv.name + " (personal)" : sv.name);
+    return h("section", { class: "panel" },
+      h("div", { class: "row" }, h("h2", {}, w.name), h("span", { class: "muted grow" }, w.fromConfig ? "from auth.yaml" : "added here"), del),
+      h("div", { class: "row" }, h("span", { class: "muted" }, "Servers "), chips(servers)),
+      h("table", { class: "sub" }, h("thead", {}, h("tr", {}, h("th", {}, "Member"), h("th", {}, "Kind"), h("th", {}, "Role"), h("th", {}))), h("tbody", {}, rows)),
+      h("div", { class: "row" }, kind, who, role, add), err);
+  }));
+}
+$("ws-create").onclick = () => busy($("ws-create"), $("ws-err"), async () => {
+  await api("POST", "/org/workspaces", { name: $("ws-new").value.trim() });
+  $("ws-new").value = ""; await loadWorkspaces();
+});
+async function loadPeople() {
+  const { people } = await api("GET", "/org");
+  $("count-people").textContent = people.length;
+  $("people").replaceChildren(...(people.length ? people.map((p) => h("tr", {},
+    h("td", { class: "name" }, p.name, p.admin ? h("span", { class: "tag", style: "margin-left:6px" }, "org admin") : ""),
+    h("td", {}, chips(p.groups)),
+    h("td", {}, chips(p.workspaces.map((w) => `${w.workspace}: ${roleOf(w.scopes)}`))),
+    h("td", {}, chips(p.signedIn)),
+    h("td", { class: "muted" }, ago(p.lastSeen)))) : [empty(5, "Nobody has signed in yet.")]));
 }
 
 // ---- my sign-ins ----------------------------------------------------------------------
