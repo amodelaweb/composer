@@ -37,9 +37,9 @@ RUN set -eu; arch=$(case "${TARGETARCH:-$(dpkg --print-architecture)}" in amd64)
 FROM docker.io/library/debian:bookworm-slim
 # bubblewrap: the executor sandbox. git: `composer add <git url>`.
 RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap ca-certificates git && rm -rf /var/lib/apt/lists/*
-# Stdio upstreams are mostly `npx …`, `uvx …` or `bunx …`: Node, uv and Bun from their official images.
-COPY --from=docker.io/library/node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
-COPY --from=docker.io/library/node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+# Stdio upstreams are mostly `npx …`, `uvx …` or `bunx …`: Node (24, which some servers such as totem require), uv and Bun from their official images.
+COPY --from=docker.io/library/node:24-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=docker.io/library/node:24-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 # TypeScript checks snippets before they run and scripts before they are saved; the same version
 # as TYPESCRIPT in src/lint.rs.
