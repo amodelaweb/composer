@@ -25,6 +25,7 @@
   .layout { display: flex; flex-wrap: wrap; min-height: 100vh; }
   nav.side { flex: 1 1 220px; max-width: 240px; background: var(--g1); border-right: 1px solid var(--g2); padding: 16px 12px; display: flex; flex-direction: column; gap: 18px; }
   .brand { display: flex; align-items: center; gap: 10px; padding: 4px 10px; }
+  .avatar { width: 24px; height: 24px; border-radius: 50%; flex: none; background: var(--agua); color: var(--pino); font-size: 10px; display: inline-flex; align-items: center; justify-content: center; object-fit: cover; }
   .brand .mark { width: 28px; height: 28px; border-radius: 7px; background: var(--pino); color: var(--agua); display: flex; align-items: center; justify-content: center; font-weight: 500; }
   .group { display: flex; flex-direction: column; gap: 2px; }
   .group-title { font-size: 11px; font-weight: 500; color: var(--muted); padding: 0 10px 4px; }
@@ -128,7 +129,7 @@
       <a class="nav" href="#/network">Network</a>
       <a class="nav" href="#/secrets">Secrets<span class="count" id="count-secrets"></span></a>
     </div>
-    <div class="side-foot"><div class="name"><span class="dot"></span>Plugins jailed</div><button id="logout" hidden>Sign out</button></div>
+    <div class="side-foot"><div class="name" id="who"></div><div class="name"><span class="dot"></span>Plugins jailed</div><button id="logout" hidden>Sign out</button></div>
   </nav>
 
   <main>
@@ -326,6 +327,9 @@ const words = (text) => text.split(",").map((t) => t.trim().toLowerCase()).filte
 const chips = (tags, cls = "") => (tags || []).length ? h("span", { class: "tags" }, (tags || []).map((t) => h("span", { class: "tag " + cls }, t))) : h("span", { class: "muted" }, "—");
 const ago = (ms) => { if (!ms) return "—"; const s = Math.round((Date.now() - ms) / 1000); return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : s < 86400 ? `${Math.round(s / 3600)}h ago` : new Date(ms).toLocaleDateString(); };
 const ms = (n) => n == null ? "—" : n < 1000 ? `${n} ms` : `${(n / 1000).toFixed(1)} s`;
+// Gravatar from the email the provider gave, or initials when it gave none.
+const avatar = (p) => p.avatar ? h("img", { class: "avatar", src: p.avatar, alt: "", referrerpolicy: "no-referrer" })
+  : h("span", { class: "avatar", "aria-hidden": "true" }, (p.name.split(":").pop().match(/[a-z0-9]/gi) || ["?"]).slice(0, 2).join("").toUpperCase());
 const empty = (cols, text) => h("tr", {}, h("td", { colspan: cols, class: "muted" }, text));
 
 // ---- routing --------------------------------------------------------------------------
@@ -361,6 +365,7 @@ async function show() {
   for (const el of document.querySelectorAll("[data-admin]")) el.hidden = !me.admin;
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
+  $("who").replaceChildren(avatar(me), h("span", {}, me.name));
   $("host").textContent = location.host;
   $("redirect").textContent = location.origin + "/admin/oauth/callback";
   followLink();
@@ -783,8 +788,12 @@ async function loadWorkspaces() {
       if (confirm(`Delete workspace ${w.name}? Its members go; its scripts, memory and runs stay stored.`)) busy(null, err, async () => { await api("DELETE", path); await loadWorkspaces(); });
     } }, "Delete");
     const servers = w.servers.map((sv) => sv.personal ? sv.name + " (personal)" : sv.name);
+    // The title is only a display name: URLs, scripts and memory keep using `w.name`.
+    const title = h("input", { value: w.title || "", placeholder: w.name, "aria-label": "Display name of " + w.name, style: "flex:1 1 220px" });
+    const rename = h("button", { onclick: () => busy(rename, err, async () => { await api("PUT", path, { title: title.value }); await loadWorkspaces(); }) }, "Rename");
     return h("section", { class: "panel" },
-      h("div", { class: "row" }, h("h2", {}, w.name), h("span", { class: "muted grow" }, w.fromConfig ? "from auth.yaml" : "added here"), del),
+      h("div", { class: "row" }, h("h2", {}, w.title || w.name), w.title ? h("code", {}, w.name) : "", h("span", { class: "muted grow" }, w.fromConfig ? "from auth.yaml" : "added here"), del),
+      h("div", { class: "row" }, title, rename),
       h("div", { class: "row" }, h("span", { class: "muted" }, "Servers "), chips(servers)),
       h("table", { class: "sub" }, h("thead", {}, h("tr", {}, h("th", {}, "Member"), h("th", {}, "Kind"), h("th", {}, "Role"), h("th", {}))), h("tbody", {}, rows)),
       h("div", { class: "row" }, kind, who, role, add), err);
@@ -798,7 +807,7 @@ async function loadPeople() {
   const { people } = await api("GET", "/org");
   $("count-people").textContent = people.length;
   $("people").replaceChildren(...(people.length ? people.map((p) => h("tr", {},
-    h("td", { class: "name" }, p.name, p.admin ? h("span", { class: "tag", style: "margin-left:6px" }, "org admin") : ""),
+    h("td", { class: "name" }, avatar(p), p.name, p.admin ? h("span", { class: "tag", style: "margin-left:6px" }, "org admin") : ""),
     h("td", {}, chips(p.groups)),
     h("td", {}, chips(p.workspaces.map((w) => `${w.workspace}: ${roleOf(w.scopes)}`))),
     h("td", {}, chips(p.signedIn)),

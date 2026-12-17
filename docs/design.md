@@ -128,8 +128,10 @@ person their own (GitHub, mail, anything tied to one account):
 create workspaces and add, change or remove members from the admin page; those memberships
 are kept in the store and apply on top of `auth.yaml`, whose own workspaces and members
 change only in the file. A workspace made in the page can be deleted there; its stored
-data stays. The People page lists everyone who signed in (noted at most once an hour), the
-roles they hold in each workspace, and which personal servers they signed in to. Being an
+data stays. Any workspace can get a display name there; its name, which URLs, scripts,
+memory, approvals and events key on, never changes. The People page lists everyone who signed in (noted at most once an hour), the
+roles they hold in each workspace, and which personal servers they signed in to, with
+their Gravatar from the provider's `email` claim (only its hash is kept). Being an
 org admin opens the whole admin page; it grants no scopes in any workspace.
 
 **Approvals.** Any `approver` of the workspace a write was proposed in may decide it,

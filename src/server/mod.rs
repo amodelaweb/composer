@@ -2060,6 +2060,7 @@ mod wire {
             groups: Default::default(),
             workspace: crate::auth::DEFAULT_WORKSPACE.into(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            email: None,
         };
         let dir = std::env::temp_dir().join(format!("composer-wire-{}-{}", std::process::id(), rand_suffix()));
         std::fs::create_dir_all(dir.join("notes")).unwrap();

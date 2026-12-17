@@ -73,7 +73,7 @@ fn random() -> Result<String, String> {
 /// The identity a token stands for: name, groups and default-workspace scopes. Workspace
 /// roles are resolved on every request, so membership changes apply at once.
 fn principal_json(p: &Principal) -> Value {
-    json!({"name": p.name, "groups": p.groups, "scopes": p.scopes})
+    json!({"name": p.name, "groups": p.groups, "scopes": p.scopes, "email": p.email})
 }
 
 fn principal_from(v: &Value) -> Principal {
@@ -83,6 +83,7 @@ fn principal_from(v: &Value) -> Principal {
         groups: list("groups"),
         workspace: crate::auth::DEFAULT_WORKSPACE.into(),
         scopes: list("scopes"),
+        email: v["email"].as_str().map(str::to_string),
     }
 }
 

@@ -213,7 +213,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/me", get(me))
         .route("/admin/api/org", get(org))
         .route("/admin/api/org/workspaces", post(create_workspace))
-        .route("/admin/api/org/workspaces/{name}", axum::routing::delete(delete_workspace))
+        .route("/admin/api/org/workspaces/{name}", put(rename_workspace).delete(delete_workspace))
         .route("/admin/api/org/workspaces/{name}/members", post(add_member).delete(remove_member))
         .layer(middleware::from_fn_with_state(admin.clone(), guard))
         // The adapter's view: what the human signs in through, behind this page's sign-in.
@@ -455,7 +455,10 @@ async fn me(State(a): Adm, Extension(p): Who) -> Json<Value> {
             v
         })
         .collect();
-    Json(json!({"name": p.name, "approver": a.manages(&p), "admin": a.auth.is_admin(&p), "personal": personal}))
+    Json(json!({
+        "name": p.name, "avatar": p.email.as_deref().map(crate::auth::avatar),
+        "approver": a.manages(&p), "admin": a.auth.is_admin(&p), "personal": personal,
+    }))
 }
 
 /// Only an organization admin changes workspaces and members.
@@ -493,14 +496,17 @@ async fn org(State(a): Adm, Extension(p): Who) -> Reply {
                 .filter(|e| e.granted(&w))
                 .map(|e| json!({"name": e.name, "personal": e.personal}))
                 .collect();
-            json!({"name": w, "fromConfig": a.auth.workspace_in_config(&w), "members": members, "servers": servers})
+            json!({
+                "name": w, "title": a.auth.workspace_title(&w), "fromConfig": a.auth.workspace_in_config(&w),
+                "members": members, "servers": servers,
+            })
         })
         .collect();
     let people: Vec<Value> = a
         .auth
         .people()
         .into_iter()
-        .map(|(who, seen)| {
+        .map(|(who, seen, avatar)| {
             let roles: Vec<Value> = a
                 .auth
                 .workspace_names()
@@ -515,7 +521,7 @@ async fn org(State(a): Adm, Extension(p): Who) -> Reply {
                 .map(|e| e.name.as_str())
                 .collect();
             json!({
-                "name": who.name, "groups": who.groups, "lastSeen": seen,
+                "name": who.name, "avatar": avatar, "groups": who.groups, "lastSeen": seen,
                 "admin": a.auth.is_admin(&who), "workspaces": roles, "signedIn": signed_in,
             })
         })
@@ -532,6 +538,18 @@ async fn create_workspace(State(a): Adm, Extension(p): Who, Json(w): Json<NewWor
     require_admin(&a, &p)?;
     a.auth.create_workspace(&w.name, &p.name).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({"created": w.name})))
+}
+
+#[derive(Deserialize)]
+struct Title {
+    title: String,
+}
+
+/// Sets a workspace's display name; its name stays, since everything it keeps is keyed on it.
+async fn rename_workspace(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(t): Json<Title>) -> Reply {
+    require_admin(&a, &p)?;
+    a.auth.rename_workspace(&name, &t.title, &p.name).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"name": name, "title": a.auth.workspace_title(&name)})))
 }
 
 async fn delete_workspace(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
@@ -1624,7 +1642,7 @@ mod tests {
         let auth = Arc::new(Auth::from_config(config, Some(ADMIN.into()), Some(APPROVER.into())).unwrap());
         let registry = stored_registry();
         auth.use_store(registry.store().unwrap().clone()).unwrap();
-        let base = serve(api(Arc::new(Admin::new(registry, shared_secrets(), auth.clone())))).await;
+        let base = serve(api(Arc::new(Admin::new(registry.clone(), shared_secrets(), auth.clone())))).await;
         let as_ = |token: &'static str, method: reqwest::Method, path: &str, body: Option<Value>| {
             let mut req = reqwest::Client::new().request(method, format!("{base}/admin/api{path}")).bearer_auth(token);
             if let Some(b) = body {
@@ -1656,9 +1674,24 @@ mod tests {
         assert!(approver["workspaces"].as_array().unwrap().iter().any(|w| w["workspace"] == "lab"), "{approver}");
         assert_eq!(person("token:dev").unwrap()["admin"], true);
 
+        // Renaming sets a display name; the name everything is keyed on stays.
+        let renamed = as_(APPROVER, Method::PUT, "/org/workspaces/lab", Some(json!({"title": "Lab"}))).await;
+        assert_eq!(renamed.0, 403, "only an org admin renames");
+        let renamed = as_(ADMIN, Method::PUT, "/org/workspaces/lab", Some(json!({"title": " Research lab "}))).await;
+        assert_eq!(renamed, (200, json!({"name": "lab", "title": "Research lab"})));
+        let nowhere = as_(ADMIN, Method::PUT, "/org/workspaces/nowhere", Some(json!({"title": "X"}))).await;
+        assert_eq!(nowhere.0, 400);
+        let (_, org) = as_(ADMIN, Method::GET, "/org", None).await;
+        let lab = org["workspaces"].as_array().unwrap().iter().find(|w| w["name"] == "lab").unwrap().clone();
+        assert_eq!((lab["title"].as_str(), lab["members"].as_array().unwrap().len()), (Some("Research lab"), 1));
+        let again = Auth::from_config(AuthConfig::default(), Some(ADMIN.into()), None).unwrap();
+        again.use_store(registry.store().unwrap().clone()).unwrap();
+        assert_eq!(again.workspace_title("lab").as_deref(), Some("Research lab"), "kept across a restart");
+
         let removed = as_(ADMIN, Method::DELETE, "/org/workspaces/lab/members", Some(ana)).await;
         assert_eq!(removed.1["members"], json!([]));
         assert_eq!(as_(ADMIN, Method::DELETE, "/org/workspaces/lab", None).await.0, 200);
+        assert_eq!(auth.workspace_title("lab"), None, "deleting drops the display name");
         assert_eq!(as_(ADMIN, Method::DELETE, "/org/workspaces/default", None).await.0, 400, "auth.yaml's stay");
     }
 
@@ -1786,6 +1819,7 @@ mod tests {
             groups: Default::default(),
             workspace: crate::auth::DEFAULT_WORKSPACE.into(),
             scopes: ["approve".to_string()].into(),
+            email: None,
         };
         admin.sessions.lock().unwrap().insert("tab-session".into(), (me, std::time::Instant::now()));
         let res = reqwest::Client::new()

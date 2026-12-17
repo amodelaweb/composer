@@ -41,6 +41,8 @@ pub struct Principal {
     pub workspace: String,
     /// What it may do there.
     pub scopes: BTreeSet<String>,
+    /// The provider's `email` claim, for the admin page's avatar only.
+    pub email: Option<String>,
 }
 
 /// Lowercase letters, digits and `-`, starting with a letter, at most 40.
@@ -125,6 +127,8 @@ pub struct OrgAdmin {
 
 /// Store namespace of the memberships set in the admin page, by workspace name.
 const WORKSPACES_NS: &str = "_workspaces";
+/// Store namespace of workspace display names set in the admin page, by workspace name.
+const TITLES_NS: &str = "_workspace_titles";
 /// Store namespace of the people who signed in, by principal name.
 const PEOPLE_NS: &str = "_people";
 /// How often a person's last-seen time is written, at most.
@@ -240,6 +244,8 @@ pub struct Auth {
     workspaces: BTreeMap<String, Vec<Member>>,
     /// Workspaces and members added in the admin page, on top of auth.yaml's.
     stored: std::sync::RwLock<BTreeMap<String, Vec<Member>>>,
+    /// Display names set in the admin page; the workspace name stays its key everywhere.
+    titles: std::sync::RwLock<BTreeMap<String, String>>,
     store: std::sync::OnceLock<std::sync::Arc<dyn crate::memory::MemoryStore>>,
     admins: Vec<OrgAdmin>,
     /// When each person's last-seen time was last written.
@@ -257,6 +263,12 @@ fn scopes(list: &[String], context: &str) -> anyhow::Result<BTreeSet<String>> {
 
 pub fn hash_token(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
+}
+
+/// Gravatar image for `email`: an identicon when Gravatar has none.
+pub fn avatar(email: &str) -> String {
+    let hash = hex::encode(Sha256::digest(email.trim().to_lowercase().as_bytes()));
+    format!("https://www.gravatar.com/avatar/{hash}?d=identicon&s=64")
 }
 
 impl Auth {
@@ -348,6 +360,7 @@ impl Auth {
             issuer: Default::default(),
             workspaces,
             stored: Default::default(),
+            titles: Default::default(),
             store: Default::default(),
             seen: Default::default(),
             admins: {
@@ -390,6 +403,7 @@ impl Auth {
                     groups: BTreeSet::new(),
                     workspace: DEFAULT_WORKSPACE.into(),
                     scopes: scopes.clone(),
+                    email: None,
                 });
             }
         }
@@ -458,6 +472,9 @@ impl Auth {
             stored.insert(item.key, members);
         }
         *self.stored.write().expect("workspaces lock") = stored;
+        let titles = store.list(TITLES_NS, "", usize::MAX).map_err(anyhow::Error::msg)?;
+        *self.titles.write().expect("titles lock") =
+            titles.into_iter().filter_map(|i| Some((i.key, i.value["title"].as_str()?.to_string()))).collect();
         let _ = self.store.set(store);
         Ok(())
     }
@@ -501,6 +518,41 @@ impl Auth {
         }
         self.persist(name, None, "")?;
         stored.remove(name);
+        drop(stored);
+        // A workspace made again under this name starts without the old display name.
+        self.rename_workspace(name, "", "")
+    }
+
+    /// The display name of `workspace`, if one was set.
+    pub fn workspace_title(&self, workspace: &str) -> Option<String> {
+        self.titles.read().expect("titles lock").get(workspace).cloned()
+    }
+
+    /// Sets the display name of `workspace`; empty clears it. Its name, which scripts, memory,
+    /// approvals, events and the `/w/<name>/mcp` URL key on, does not change.
+    pub fn rename_workspace(&self, workspace: &str, title: &str, by: &str) -> Result<(), String> {
+        let title = title.trim();
+        if title.chars().count() > 60 || title.chars().any(char::is_control) {
+            return Err("a display name is at most 60 characters, on one line".into());
+        }
+        let mut titles = self.titles.write().expect("titles lock");
+        if !title.is_empty() && self.members(workspace).is_none() {
+            return Err(format!("no workspace {workspace}"));
+        }
+        let store = self.store.get().ok_or("no store: workspaces cannot be changed here")?;
+        if title.is_empty() {
+            store.delete(TITLES_NS, workspace)?;
+            titles.remove(workspace);
+        } else {
+            store.put(&crate::memory::Item {
+                ns: TITLES_NS.into(),
+                key: workspace.into(),
+                value: json!({"title": title}),
+                by: by.into(),
+                updated_at: crate::memory::now_ms(),
+            })?;
+            titles.insert(workspace.into(), title.into());
+        }
         Ok(())
     }
 
@@ -552,7 +604,8 @@ impl Auth {
             ns: PEOPLE_NS.into(),
             key: who.name.clone(),
             // Scopes as identified: the token's or the provider's grants, which apply in `default`.
-            value: json!({"groups": who.groups, "scopes": who.scopes}),
+            // The avatar, not the email: the page needs nothing more.
+            value: json!({"groups": who.groups, "scopes": who.scopes, "avatar": who.email.as_deref().map(avatar)}),
             by: "composer".into(),
             updated_at: crate::memory::now_ms(),
         };
@@ -561,9 +614,9 @@ impl Auth {
         }
     }
 
-    /// The people who signed in: name, groups, and when last seen. A person is rebuilt from
-    /// what was kept: groups, and the scopes their token or provider grants in `default`.
-    pub fn people(&self) -> Vec<(Principal, u64)> {
+    /// The people who signed in: name, groups, when last seen, and their avatar. A person is
+    /// rebuilt from what was kept: groups, and the scopes their token or provider grants in `default`.
+    pub fn people(&self) -> Vec<(Principal, u64, Option<String>)> {
         let Some(store) = self.store.get() else { return vec![] };
         let items = store.list(PEOPLE_NS, "", usize::MAX).unwrap_or_default();
         items
@@ -571,8 +624,9 @@ impl Auth {
             .map(|i| {
                 let field = |k: &str| serde_json::from_value(i.value[k].clone()).unwrap_or_default();
                 let (groups, scopes) = (field("groups"), field("scopes"));
-                let p = Principal { name: i.key, groups, workspace: DEFAULT_WORKSPACE.into(), scopes };
-                (p, i.updated_at)
+                let avatar = i.value["avatar"].as_str().map(str::to_string);
+                let p = Principal { name: i.key, groups, workspace: DEFAULT_WORKSPACE.into(), scopes, email: None };
+                (p, i.updated_at, avatar)
             })
             .collect()
     }
@@ -716,6 +770,7 @@ impl Provider {
             groups: values.into_iter().collect(),
             workspace: DEFAULT_WORKSPACE.into(),
             scopes: granted,
+            email: claims.get("email").and_then(Value::as_str).map(str::to_string),
         })
     }
 
@@ -822,6 +877,16 @@ pub(crate) mod tests {
         let p = a.authenticate(&sign(admin, "k1")).await.unwrap();
         assert_eq!(p.name, "keycloak:santi");
         assert!(p.can("approve") && p.can("execute"));
+        assert_eq!(p.email, None);
+
+        let mut mailed = base.clone();
+        mailed["email"] = json!(" Ana@Example.com ");
+        let p = a.authenticate(&sign(mailed, "k1")).await.unwrap();
+        // Gravatar hashes the trimmed, lowercased address: sha256("ana@example.com").
+        assert_eq!(
+            super::avatar(p.email.as_deref().unwrap()),
+            "https://www.gravatar.com/avatar/8e43ca37701228e74983efdbd0cff5c16b3b1e5d4e29a7c05626d4d25a018e11?d=identicon&s=64"
+        );
 
         let mut user = base.clone();
         user["groups"] = json!(["staff"]);
@@ -951,7 +1016,7 @@ pub(crate) mod tests {
         assert_eq!(again.workspace_names(), ["default", "lab", "research"]);
         assert_eq!(again.workspaces_of(&approver), ["default", "lab", "research"]);
         let people = again.people();
-        assert_eq!(people.iter().map(|(p, _)| p.name.as_str()).collect::<Vec<_>>(), ["token:approver", "token:dev"]);
+        assert_eq!(people.iter().map(|(p, ..)| p.name.as_str()).collect::<Vec<_>>(), ["token:approver", "token:dev"]);
         assert_eq!(again.workspaces_of(&people[1].0), ["default"], "a token's own scopes count in default");
 
         again.remove_member("research", &member("approver", Role::Approver), "x").unwrap();
