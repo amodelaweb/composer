@@ -34,6 +34,20 @@ pub fn install(s: Arc<Secrets>) {
     let _ = GLOBAL.set(s);
 }
 
+/// The one in-memory store tests share, installed for the whole test process. Tests put
+/// their secrets here rather than in the process environment, which threads share.
+#[cfg(test)]
+pub fn test_store() -> Arc<Secrets> {
+    static SHARED: OnceLock<Arc<Secrets>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let s = Arc::new(Secrets::new(crate::memory::open("memory").unwrap(), Some(&"ab".repeat(32))).unwrap());
+            install(s.clone());
+            s
+        })
+        .clone()
+}
+
 /// The Composer's own credentials in its environment. No upstream gets them by naming them:
 /// the master key would decrypt every person's secrets, the tokens would act as the host.
 const HOST_ONLY: [&str; 3] = ["COMPOSER_SECRET_KEY", "COMPOSER_DEV_TOKEN", "COMPOSER_APPROVER_TOKEN"];

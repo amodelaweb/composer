@@ -1664,7 +1664,6 @@ mod tests {
     use super::{Admin, api, public};
     use crate::{
         auth::{Auth, AuthConfig},
-        memory,
         registry::Registry,
         secrets::Secrets,
     };
@@ -1673,14 +1672,7 @@ mod tests {
 
     /// One secret store for the whole process: upstream connections read the installed one.
     fn shared_secrets() -> Arc<Secrets> {
-        static SHARED: std::sync::OnceLock<Arc<Secrets>> = std::sync::OnceLock::new();
-        SHARED
-            .get_or_init(|| {
-                let s = Arc::new(Secrets::new(memory::open("memory").unwrap(), Some(&"ab".repeat(32))).unwrap());
-                crate::secrets::install(s.clone());
-                s
-            })
-            .clone()
+        crate::secrets::test_store()
     }
 
     async fn serve(app: Router) -> String {

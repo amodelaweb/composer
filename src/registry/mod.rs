@@ -1330,7 +1330,12 @@ async fn run_login(
         .kill_on_drop(true);
     let mut child = command.spawn().with_context(|| format!("{name}: starting its login"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).await?;
+        // A login may exit without reading its input; its exit status says how it went.
+        if let Err(e) = stdin.write_all(input.as_bytes()).await
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(e.into());
+        }
     }
     let out = tokio::time::timeout(LOGIN_TIMEOUT, child.wait_with_output())
         .await
@@ -1519,16 +1524,20 @@ mod tests {
         };
         run(append.clone()).await.unwrap();
         assert!(!home.join("got").exists(), "no value yet: nothing runs, and the server starts as it is");
-        unsafe { std::env::set_var("LOGIN_TEST_COOKIE", "c1") };
+        let secrets = crate::secrets::test_store();
+        secrets.set_for(None, "LOGIN_TEST_COOKIE", "c1", "test").unwrap();
         run(append.clone()).await.unwrap();
         run(append.clone()).await.unwrap();
         assert_eq!(std::fs::read_to_string(home.join("got")).unwrap(), "c1\n", "the same value logs in once");
-        unsafe { std::env::set_var("LOGIN_TEST_COOKIE", "c2") };
+        secrets.set_for(None, "LOGIN_TEST_COOKIE", "c2", "test").unwrap();
         run(append.clone()).await.unwrap();
         assert_eq!(std::fs::read_to_string(home.join("got")).unwrap(), "c1\nc2\n", "a new value logs in again");
         assert!(!std::fs::read_to_string(home.join(".composer-login")).unwrap().contains("c2"), "only a hash is kept");
 
-        let failing = login("echo 'WHOOP refused it' >&2; exit 3");
+        // More input than a pipe holds, as plain text: the write meets the closed pipe every
+        // time, not by chance.
+        let failing =
+            super::LoginSpec { input: Some("c".repeat(1 << 20)), ..login("echo 'WHOOP refused it' >&2; exit 3") };
         let err = run(failing.clone()).await.unwrap_err().to_string();
         assert_eq!(err, "t: its login failed: WHOOP refused it");
         assert!(run(failing).await.is_err(), "a failed login is tried again, not marked done");
