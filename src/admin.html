@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Composer admin</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Roboto+Mono:wght@300;400;500&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Roboto+Mono:wght@300;400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
   :root { --pino: #004E52; --pino-dark: #003A3D; --ciruela: #680039; --negro: #252C30; --agua: #C5FFF7; --rosa: #F7DFEB;
     --g1: #F2F2F2; --g2: #E6E6E6; --g3: #CCCCCC; --muted: #5C6367; }
@@ -309,19 +310,22 @@ $("ws").addEventListener("change", route);
 
 $("unlock").onclick = () => busy($("unlock"), $("gate-err"), async () => {
   token = $("token").value.trim();
-  await api("GET", "/servers");
+  await show();
   sessionStorage.setItem("composer-token", token);
-  show();
 });
 
+// The sign-in check's server list, which the first view uses instead of asking again.
+let preloaded = null;
+const fetchServers = async () => { const s = preloaded || await api("GET", "/servers"); preloaded = null; return s; };
 async function show() {
-  await api("GET", "/servers");
+  preloaded = await api("GET", "/servers");
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
   $("host").textContent = location.host;
   $("redirect").textContent = location.origin + "/admin/oauth/callback";
   followLink();
   route();
+  preloaded = null; // the first view took it synchronously, or never will
 }
 
 // Links from the `connect` tool: ?add=<url or command>, ?signin=<server>, ?server=<server>.
@@ -432,7 +436,7 @@ async function loadClients() {
 $("sv-add").onclick = () => { $("add-panel").hidden = !$("add-panel").hidden; if (!$("add-panel").hidden) $("input").focus(); };
 $("sv-q").oninput = () => renderServers();
 async function loadServers() {
-  state.servers = await api("GET", "/servers");
+  state.servers = await fetchServers();
   $("count-servers").textContent = state.servers.length;
   renderServers();
   if (state.openServer) await openServer(state.openServer, true);
@@ -624,7 +628,7 @@ async function loadTags() {
       h("td", { style: "text-align:right;white-space:nowrap" }, custom ? [h("button", { onclick: () => { $("tag-name").value = custom.name; $("tag-desc").value = custom.description; $("tag-tools").value = custom.tools.join("\n"); $("tag-name").focus(); } }, "Edit"), " ", h("button", { class: "danger", onclick: () => deleteTag(custom.name) }, "Delete")] : ""));
   }) : [empty(4, "No tags yet.")]));
 }
-async function loadServersQuiet() { state.servers = await api("GET", "/servers"); }
+async function loadServersQuiet() { state.servers = await fetchServers(); }
 async function loadScriptsQuiet() { state.scripts = (await api("GET", "/scripts?workspace=" + ws())).scripts; }
 $("tag-save").onclick = () => busy($("tag-save"), $("tag-err"), async () => {
   const tools = $("tag-tools").value.split(/[\s,]+/).map((p) => p.trim()).filter(Boolean);
@@ -639,8 +643,7 @@ async function deleteTag(name) {
 
 // ---- network --------------------------------------------------------------------------
 async function loadNetwork() {
-  await loadServersQuiet();
-  const details = await Promise.all(state.servers.map((s) => api("GET", "/servers/" + encodeURIComponent(s.name)).catch(() => s)));
+  const details = await api("GET", "/network");
   $("nw-rows").replaceChildren(...(details.length ? details.map((s) => {
     const n = s.network || { mode: s.networkMode, seen: {} };
     const seen = Object.entries(n.seen || {});
