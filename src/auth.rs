@@ -551,7 +551,8 @@ impl Auth {
         let item = crate::memory::Item {
             ns: PEOPLE_NS.into(),
             key: who.name.clone(),
-            value: json!({"groups": who.groups}),
+            // Scopes as identified: the token's or the provider's grants, which apply in `default`.
+            value: json!({"groups": who.groups, "scopes": who.scopes}),
             by: "composer".into(),
             updated_at: crate::memory::now_ms(),
         };
@@ -561,15 +562,16 @@ impl Auth {
     }
 
     /// The people who signed in: name, groups, and when last seen. A person is rebuilt from
-    /// what was kept, so their scopes here are their memberships, not their token's.
+    /// what was kept: groups, and the scopes their token or provider grants in `default`.
     pub fn people(&self) -> Vec<(Principal, u64)> {
         let Some(store) = self.store.get() else { return vec![] };
         let items = store.list(PEOPLE_NS, "", usize::MAX).unwrap_or_default();
         items
             .into_iter()
             .map(|i| {
-                let groups = serde_json::from_value(i.value["groups"].clone()).unwrap_or_default();
-                let p = Principal { name: i.key, groups, workspace: DEFAULT_WORKSPACE.into(), scopes: BTreeSet::new() };
+                let field = |k: &str| serde_json::from_value(i.value[k].clone()).unwrap_or_default();
+                let (groups, scopes) = (field("groups"), field("scopes"));
+                let p = Principal { name: i.key, groups, workspace: DEFAULT_WORKSPACE.into(), scopes };
                 (p, i.updated_at)
             })
             .collect()
@@ -948,10 +950,9 @@ pub(crate) mod tests {
         again.use_store(store).unwrap();
         assert_eq!(again.workspace_names(), ["default", "lab", "research"]);
         assert_eq!(again.workspaces_of(&approver), ["default", "lab", "research"]);
-        assert_eq!(
-            again.people().iter().map(|(p, _)| p.name.as_str()).collect::<Vec<_>>(),
-            ["token:approver", "token:dev"]
-        );
+        let people = again.people();
+        assert_eq!(people.iter().map(|(p, _)| p.name.as_str()).collect::<Vec<_>>(), ["token:approver", "token:dev"]);
+        assert_eq!(again.workspaces_of(&people[1].0), ["default"], "a token's own scopes count in default");
 
         again.remove_member("research", &member("approver", Role::Approver), "x").unwrap();
         assert!(again.resolve(&approver, "research").unwrap().scopes.is_empty());
