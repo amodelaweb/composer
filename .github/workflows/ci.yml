@@ -50,6 +50,8 @@ jobs:
         with:
           go-version-file: examples/extensions/go/echo/go.mod
           cache-dependency-path: examples/extensions/go/echo/go.sum
+      # The typecheck snippets and scripts get: the same version as the image (src/lint.rs).
+      - run: npm install -g typescript@7.0.2
       - run: cargo test --workspace --locked
 
   go:

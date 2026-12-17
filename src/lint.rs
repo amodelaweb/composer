@@ -10,7 +10,8 @@ use crate::{
     scripts::{self, Script},
 };
 
-/// Pinned so a script typechecks the same way on every machine.
+/// Pinned so a script typechecks the same way on every machine; the image installs the same
+/// version (Containerfile).
 const TYPESCRIPT: &str = "typescript@7.0.2";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -258,6 +259,9 @@ fn mentions(code: &str, word: &str) -> bool {
 /// Typechecks the script against the generated declarations with the TypeScript compiler,
 /// the way Code Mode gives models a typed API. Needs `npx`; skipped with a warning otherwise.
 fn typecheck(s: &Script, all: &[Script], registry: &Registry, ws: &str) -> Vec<Problem> {
+    if s.code.contains("@ts-nocheck") {
+        return vec![];
+    }
     // The code must take what `input` declares and return what `output` declares.
     let (params, output) = (dts::ts(&s.input_schema(), 1), s.output_type());
     let source = format!(
@@ -307,8 +311,48 @@ pub fn lint_adapters(registry: &Registry, ws: &str, all: &[Script], typecheck: b
 
 /// Runs the TypeScript compiler on `source` (whose code starts on line 2) against the
 /// declarations of everything connected.
+/// Typechecks one `execute` snippet (a function expression) against what it may call. A
+/// snippet that mentions `@ts-nocheck` is not checked.
+pub fn typecheck_code(registry: &Registry, ws: &str, all: &[Script], code: &str) -> Vec<Problem> {
+    if code.contains("@ts-nocheck") {
+        return vec![];
+    }
+    let source = format!(
+        "/** @type {{() => unknown}} */ const __run = (\n{}\n);\nexport {{}};\n",
+        code.trim().trim_end_matches(';')
+    );
+    tsc("snippet", registry, ws, all, &source)
+}
+
+/// `COMPOSER_TSC`, else `tsc` on PATH when it is the pinned version (the image has it), else the
+/// pinned one through npx, which downloads it on first use.
+fn tsc_command() -> Command {
+    static FOUND: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        if let Some(path) = std::env::var_os("COMPOSER_TSC") {
+            return Some(path.into());
+        }
+        let version = TYPESCRIPT.rsplit('@').next().unwrap_or_default();
+        let path = std::env::var_os("PATH")?;
+        let tsc = std::env::split_paths(&path).map(|d| d.join("tsc")).find(|f| f.is_file())?;
+        let out = Command::new(&tsc).arg("--version").output().ok()?;
+        String::from_utf8_lossy(&out.stdout).contains(version).then_some(tsc)
+    });
+    match found {
+        Some(tsc) => Command::new(tsc),
+        None => {
+            let mut c = Command::new("npx");
+            c.args(["-y", "-p", TYPESCRIPT, "tsc"]);
+            c
+        }
+    }
+}
+
 fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str) -> Vec<Problem> {
-    let dir = std::env::temp_dir().join(format!("composer-lint-{}-{label}", std::process::id()));
+    // A folder per check: runs typecheck at the same time.
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("composer-lint-{}-{n}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return vec![warning(format!("typecheck skipped: {e}"))];
@@ -320,17 +364,16 @@ fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str)
     {
         return vec![warning("typecheck skipped: cannot write temp files")];
     }
-    let out = Command::new("npx")
+    let out = tsc_command()
         // Checked as the JavaScript it is: `[]` grows its type as items are pushed, and untyped
         // helper parameters are allowed, while calls, arguments and nulls are checked strictly.
         .args([
-            "-y",
-            "-p",
-            TYPESCRIPT,
-            "tsc",
             "--noEmit",
             "--strict",
             "--noImplicitAny",
+            "false",
+            // `catch (e) { e.message }` is how JavaScript reads errors.
+            "--useUnknownInCatchVariables",
             "false",
             "--allowJs",
             "--checkJs",
@@ -343,7 +386,7 @@ fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str)
     let _ = std::fs::remove_dir_all(&dir);
     let out = match out {
         Ok(o) => o,
-        Err(e) => return vec![warning(format!("typecheck skipped: cannot run npx ({e})"))],
+        Err(e) => return vec![warning(format!("typecheck skipped: cannot run tsc ({e})"))],
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let mut problems: Vec<Problem> = text

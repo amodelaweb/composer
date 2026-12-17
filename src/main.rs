@@ -16,6 +16,7 @@ mod sandbox;
 mod scripts;
 mod secrets;
 mod server;
+mod shapes;
 mod signin;
 mod tags;
 mod telemetry;

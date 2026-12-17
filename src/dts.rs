@@ -37,6 +37,8 @@ declare const events: {
 };
 /** Waits `ms` milliseconds (at most 60 s at a time, 120 s per run), e.g. for a message to arrive. `setTimeout` works too. */
 declare function sleep(ms: number): Promise<void>;
+declare function setTimeout(fn: (...args: any[]) => void, ms?: number, ...args: any[]): number;
+declare function clearTimeout(id?: number): void;
 declare const ui: {
   ask(message: string): Promise<string | null>;
   confirm(message: string): Promise<boolean>;
@@ -59,9 +61,10 @@ pub fn declarations(registry: &Registry, ws: &str, scripts: &[Script], only: Opt
             continue;
         }
         let Ok(tools) = e.snapshot() else { continue };
+        let shapes = e.shapes.read().expect("shapes lock").clone();
         let (mut types, mut members) = (String::new(), String::new());
         for t in &tools {
-            let (ty, member) = tool_parts(&e.namespace, t);
+            let (ty, member) = tool_parts(&e.namespace, t, shapes.get(t.name.as_ref()));
             types.push_str(&ty);
             members.push_str(&member);
         }
@@ -87,16 +90,17 @@ pub fn declarations(registry: &Registry, ws: &str, scripts: &[Script], only: Opt
     out
 }
 
-/// One tool as a reader sees it in a search hit: its interfaces and its call.
-pub fn tool_typescript(ns: &str, t: &rmcp::model::Tool) -> String {
-    let (types, member) = tool_parts(ns, t);
+/// One tool as a reader sees it in a search hit: its interfaces and its call. `learned` is the
+/// shape its results had (`crate::shapes`), for a tool that declares none.
+pub fn tool_typescript(ns: &str, t: &rmcp::model::Tool, learned: Option<&Value>) -> String {
+    let (types, member) = tool_parts(ns, t, learned);
     let member = member.replacen(&format!("  {}(", key(&js_name(&t.name))), &format!("{ns}.{}(", js_name(&t.name)), 1);
     let member: String = member.lines().map(|l| l.strip_prefix("  ").unwrap_or(l)).collect::<Vec<_>>().join("\n");
     if types.is_empty() { member } else { format!("namespace {ns} {{\n{types}}}\n{member}") }
 }
 
 /// The interfaces a tool needs (inside its namespace) and its member line (inside the object).
-fn tool_parts(ns: &str, t: &rmcp::model::Tool) -> (String, String) {
+fn tool_parts(ns: &str, t: &rmcp::model::Tool, learned: Option<&Value>) -> (String, String) {
     let name = js_name(&t.name);
     let input = Value::Object(t.input_schema.as_ref().clone());
     let mut types = String::new();
@@ -107,7 +111,11 @@ fn tool_parts(ns: &str, t: &rmcp::model::Tool) -> (String, String) {
     } else {
         "Record<string, never>".into()
     };
-    let output_ty = match t.output_schema.as_ref().map(|o| Value::Object(o.as_ref().clone())) {
+    let declared = t.output_schema.as_ref().map(|o| Value::Object(o.as_ref().clone()));
+    if declared.is_none() && learned.is_some() {
+        types.push_str("  /** Not declared by the server: the shape its results had so far. */\n");
+    }
+    let output_ty = match declared.or_else(|| learned.cloned()) {
         Some(o) if o.get("properties").is_some() => {
             types.push_str(&format!("  interface {name}Output {}\n", interface_body(&o, "  ")));
             format!("{ns}.{name}Output")
@@ -144,6 +152,13 @@ fn interface_body(s: &Value, indent: &str) -> String {
         out.push_str(&doc(&notes.join(" "), &format!("{indent}  ")));
         let opt = if required.contains(&k.as_str()) { "" } else { "?" };
         out.push_str(&format!("{indent}  {}{opt}: {};\n", key(k), ts(v, 2)));
+    }
+    match s.get("additionalProperties") {
+        Some(Value::Object(extra)) => {
+            out.push_str(&format!("{indent}  [key: string]: {};\n", ts(&Value::Object(extra.clone()), 2)))
+        }
+        Some(Value::Bool(true)) => out.push_str(&format!("{indent}  [key: string]: any;\n")),
+        _ => {}
     }
     out.push_str(indent);
     out.push('}');
@@ -256,9 +271,20 @@ mod tests {
         );
         t.output_schema = Some(Arc::new(json!({"type": "object", "properties": {"tasks": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}}}}}}).as_object().unwrap().clone()));
         assert_eq!(
-            tool_typescript("todoist", &t),
+            tool_typescript("todoist", &t, None),
             "namespace todoist {\n  interface findTasksInput {\n    /** @default 10 min: 1 */\n    limit?: number;\n    /** Words to look for */\n    query: string;\n  }\n  interface findTasksOutput {\n    tasks?: Array<{ id?: string }>;\n  }\n}\n/** Find tasks. More text. */\ntodoist.findTasks(args: todoist.findTasksInput): Promise<todoist.findTasksOutput>;"
         );
+    }
+
+    #[test]
+    fn a_learned_shape_types_what_a_tool_declares_nothing_about() {
+        let t = rmcp::model::Tool::new("find-tasks", "Find tasks.", Arc::new(serde_json::Map::new()));
+        let learned = crate::shapes::infer(&json!({"tasks": [{"id": "1"}]}));
+        assert_eq!(
+            tool_typescript("todoist", &t, Some(&learned)),
+            "namespace todoist {\n  /** Not declared by the server: the shape its results had so far. */\n  interface findTasksOutput {\n    tasks: Array<{ id: string; [key: string]: any }>;\n    [key: string]: any;\n  }\n}\n/** Find tasks. */\ntodoist.findTasks(args?: Record<string, never>): Promise<todoist.findTasksOutput>;"
+        );
+        assert!(tool_typescript("todoist", &t, None).ends_with("Promise<any>;"));
     }
 
     #[test]

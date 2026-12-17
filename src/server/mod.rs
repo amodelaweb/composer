@@ -868,7 +868,8 @@ fn random_id() -> String {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SearchArgs {
-    /// A GraphQL query against the catalog schema in the tool description.
+    /// Plain words, a callable's name, or a GraphQL query against the catalog schema in the
+    /// tool description.
     pub query: String,
 }
 
@@ -1237,7 +1238,7 @@ impl Composer {
     }
 
     #[tool(
-        description = "Save a script in this workspace, so later runs send only its name: `execute({script: name, args})`, or a routine runs it by name. It is typed: `params` or `input` say what it takes, `output` what it returns, so other scripts and agents can build on it (`scripts.<name>(args)` is typed and checked both ways). Checked like `composer lint` before it is saved: it must compile, and it may call only the upstreams in `uses` (read from the code when you leave it out). Replacing an existing one needs `replace: true`. Returns {saved, uses, problems}."
+        description = "Save a script in this workspace, so later runs send only its name: `execute({script: name, args})`, or a routine runs it by name. It is typed: `params` or `input` say what it takes, `output` what it returns, so other scripts and agents can build on it (`scripts.<name>(args)` is typed and checked both ways). Checked like `composer lint` before it is saved: it must compile and typecheck, and it may call only the upstreams in `uses` (read from the code when you leave it out). Replacing an existing one needs `replace: true`. Returns {saved, uses, problems}."
     )]
     async fn save_script(
         &self,
@@ -1247,8 +1248,13 @@ impl Composer {
         if let Err(e) = require(&ctx, "execute") {
             return CallToolResponse::Complete(CallToolResult::structured(json!({"saved": false, "problems": [e]})));
         }
-        let body =
-            self.save(&workspace(&ctx), a).unwrap_or_else(|problems| json!({"saved": false, "problems": problems}));
+        // The typecheck runs tsc: off the async threads.
+        let (this, ws) = (self.clone(), workspace(&ctx));
+        let saved = tokio::task::spawn_blocking(move || this.save(&ws, a)).await;
+        let body = match saved {
+            Ok(r) => r.unwrap_or_else(|problems| json!({"saved": false, "problems": problems})),
+            Err(e) => json!({"saved": false, "problems": [format!("checking the script crashed: {e}")]}),
+        };
         CallToolResponse::Complete(CallToolResult::structured(body))
     }
 
@@ -1340,7 +1346,7 @@ impl Composer {
 
     #[tool(
         meta = ui_meta(false),
-        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. Returns {result, error, logs}."
+        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything (put // @ts-nocheck in the code to skip that). Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. Returns {result, error, logs}."
     )]
     async fn execute(
         &self,
@@ -1397,7 +1403,7 @@ impl Composer {
             "tool": a.tool, "uses": uses, "scripts": scripts, "tags": a.tags, "timeout": a.timeout,
         });
         shelf.put(&a.name, Some(script), "agent").map_err(|e| vec![e])?;
-        let report = crate::lint::lint(&self.registry, &shelf, std::slice::from_ref(&a.name), false);
+        let report = crate::lint::lint(&self.registry, &shelf, std::slice::from_ref(&a.name), true);
         let (mut errors, mut warnings) = (vec![], vec![]);
         for (_, problems) in report {
             for p in problems {
@@ -1410,6 +1416,29 @@ impl Composer {
             return Err(errors);
         }
         Ok(json!({"saved": true, "name": a.name, "uses": uses, "problems": warnings}))
+    }
+
+    /// Refuses a snippet with type errors before it runs, so a wrong name, argument or field
+    /// costs one round trip instead of a failed run. A typecheck that cannot run lets it through.
+    async fn typecheck(&self, workspace: &str, code: &str) -> Result<(), String> {
+        let (registry, ws, code) = (self.registry.clone(), workspace.to_string(), code.to_string());
+        let all = self.scripts_in(workspace).load().0;
+        let problems = tokio::task::spawn_blocking(move || crate::lint::typecheck_code(&registry, &ws, &all, &code))
+            .await
+            .unwrap_or_default();
+        let (errors, skipped): (Vec<_>, Vec<_>) =
+            problems.into_iter().partition(|p| p.level == crate::lint::Level::Error);
+        for p in skipped {
+            tracing::warn!("execute: {}", p.message);
+        }
+        if errors.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = errors.into_iter().map(|p| format!("- {}", p.message)).collect();
+        Err(format!(
+            "type errors, so nothing ran (search shows each call's TypeScript; add // @ts-nocheck to run it anyway):\n{}",
+            list.join("\n")
+        ))
     }
 
     /// The `uses` and `scripts` a script needs, from the calls in its code.
@@ -1478,7 +1507,12 @@ impl Composer {
             return failed(e);
         }
         let (code, script, timeout) = match (code, script) {
-            (Some(code), None) => (code, None, timeout),
+            (Some(code), None) => {
+                if let Err(e) = self.typecheck(&workspace(&ctx), &code).await {
+                    return failed(e);
+                }
+                (code, None, timeout)
+            }
             (None, Some(name)) => {
                 match self.script_call(&workspace(&ctx), &name, args.as_ref().unwrap_or(&Value::Null)) {
                     Ok((code, allowed, saved)) => (code, Some((name, allowed)), timeout.or(saved)),
@@ -1939,7 +1973,7 @@ mod wire {
         let (lab, _) = connect_with(research_url, ProtocolVersion::LATEST, true, false).await;
 
         // Connections: each workspace sees only what is granted to it.
-        let seen = "() => [typeof notes, typeof lab]";
+        let seen = "/* @ts-nocheck */ () => [typeof notes, typeof lab]";
         assert_eq!(execute(&home, seen).await["result"], json!(["object", "undefined"]));
         assert_eq!(execute(&lab, seen).await["result"], json!(["undefined", "object"]));
         let find = |c: &'static Client| async move {
@@ -2051,6 +2085,15 @@ mod wire {
         assert!(mode.contains(r#""mode":"auto""#), "{mode}");
         let grants = search("{ grants }").await;
         assert!(grants.contains(r#""tool":"add_note""#), "{grants}");
+
+        // add_note declares no output schema: the result it gave now types it.
+        let ts = search("notes.add_note").await;
+        assert!(ts.contains("interface add_noteOutput") && ts.contains("added: string;"), "{ts}");
+        // A call that does not fit its types is refused before anything runs.
+        let wrong = execute(&quiet, r#"async () => (await notes.add_note({ text: "x" })).added.toFixed(1)"#).await;
+        assert!(wrong["error"].as_str().unwrap().starts_with("type errors, so nothing ran"), "{wrong}");
+        let missing = execute(&quiet, r#"async () => notes.add_note({})"#).await;
+        assert!(missing["error"].as_str().unwrap().contains("text"), "{missing}");
     }
 
     #[test]
@@ -2142,9 +2185,19 @@ mod wire {
         assert_eq!(still["result"], "function");
 
         // Typed both ways: nested input, a declared output, and a result that breaks it fails.
-        let ranked = save(json!({
+        let typed = json!({"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "rank": {"type": "integer"}}, "required": ["id", "rank"]}});
+        let mistyped = save(json!({
             "name": "ranked", "description": "Ranks ids.",
             "code": "async ({ ids }) => ids.map((id, i) => ({ id, rank: i === 2 ? 'last' : i }))",
+            "input": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}}}, "required": ["ids"]},
+            "output": typed,
+        }))
+        .await;
+        assert!(mistyped["problems"][0].as_str().unwrap().contains("type error"), "the typecheck sees it: {mistyped}");
+        // Past the typecheck (@ts-nocheck), the run's output check still holds.
+        let ranked = save(json!({
+            "name": "ranked", "description": "Ranks ids.",
+            "code": "/* @ts-nocheck */ async ({ ids }) => ids.map((id, i) => ({ id, rank: i === 2 ? 'last' : i }))",
             "input": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}}}, "required": ["ids"]},
             "output": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "rank": {"type": "integer"}}, "required": ["id", "rank"]}},
         }))
@@ -2253,6 +2306,12 @@ mod wire {
         assert!(out["error"].as_str().unwrap().contains("judge budget of 3"), "{out}");
         // Shapes outside the flat field language are refused before any model call.
         let out = execute(&client, r#"async () => judge.extract({ text: "x", fields: { list: "array" } })"#).await;
+        assert!(out["error"].as_str().unwrap().contains("not assignable to type 'JudgeField'"), "{out}");
+        let out = execute(
+            &client,
+            r#"/* @ts-nocheck */ async () => judge.extract({ text: "x", fields: { list: "array" } })"#,
+        )
+        .await;
         assert!(out["error"].as_str().unwrap().contains("unknown field type"), "{out}");
 
         // Metrics name the model and count its tokens.
@@ -2497,6 +2556,7 @@ mod wire {
         )
         .await;
         let r = &out["result"];
+        assert!(out.get("error").is_none(), "{out}");
         assert_eq!(
             r["env"]["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect::<Vec<_>>(),
             ["school:o7", "work:g1"],

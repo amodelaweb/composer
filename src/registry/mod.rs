@@ -116,6 +116,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source) -> an
         tags: m.tags,
         tool_tags: m.tool_tags,
         retag: RwLock::new(None),
+        shapes: RwLock::default(),
         workspaces: m.workspaces,
         signin: m.signin,
         provides,
@@ -353,6 +354,8 @@ pub struct Entry {
     pub tool_tags: BTreeMap<String, Vec<String>>,
     /// Tags set in the admin page, which replace the manifest's; git servers too.
     pub retag: RwLock<Option<Retag>>,
+    /// What its tools without an output schema returned so far, by tool (`crate::shapes`).
+    pub shapes: RwLock<BTreeMap<String, Value>>,
     spec: UpstreamSpec,
     /// Last discovered definitions, or why discovery failed.
     pub tools: RwLock<Result<Vec<Tool>, String>>,
@@ -549,6 +552,7 @@ impl Entry {
             tags: Vec::new(),
             tool_tags: BTreeMap::new(),
             retag: RwLock::new(None),
+            shapes: RwLock::default(),
             spec,
             tools: RwLock::new(tools),
             version: RwLock::new(None),
@@ -681,6 +685,7 @@ impl Registry {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         for e in &entries {
             *e.retag.write().expect("retag lock") = retag_in(store.as_ref(), &e.name);
+            *e.shapes.write().expect("shapes lock") = shapes_in(store.as_ref(), &e.name);
         }
         self.entries = RwLock::new(entries);
         self.tags = crate::tags::Tags::with_store(store.clone());
@@ -791,6 +796,7 @@ impl Registry {
     async fn put_entry(&self, entry: Entry) -> Arc<Entry> {
         if let Some(store) = &self.store {
             *entry.retag.write().expect("retag lock") = retag_in(store.as_ref(), &entry.name);
+            *entry.shapes.write().expect("shapes lock") = shapes_in(store.as_ref(), &entry.name);
         }
         let entry = Arc::new(entry);
         match entry.discover().await {
@@ -906,11 +912,46 @@ impl Registry {
             self.approvals.release_auto(&key, at);
         }
         match outcome? {
-            Outcome::Done(v) => Ok(v),
+            Outcome::Done(v) => {
+                self.learn_shape(&entry, tool, &v);
+                Ok(v)
+            }
             Outcome::Pending(reason) => {
                 let p = self.approvals.propose(workspace, ns, tool, args, reason.clone());
                 tracing::info!("proposal {} for {key}: {reason}", p.id);
                 Ok(serde_json::json!({"status": "pending", "proposalId": p.id, "reason": reason}))
+            }
+        }
+    }
+
+    /// Folds `result` into what `tool` is known to return, when its server declares nothing.
+    fn learn_shape(&self, entry: &Entry, tool: &str, result: &Value) {
+        let declared = entry
+            .tools
+            .read()
+            .expect("tools lock")
+            .as_ref()
+            .is_ok_and(|ts| ts.iter().any(|t| t.name == tool && t.output_schema.is_some()));
+        if declared {
+            return;
+        }
+        let seen = crate::shapes::infer(result);
+        let mut shapes = entry.shapes.write().expect("shapes lock");
+        let merged = shapes.get(tool).map_or_else(|| seen.clone(), |old| crate::shapes::merge(old, &seen));
+        if shapes.get(tool) == Some(&merged) || merged.to_string().len() > crate::shapes::MAX_BYTES {
+            return;
+        }
+        shapes.insert(tool.to_string(), merged.clone());
+        if let Some(store) = &self.store {
+            let item = crate::memory::Item {
+                ns: crate::shapes::NS.into(),
+                key: format!("{}/{tool}", entry.name),
+                value: merged,
+                by: "composer".into(),
+                updated_at: crate::memory::now_ms(),
+            };
+            if let Err(e) = store.put(&item) {
+                tracing::warn!("keeping the result shape of {}.{tool}: {e}", entry.name);
             }
         }
     }
@@ -946,6 +987,13 @@ impl Registry {
 }
 
 /// Where upstreams with `files` get their homes: `COMPOSER_HOMES`, else `homes` beside the data.
+/// The result shapes learned for server `name`'s tools.
+fn shapes_in(store: &dyn crate::memory::MemoryStore, name: &str) -> BTreeMap<String, Value> {
+    let prefix = format!("{name}/");
+    let items = store.list(crate::shapes::NS, &prefix, usize::MAX).unwrap_or_default();
+    items.into_iter().filter_map(|i| Some((i.key.strip_prefix(&prefix)?.to_string(), i.value))).collect()
+}
+
 fn retag_in(store: &dyn crate::memory::MemoryStore, name: &str) -> Option<Retag> {
     store.get(RETAGS, name).ok().flatten().and_then(|i| serde_json::from_value(i.value).ok())
 }
