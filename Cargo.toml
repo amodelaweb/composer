@@ -23,6 +23,8 @@ jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "stream"] }
 rmcp = { version = "3.14.0", features = ["server", "macros", "transport-streamable-http-server", "client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest", "elicitation"] }
 rquickjs = "0.15.0"
+# Time zones for snippets (`time`): the database is bundled, the image has no tzdata.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }

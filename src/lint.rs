@@ -173,12 +173,14 @@ fn check(s: &Script, all: &[Script], registry: &Registry, ws: &str) -> Vec<Probl
     out
 }
 
-/// `ns.method(` occurrences for known namespaces and `scripts`, skipping strings and comments.
+/// `ns.method(` occurrences for known namespaces and `scripts`, skipping strings and comments,
+/// and names the code binds itself (`const github = …; github.length` is not a call).
 pub(crate) fn calls(code: &str, namespaces: &[&str]) -> BTreeSet<(String, String)> {
     let src = strip(code);
+    let local = bound(&src);
     let mut out = BTreeSet::new();
     let bytes: Vec<char> = src.chars().collect();
-    for ns in namespaces.iter().copied().chain(["scripts"]) {
+    for ns in namespaces.iter().copied().chain(["scripts"]).filter(|ns| !local.contains(*ns)) {
         let pat: Vec<char> = format!("{ns}.").chars().collect();
         let mut i = 0;
         while i + pat.len() <= bytes.len() {
@@ -197,6 +199,93 @@ pub(crate) fn calls(code: &str, namespaces: &[&str]) -> BTreeSet<(String, String
                 }
             }
             i += 1;
+        }
+    }
+    out
+}
+
+/// Names `src` (stripped) declares: `const`/`let`/`var` (destructuring too), function and arrow
+/// parameters, and `catch` bindings. Generous: a destructured key counts as bound as well.
+fn bound(src: &str) -> BTreeSet<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_alphanumeric() || c == '_' || c == '$' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$') {
+                i += 1;
+            }
+            tokens.push(chars[start..i].iter().collect());
+            continue;
+        }
+        if c == '=' && chars.get(i + 1) == Some(&'>') {
+            tokens.push("=>".into());
+            i += 2;
+            continue;
+        }
+        if !c.is_whitespace() {
+            tokens.push(c.to_string());
+        }
+        i += 1;
+    }
+    let ident = |t: &str| t.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$');
+    // Identifiers from `from` up to the closing bracket that balances the opening one at `from`.
+    let group = |from: usize| -> (Vec<String>, usize) {
+        let (mut depth, mut names, mut j) = (0i32, Vec::new(), from);
+        while j < tokens.len() {
+            match tokens[j].as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (names, j);
+                    }
+                }
+                t if ident(t) => names.push(t.to_string()),
+                _ => {}
+            }
+            j += 1;
+        }
+        (names, j)
+    };
+    let mut out = BTreeSet::new();
+    for (i, t) in tokens.iter().enumerate() {
+        match t.as_str() {
+            "const" | "let" | "var" => match tokens.get(i + 1).map(String::as_str) {
+                Some("{" | "[") => out.extend(group(i + 1).0),
+                Some(name) if ident(name) => {
+                    out.insert(name.to_string());
+                }
+                _ => {}
+            },
+            "function" | "catch" => {
+                if let Some(open) = tokens[i + 1..].iter().position(|t| t == "(") {
+                    out.extend(group(i + 1 + open).0);
+                }
+            }
+            "=>" if i > 0 => {
+                let prev = &tokens[i - 1];
+                if ident(prev) {
+                    out.insert(prev.clone());
+                } else if prev == ")" {
+                    // Back to the `(` that opens this parameter list.
+                    let mut depth = 0i32;
+                    for j in (0..i).rev() {
+                        match tokens[j].as_str() {
+                            ")" | "]" | "}" => depth += 1,
+                            "(" | "[" | "{" => depth -= 1,
+                            _ => {}
+                        }
+                        if depth == 0 {
+                            out.extend(group(j).0);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     out
@@ -452,5 +541,19 @@ mod tests {
         assert_eq!(found, [("scripts".into(), "today".into()), ("todoist".into(), "findTasks".into())]);
         assert!(mentions(code, "limit"));
         assert!(!mentions(code, "lim"));
+    }
+
+    #[test]
+    fn names_the_code_binds_are_not_namespaces() {
+        let code = r#"async ({ events, ids }) => {
+            const github = await todoist.findTasks({});
+            const { gmail } = await scripts.today();
+            const n = [1].map((calendar, i) => calendar + i);
+            try { x(); } catch (notes) { notes.message; }
+            return [github.length, events.length, gmail.id, ids.length, n];
+        }"#;
+        let found: Vec<(String, String)> =
+            calls(code, &["todoist", "github", "events", "gmail", "calendar", "notes"]).into_iter().collect();
+        assert_eq!(found, [("scripts".into(), "today".into()), ("todoist".into(), "findTasks".into())]);
     }
 }

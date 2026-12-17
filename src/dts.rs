@@ -39,6 +39,27 @@ declare const events: {
 declare function sleep(ms: number): Promise<void>;
 declare function setTimeout(fn: (...args: any[]) => void, ms?: number, ...args: any[]): number;
 declare function clearTimeout(id?: number): void;
+/** An instant: an ISO string with Z or an offset, epoch milliseconds, or a Date. */
+type Instant = string | number | Date;
+/** Time zones (the sandbox has no Intl). Instants come back as ISO strings in UTC; leave `at` undefined for now. */
+declare const time: {
+  /** What an instant is on a zone's clock. */
+  zoned(at: Instant | undefined, tz: string): { iso: string; date: string; time: string; weekday: string; offset: string; tz: string; epochMs: number };
+  /** The instant of a local date and time ("2026-12-18 09:00" or "2026-12-18") in a zone. */
+  at(local: string, tz: string): string;
+  /** Adds calendar time on the zone's clock: a day stays a day across a DST change. */
+  add(at: Instant | undefined, span: { years?: number; months?: number; weeks?: number; days?: number; hours?: number; minutes?: number }, tz: string): string;
+  /** The start of the day, week (from Monday) or month on the zone's clock. */
+  startOf(at: Instant | undefined, unit: "day" | "week" | "month", tz: string): string;
+  /** strftime, e.g. "%a %d %b %H:%M" (the default is "%Y-%m-%d %H:%M"). */
+  format(at: Instant | undefined, tz: string, format?: string): string;
+};
+/** Keeps only `fields` (dotted paths like "due.date") of an object, or of each item of an array. */
+declare function pick(value: unknown, fields: string[]): any;
+/** Calls `fn` until it succeeds, at most `tries` (3) times, waiting `delayMs` (500) times `factor` (2) more each retry. */
+declare function retry<T>(fn: (attempt: number) => Promise<T> | T, opts?: { tries?: number; delayMs?: number; factor?: number }): Promise<T>;
+/** Follows a paged API: `page(cursor)` fetches one page (cursor undefined first), `items` picks its rows, `next` its next cursor (none ends). At most `max` (1000) rows, `pages` (100) pages. */
+declare function paginate<P, I>(page: (cursor: any) => Promise<P>, opts: { items: (page: P) => I[] | undefined; next: (page: P) => unknown; max?: number; pages?: number }): Promise<I[]>;
 declare const ui: {
   ask(message: string): Promise<string | null>;
   confirm(message: string): Promise<boolean>;
