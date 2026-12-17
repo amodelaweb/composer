@@ -186,14 +186,7 @@ pub fn write_files(
         if path.is_absolute() || path.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
             bail!("file {rel:?} must be a plain path inside the upstream's home");
         }
-        let mut text = template.clone();
-        while let Some(start) = text.find("{{") {
-            let end = text[start..].find("}}").map(|e| start + e).context("unclosed {{ in a file template")?;
-            let name = text[start + 2..end].trim().to_string();
-            let value =
-                lookup(&name).with_context(|| format!("file {rel}: secret {name} is not set; sign in first"))?;
-            text.replace_range(start..end + 2, &value);
-        }
+        let text = render(template, &lookup).map_err(|e| anyhow::anyhow!("file {rel}: {e}"))?;
         let target: PathBuf = home.join(path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
@@ -203,7 +196,19 @@ pub fn write_files(
     Ok(())
 }
 
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+/// `template` with each `{{NAME}}` replaced by `lookup(NAME)`.
+pub fn render(template: &str, lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
+    let mut text = template.to_string();
+    while let Some(start) = text.find("{{") {
+        let end = text[start..].find("}}").map(|e| start + e).context("unclosed {{ in a template")?;
+        let name = text[start + 2..end].trim().to_string();
+        let value = lookup(&name).with_context(|| format!("secret {name} is not set; sign in first"))?;
+        text.replace_range(start..end + 2, &value);
+    }
+    Ok(text)
+}
+
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);

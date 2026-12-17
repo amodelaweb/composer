@@ -536,7 +536,32 @@ function serverDetail(s) {
     await loadServers();
   });
   if (reset) reset.onclick = () => busy(reset, err, async () => { detail[s.name] = await api("DELETE", `/servers/${encodeURIComponent(s.name)}/tags`); await loadServers(); });
-  return h("div", { class: "detail" }, head, card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, networkBlock(s));
+  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, networkBlock(s));
+}
+// The value a server signs in with, pasted here when there is no browser sign-in (or to
+// replace one): saving it reconnects the server, and its login step runs with it.
+function pasteBox(s) {
+  const missing = s.missing || [];
+  if (!missing.length && !s.loginHelp) return "";
+  const names = missing.length ? missing : s.secretNames || [];
+  const err = h("div", { class: "err" });
+  const rows = names.map((n) => [n, h("input", { type: "password", autocomplete: "off", "aria-label": n, style: "width:340px" })]);
+  const go = h("button", { class: "primary" }, missing.length ? "Save and connect" : "Sign in with this");
+  go.onclick = () => busy(go, err, async () => {
+    const filled = rows.filter(([, i]) => i.value);
+    if (!filled.length) throw new Error("Paste a value first.");
+    for (const [n, i] of filled) await api("PUT", "/secrets/" + encodeURIComponent(n), { value: i.value });
+    for (let k = 0; k < 45; k++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const d = await api("GET", "/servers/" + encodeURIComponent(s.name));
+      if (d.connected && !(d.missing || []).length) { detail[s.name] = d; break; }
+      if (k === 44) throw new Error(d.error || "It has not connected yet; check back in a minute.");
+    }
+    await loadServers();
+  });
+  return h("div", { class: "card", style: "padding:12px;display:flex;flex-direction:column;gap:8px" },
+    h("div", { class: "muted" }, s.loginHelp || "This server needs a value to sign in."),
+    ...rows.map(([n, i]) => h("label", { class: "field" }, n, i)), h("div", { class: "row" }, go), err);
 }
 function networkBlock(s) {
   const n = s.network; if (!n) return "";

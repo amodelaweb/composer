@@ -363,6 +363,9 @@ fn summary(e: &Entry) -> Value {
         "oauth": e.oauth_spec().is_some_and(|o| o.secret.is_some()),
         // Signs in through an adapter (a browser on the server), and which one.
         "signinAdapter": e.signin.as_ref().map(|s| s.adapter.clone()),
+        // How to get its sign-in secret by hand, for the paste box.
+        "loginHelp": registry::Registry::login_help(e),
+        "secretNames": e.secret_names().collect::<Vec<_>>(),
         // Kept in git: only git changes its manifest (tags, risk).
         "inGit": e.source.in_git(),
         "tags": e.server_tags(),
@@ -472,9 +475,12 @@ struct AddServer {
     upstream: Value,
     /// API key or bearer token, for URL kinds.
     token: Option<String>,
-    /// Variables for a stdio server, stored as secrets.
+    /// Variables for a stdio server, stored as secrets. An empty value declares the name only:
+    /// a sign-in, or the admin page's paste box, sets it later.
     #[serde(default)]
     env: BTreeMap<String, String>,
+    /// How a person signs in through an adapter (`signin:` of a manifest).
+    signin: Option<Value>,
     oauth: Option<OAuthStart>,
     /// Replace the connection of an existing server, keeping its risk map and other settings.
     #[serde(default)]
@@ -515,13 +521,18 @@ fn check_plugin_name(name: &str) -> Result<(), String> {
 /// Keeps only the fields that say where the server is; credentials are set here, not by the page.
 fn location(upstream: &Value) -> Result<serde_json::Map<String, Value>, String> {
     let mut out = serde_json::Map::new();
-    for k in ["url", "transport", "command", "args", "openapi"] {
+    for k in ["url", "transport", "command", "args", "openapi", "image", "login"] {
         if let Some(v) = upstream.get(k).filter(|v| !v.is_null()) {
             out.insert(k.into(), v.clone());
         }
     }
-    if ["url", "command", "openapi"].iter().filter(|k| out.contains_key(**k)).count() != 1 {
-        return Err("upstream needs exactly one of url, command or openapi".into());
+    if let Some(login) = out.get("login") {
+        serde_json::from_value::<registry::LoginSpec>(login.clone()).map_err(|e| format!("login: {e}"))?;
+    }
+    // An image may bring its own entrypoint instead of a command.
+    let located = ["url", "command", "openapi"].iter().filter(|k| out.contains_key(**k)).count();
+    if located > 1 || (located == 0 && !out.contains_key("image")) {
+        return Err("upstream needs exactly one of url, command or openapi (or an image with an entrypoint)".into());
     }
     Ok(out)
 }
@@ -535,7 +546,7 @@ async fn add_server(State(a): Adm, Json(req): Json<AddServer>) -> Reply {
     }
     let mut upstream = location(&req.upstream).map_err(bad)?;
     let prefix = secret_prefix(&req.name);
-    let needs_store = req.token.is_some() || !req.env.is_empty() || req.oauth.is_some();
+    let needs_store = req.token.is_some() || req.env.values().any(|v| !v.is_empty()) || req.oauth.is_some();
     if needs_store && !a.secrets.can_store() {
         return Err(bad("the server has no COMPOSER_SECRET_KEY, so it cannot keep keys; set one and restart".into()));
     }
@@ -547,8 +558,11 @@ async fn add_server(State(a): Adm, Json(req): Json<AddServer>) -> Reply {
         a.secrets.set(&var, token, "admin").map_err(bad)?;
         upstream.insert("token_env".into(), json!(var));
     }
-    for (k, v) in &req.env {
+    for (k, v) in req.env.iter().filter(|(_, v)| !v.is_empty()) {
         a.secrets.set(k, v, "admin").map_err(bad)?;
+    }
+    if let Some(s) = &req.signin {
+        serde_json::from_value::<crate::signin::SigninSpec>(s.clone()).map_err(|e| bad(format!("signin: {e}")))?;
     }
     if !req.env.is_empty() {
         upstream.insert("env".into(), json!(req.env.keys().collect::<Vec<_>>()));
@@ -560,7 +574,9 @@ async fn add_server(State(a): Adm, Json(req): Json<AddServer>) -> Reply {
             .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
         return Ok(Json(json!({"authorize": url})));
     }
-    let e = install(&a, &req.name, Value::Object(upstream), req.replace).await.map_err(|e| bad(format!("{e:#}")))?;
+    let e = install(&a, &req.name, Value::Object(upstream), req.signin, req.replace)
+        .await
+        .map_err(|e| bad(format!("{e:#}")))?;
     Ok(Json(detail(&e)))
 }
 
@@ -742,7 +758,7 @@ async fn callback(State(a): Adm, Query(q): Query<Callback>) -> Response {
             async {
                 p.login.finish(&code).await?;
                 upstream["oauth"] = oauth;
-                install(&a, &name, upstream, replace).await
+                install(&a, &name, upstream, None, replace).await
             }
             .await
         }
@@ -795,11 +811,20 @@ fn escape(s: &str) -> String {
 
 /// Keeps the plugin in the store and connects it. A replaced one keeps everything but its
 /// `upstream`; one that does not load is not kept.
-async fn install(a: &Admin, name: &str, upstream: Value, replace: bool) -> anyhow::Result<Arc<Entry>> {
+async fn install(
+    a: &Admin,
+    name: &str,
+    upstream: Value,
+    signin: Option<Value>,
+    replace: bool,
+) -> anyhow::Result<Arc<Entry>> {
     let existing = if replace { a.registry.stored(name)? } else { None };
     let mut plugin = existing
         .unwrap_or_else(|| registry::Stored { manifest: json!({"name": name, "risk": {}}), ..Default::default() });
     plugin.manifest["upstream"] = upstream;
+    if let Some(s) = signin {
+        plugin.manifest["signin"] = s;
+    }
     a.registry.save(plugin).await
 }
 
@@ -871,9 +896,13 @@ struct SecretValue {
 
 async fn set_secret(State(a): Adm, Path(name): Path<String>, Json(v): Json<SecretValue>) -> Reply {
     a.secrets.set(&name, &v.value, "admin").map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
-    // Servers that were waiting for this value can connect now.
-    let registry = a.registry.clone();
-    tokio::spawn(async move { registry.reconnect_failed().await });
+    // Servers that were waiting for this value can connect now, and those that read it take
+    // the new one (their login step runs again with it).
+    let (registry, changed) = (a.registry.clone(), name.clone());
+    tokio::spawn(async move {
+        registry.reconnect_using(&changed).await;
+        registry.reconnect_failed().await;
+    });
     Ok(Json(json!({"saved": name})))
 }
 
@@ -1256,6 +1285,21 @@ mod tests {
         issued: usize,
         /// The person revoked the grant: every refresh is refused.
         revoked: bool,
+    }
+
+    #[test]
+    fn a_new_server_keeps_its_image_and_login() {
+        let up = json!({
+            "image": "node:24-bookworm-slim", "command": "npx", "args": ["-y", "x"], "extra": 1,
+            "login": {"command": "sh", "args": ["-c", "cat"], "input": "{{C}}", "help": "Paste C"},
+        });
+        let kept = super::location(&up).unwrap();
+        assert_eq!(kept["image"], "node:24-bookworm-slim");
+        assert_eq!(kept["login"]["help"], "Paste C");
+        assert!(!kept.contains_key("extra"), "only what places and starts it");
+        assert!(super::location(&json!({"image": "ghcr.io/x/y:1"})).is_ok(), "an image may bring its entrypoint");
+        assert!(super::location(&json!({"args": ["x"]})).is_err());
+        assert!(super::location(&json!({"command": "x", "login": {"args": []}})).unwrap_err().starts_with("login:"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

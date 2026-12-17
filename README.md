@@ -468,6 +468,28 @@ Membership is checked on every request, so a change applies at once.
   gVisor runs the server on that root filesystem with the image's environment, behind the
   same egress proxy and with the same home (gVisor only: other jails refuse it). The admin
   page's *Add a server* takes the image too, and probes the command inside it.
+- **Login steps.** Some servers keep their own login state and rotate it (totem's WHOOP
+  token file). `login:` turns a sign-in secret into that state, inside the server's jail
+  and home, and runs again only when the secret changes, so it never sets a rotated login
+  back:
+
+  ```yaml
+  signin: { adapter: relay, start: https://app.whoop.com, capture: { WHOOP_COOKIES: { cookies: https://app.whoop.com } } }
+  upstream:
+    image: node:24-bookworm-slim
+    env: [WHOOP_COOKIES]
+    login:
+      input: "{{WHOOP_COOKIES}}"       # fed on stdin
+      command: sh
+      args: [-c, 'v=$(cat); c=$(printf "%s" "$v" | tr ";" "\n" | sed -n "s/^ *whoop-auth-refresh-token=//p"); [ -n "$c" ] || c="$v"; printf "%s\n" "$c" | npx -y @thebriangao/totem@2.0.0 auth --paste']
+      help: Sign in to WHOOP, or paste the whoop-auth-refresh-token cookie from app.whoop.com.
+    command: npx
+    args: [-y, "@thebriangao/totem@2.0.0", start]
+  ```
+
+  On the admin page the server shows *Sign in* (the adapter) and a box to paste the value
+  with `help` beside it; either one reconnects the server and runs its login. A failed
+  login shows the tool's own last lines.
 - **Pins.** A tool runs only if its definition matches `pins.json`; a changed definition
   is denied until it is pinned again (`composer pin` or the admin page).
 - **Risk and autonomy.** Every tool has a class (`read`, `write-soft`, `write-hard`).
