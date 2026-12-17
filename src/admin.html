@@ -106,15 +106,18 @@
 <div id="app" class="layout" hidden>
   <nav class="side" aria-label="Composer">
     <div class="brand"><div class="mark" aria-hidden="true">C</div><div><div style="font-weight:500">Composer</div><div class="muted" id="host"></div></div></div>
-    <label class="field" style="padding: 0 10px">Workspace<input id="ws" value="default" aria-label="Workspace"></label>
-    <div class="group"><div class="group-title">Activity</div>
+    <label class="field" style="padding: 0 10px" data-approver>Workspace<input id="ws" value="default" aria-label="Workspace"></label>
+    <div class="group"><div class="group-title">You</div>
+      <a class="nav" href="#/mine">My sign-ins</a>
+    </div>
+    <div class="group" data-approver><div class="group-title">Activity</div>
       <a class="nav" href="#/overview">Overview</a>
       <a class="nav" href="#/executions">Executions</a>
       <a class="nav" href="#/pipelines">Pipelines</a>
       <a class="nav" href="#/events">Events</a>
       <a class="nav" href="#/clients">Clients</a>
     </div>
-    <div class="group"><div class="group-title">Manage</div>
+    <div class="group" data-approver><div class="group-title">Manage</div>
       <a class="nav" href="#/servers">Servers<span class="count" id="count-servers"></span></a>
       <a class="nav" href="#/scripts">Scripts<span class="count" id="count-scripts"></span></a>
       <a class="nav" href="#/tags">Tags</a>
@@ -204,7 +207,7 @@
               <p class="muted">Redirect URI: <code id="redirect"></code></p>
             </details>
           </div>
-          <div class="row"><button class="primary" id="add">Add server</button><label class="muted"><input type="checkbox" id="replace" style="min-height:0"> replace existing</label></div>
+          <div class="row"><button class="primary" id="add">Add server</button><label class="muted"><input type="checkbox" id="replace" style="min-height:0"> replace existing</label><label class="muted" title="Each member signs in with their own account; the key or sign-in you give now is yours"><input type="checkbox" id="personal" style="min-height:0"> personal credentials</label></div>
         </div>
       </section>
 
@@ -247,6 +250,13 @@
     </div>
 
     <!-- Secrets -->
+    <!-- My sign-ins: each person's own keys and sign-ins for servers with personal credentials -->
+    <div class="page" data-view="mine" hidden>
+      <div class="head"><div><h1>My sign-ins</h1><p class="lead">Servers where each person uses their own account. What you enter here is yours alone: no one else's calls use it.</p></div></div>
+      <section class="box" id="mine"></section>
+      <div class="err" id="mine-err"></div>
+    </div>
+
     <div class="page" data-view="secrets" hidden>
       <div class="head"><div><h1>Secrets</h1><p class="lead" id="store-note"></p></div></div>
       <section class="box scroll"><table><thead><tr><th>Name</th><th>Used by</th><th>Set</th><th></th></tr></thead><tbody id="secrets"></tbody></table></section>
@@ -271,6 +281,8 @@ const h = (tag, attrs = {}, ...kids) => {
   return el;
 };
 let token = sessionStorage.getItem("composer-token") || "";
+// Who is signed in (`/me`): an approver manages everything, a member only their own sign-ins.
+let me = null;
 let detected = null;
 const state = { servers: [], scripts: [], custom: [], openServer: null, openScript: null, openRun: null, tag: "all", kind: "all" };
 
@@ -299,10 +311,11 @@ const empty = (cols, text) => h("tr", {}, h("td", { colspan: cols, class: "muted
 
 // ---- routing --------------------------------------------------------------------------
 const views = { overview: loadOverview, executions: loadExecutions, pipelines: loadPipelines, events: loadEvents, clients: loadClients,
-  servers: loadServers, scripts: loadScripts, tags: loadTags, network: loadNetwork, secrets: loadSecrets };
+  servers: loadServers, scripts: loadScripts, tags: loadTags, network: loadNetwork, secrets: loadSecrets, mine: loadMine };
 function route() {
-  const name = (location.hash.match(/^#\/(\w+)/) || [])[1] || "servers";
-  const view = views[name] ? name : "servers";
+  const home = me && me.approver ? "servers" : "mine";
+  const name = (location.hash.match(/^#\/(\w+)/) || [])[1] || home;
+  const view = views[name] && (name === "mine" || me.approver) ? name : home;
   for (const el of document.querySelectorAll("[data-view]")) el.hidden = el.dataset.view !== view;
   for (const a of document.querySelectorAll(".nav")) if (a.getAttribute("href") === "#/" + view) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   views[view]().catch((e) => alert(e.message));
@@ -320,7 +333,9 @@ $("unlock").onclick = () => busy($("unlock"), $("gate-err"), async () => {
 let preloaded = null;
 const fetchServers = async () => { const s = preloaded || await api("GET", "/servers"); preloaded = null; return s; };
 async function show() {
-  preloaded = await api("GET", "/servers");
+  me = await api("GET", "/me");
+  if (me.approver) preloaded = await api("GET", "/servers");
+  for (const el of document.querySelectorAll("[data-approver]")) el.hidden = !me.approver;
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
   $("host").textContent = location.host;
@@ -334,7 +349,7 @@ async function show() {
 function followLink() {
   const q = new URLSearchParams(location.search);
   history.replaceState(null, "", location.pathname + location.hash);
-  if (q.get("add")) { location.hash = "#/servers"; $("add-panel").hidden = false; $("input").value = q.get("add"); setTimeout(() => $("detect").click()); }
+  if (q.get("add") && me.approver) { location.hash = "#/servers"; $("add-panel").hidden = false; $("input").value = q.get("add"); setTimeout(() => $("detect").click()); }
   const again = q.get("signin");
   if (again) {
     // A button, not an automatic popup: browsers block tabs a click did not open.
@@ -484,7 +499,7 @@ function renderServers() {
     const line = h("button", { class: "line", style: `grid-template-columns:${cols}`, "aria-expanded": String(open), onclick: () => toggleServer(s.name) },
       h("span", { class: "chev", "aria-hidden": "true" }, open ? "v" : ">"),
       h("span", {}, h("span", { class: "name" }, h("span", { class: "dot" + (problems.length ? " bad" : "") }), s.name),
-        h("span", { class: "muted", style: `display:block;color:${problems.length ? "var(--ciruela)" : ""}` }, [s.kind, s.inGit ? "kept in git" : "added here", problems.length ? problems.join(", ") : "connected"].join(" · "))),
+        h("span", { class: "muted", style: `display:block;color:${problems.length ? "var(--ciruela)" : ""}` }, [s.kind, s.inGit ? "kept in git" : "added here", s.personal ? "personal" : "", problems.length ? problems.join(", ") : "connected"].filter(Boolean).join(" · "))),
       h("span", {}, h("div", {}, `${s.tools || 0} tools`), h("div", { class: "muted" }, mix(s))),
       chips(s.tags),
       h("span", { class: "tag " + net[1], style: "justify-self:start" }, net[0]));
@@ -721,12 +736,32 @@ async function deleteSecret(name) {
   try { await api("DELETE", "/secrets/" + encodeURIComponent(name)); await loadSecrets(); } catch (e) { $("sec-err").textContent = e.message; }
 }
 
+// ---- my sign-ins ----------------------------------------------------------------------
+async function loadMine() {
+  me = await api("GET", "/me");
+  $("mine").replaceChildren(...(me.personal.length ? me.personal.map((s) => {
+    const status = s.signIn ? "sign-in expired" : (s.missing || []).length ? "needs " + s.missing.join(", ") : "signed in";
+    const signIn = (s.oauth || s.signinAdapter) && h("button", { class: s.signIn || (s.missing || []).length ? "primary" : "", onclick: () => signInAgain(s.name) }, "Sign in");
+    const err = h("div", { class: "err" });
+    const keys = s.secrets.map((name) => {
+      const value = h("input", { type: "password", autocomplete: "off", placeholder: (s.missing || []).includes(name) ? "not set" : "set · enter to replace", "aria-label": name });
+      const save = h("button", { onclick: () => busy(save, err, async () => { await api("PUT", "/secrets/" + encodeURIComponent(name), { value: value.value }); value.value = ""; await loadMine(); }) }, "Save");
+      return h("div", { class: "row" }, h("span", { class: "name", style: "min-width:200px" }, name), value, save);
+    });
+    return h("div", { class: "item", style: "padding:12px 16px" },
+      h("div", { class: "row" }, h("span", { class: "name" }, h("span", { class: "dot" + (status === "signed in" ? "" : " bad") }), s.name), h("span", { class: "muted grow" }, status), signIn),
+      ...keys, err);
+  }) : [h("p", { class: "muted", style: "padding:16px" }, "No server in your workspaces needs a sign-in of your own.")]));
+}
+
 // ---- sign-in, add, remove -------------------------------------------------------------
 async function signInAgain(name) {
   // Opened now, while the click still counts, and pointed at the sign-in once it is known.
   const tab = window.open("about:blank", "_blank");
   try {
-    const server = await api("GET", `/servers/${encodeURIComponent(name)}`);
+    // A member reads their own servers from `/me`; only approvers open any server.
+    const mine = me && me.personal.find((s) => s.name === name);
+    const server = mine || await api("GET", `/servers/${encodeURIComponent(name)}`);
     if (server.signinAdapter) return await adapterSignIn(name, tab);
     const { authorize } = await api("POST", `/servers/${encodeURIComponent(name)}/sign-in`, { origin: location.origin });
     tab.location = authorize;
@@ -745,7 +780,7 @@ async function adapterSignIn(name, tab) {
     if (s.state === "waiting") continue;
     banner(s.state === "done" ? `Signed in to ${name}: stored ${s.stored.join(", ")}.` : `Sign-in to ${name} failed: ${s.error}`, "Close", () => { $("banner").hidden = true; });
     if (tab && !tab.closed) tab.close();
-    return loadServers();
+    return me.approver ? loadServers() : loadMine();
   }
 }
 
@@ -801,7 +836,7 @@ $("detect").onclick = () => busy($("detect"), $("add-err"), async () => {
 });
 
 $("add").onclick = () => busy($("add"), $("add-err"), async () => {
-  const body = { name: $("name").value.trim(), upstream: detected.upstream, replace: $("replace").checked };
+  const body = { name: $("name").value.trim(), upstream: detected.upstream, replace: $("replace").checked, personal: $("personal").checked };
   if (!$("token-box").hidden && $("key").value) body.token = $("key").value;
   if (!$("env-box").hidden) {
     body.env = {};
@@ -832,6 +867,7 @@ $("add").onclick = () => busy($("add"), $("add-err"), async () => {
 
 window.addEventListener("message", async (e) => {
   if (e.origin !== location.origin || e.data !== "composer-oauth") return;
+  if (!me.approver) return loadMine();
   $("add-err").textContent = "";
   $("found").hidden = true; $("add-panel").hidden = true;
   const name = $("name").value.trim();

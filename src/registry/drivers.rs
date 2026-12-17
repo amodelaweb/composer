@@ -100,7 +100,7 @@ mod tests {
         let first = Registry::load(&root.join("plugins")).await.unwrap();
         let entry = first.entries()[0].clone();
         assert_eq!(entry.kind(), "echo");
-        write_pins(&entry, &entry.discover().await.unwrap()).unwrap();
+        write_pins(&entry, &entry.discover(None).await.unwrap()).unwrap();
         let registry = Registry::load(&root.join("plugins")).await.unwrap();
         let call = |tool: &'static str, args: serde_json::Value| registry.call("default", "greeter", tool, args, None);
 

@@ -43,6 +43,8 @@ pub struct Admin {
     sessions: Mutex<HashMap<String, (Principal, Instant)>>,
     /// Sign-ins in progress at sign-in adapters (`signin.rs`).
     signins: crate::signin::Sessions,
+    /// Whose each adapter sign-in is: a person's (personal server) or None (shared, approvers).
+    signin_owners: Mutex<HashMap<String, Option<String>>>,
     /// Saved scripts, per workspace.
     scripts: Option<crate::scripts::Library>,
     /// What ran and what was emitted, for the Activity screens.
@@ -59,7 +61,7 @@ struct Pending {
 
 enum Target {
     /// A new server (or a new connection for one), written once the sign-in succeeds.
-    Add { name: String, upstream: Value, replace: bool },
+    Add { name: String, upstream: Value, replace: bool, personal: bool },
     /// A server whose grant was refused: store the new one and reconnect.
     Again { name: String },
     /// A person signing in to this page; `next` is the query they came with (a link from `connect`).
@@ -67,7 +69,9 @@ enum Target {
 }
 
 type Adm = State<Arc<Admin>>;
-type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+type Who = Extension<Principal>;
+type Failed = (StatusCode, Json<Value>);
+type Reply = Result<Json<Value>, Failed>;
 
 fn fail(status: StatusCode, msg: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (status, Json(json!({"error": msg.to_string()})))
@@ -82,6 +86,7 @@ impl Admin {
             logins: Mutex::default(),
             sessions: Mutex::default(),
             signins: Default::default(),
+            signin_owners: Mutex::default(),
             scripts: None,
             run_log: None,
             bus: None,
@@ -107,6 +112,11 @@ impl Admin {
         let mut sessions = self.sessions.lock().expect("sessions lock");
         sessions.retain(|_, (_, at)| at.elapsed() < SESSION_TTL);
         sessions.get(id).map(|(p, _)| p.clone())
+    }
+
+    /// Holds a role in some workspace: may sign in to personal servers here.
+    fn member(&self, p: &Principal) -> bool {
+        !self.auth.workspaces_of(p).is_empty()
     }
 
     fn remember(&self, login: oauth::Login, target: Target) -> anyhow::Result<String> {
@@ -142,13 +152,27 @@ async fn guard(State(a): Adm, mut req: Request, next: Next) -> Response {
         },
     };
     match principal {
-        Ok(p) if p.can("approve") => {
+        Ok(p) if p.can("approve") || (self_service(req.method(), req.uri().path()) && a.member(&p)) => {
             req.extensions_mut().insert(p);
             next.run(req).await
         }
         Ok(p) => fail(StatusCode::FORBIDDEN, format!("{} lacks scope approve", p.name)).into_response(),
         Err(e) => fail(StatusCode::UNAUTHORIZED, e).into_response(),
     }
+}
+
+/// What a member who is not an approver may do here: see and sign in to their own personal
+/// servers. The handlers refuse them anything shared.
+fn self_service(method: &axum::http::Method, path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_start_matches("/admin/api/").split('/').collect();
+    matches!(
+        (method.as_str(), parts.as_slice()),
+        ("GET", ["me"])
+            | ("POST", ["logout"])
+            | ("GET", ["signin", _])
+            | ("PUT" | "DELETE", ["secrets", _])
+            | ("POST", ["servers", _, "sign-in" | "signin-link"])
+    )
 }
 
 /// The JSON API, behind `guard`.
@@ -181,6 +205,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/servers/{name}/network", put(server_network))
         .route("/admin/api/network", get(network))
         .route("/admin/api/logout", post(logout))
+        .route("/admin/api/me", get(me))
         .layer(middleware::from_fn_with_state(admin.clone(), guard))
         // The adapter's view: what the human signs in through, behind this page's sign-in.
         .merge(
@@ -196,7 +221,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .with_state(admin)
 }
 
-/// Needs `approve`, like `guard`. The view opens in its own tab and loads its frames as
+/// Needs `approve`, or membership for a sign-in of one's own. The view opens in its own tab and loads its frames as
 /// images, so it cannot send the page's header: the session cookie alone is enough here
 /// (SameSite=Lax keeps it off other sites' requests), or a bearer token. A browser that is not
 /// signed in goes through the admin sign-in and comes back to a button that starts a new
@@ -221,11 +246,12 @@ async fn view_guard(State(a): Adm, mut req: Request, next: Next) -> Response {
         (None, None) => Err("sign in first".into()),
     };
     let mut res = match principal {
-        Ok(p) if p.can("approve") => {
+        // `signin_view` lets a member see only a sign-in of their own.
+        Ok(p) if p.can("approve") || a.member(&p) => {
             req.extensions_mut().insert(p);
             next.run(req).await
         }
-        Ok(p) => fail(StatusCode::FORBIDDEN, format!("{} lacks scope approve", p.name)).into_response(),
+        Ok(p) => fail(StatusCode::FORBIDDEN, format!("{} is not a member of any workspace", p.name)).into_response(),
         Err(e) => fail(StatusCode::UNAUTHORIZED, e).into_response(),
     };
     // Another site may not frame it to steer the clicks.
@@ -291,6 +317,7 @@ async fn login(State(a): Adm, Query(q): Query<LoginArgs>) -> Response {
             client_secret,
             redirect: callback_url(a.auth.resource().expect("checked at load")),
             verifier: oauth::random_hex()? + &oauth::random_hex()?,
+            owner: None,
         };
         a.remember(login, Target::Page { next })
     };
@@ -328,7 +355,8 @@ async fn detect_kind(Json(a): Json<DetectArgs>) -> Json<composer_sdk::Detected> 
     Json(registry::drivers::detect(&a.input, a.image.as_deref()).await)
 }
 
-fn summary(e: &Entry) -> Value {
+/// `who` is the caller: a personal server's sign-in status is theirs.
+fn summary(e: &Entry, who: &str) -> Value {
     let tools = e.snapshot();
     let list = tools.as_deref().unwrap_or_default();
     // Each pin check hashes the tool's schema: once per tool.
@@ -357,8 +385,10 @@ fn summary(e: &Entry) -> Value {
         "unpinned": count(policy::Pin::Unpinned),
         "changed": count(policy::Pin::Changed),
         "unclassified": list.iter().filter(|t| e.risk_of(&t.name) == "unclassified").count(),
-        "missing": e.missing_secrets(),
-        "signIn": e.sign_in.load(std::sync::atomic::Ordering::Relaxed),
+        "missing": e.missing_secrets(Some(who)),
+        "signIn": e.sign_in_expired(Some(who)),
+        // Each person signs in with their own credentials.
+        "personal": e.personal,
         // A sign-in this page can redo (stored in the secret store, not a file).
         "oauth": e.oauth_spec().is_some_and(|o| o.secret.is_some()),
         // Signs in through an adapter (a browser on the server), and which one.
@@ -375,8 +405,8 @@ fn summary(e: &Entry) -> Value {
     })
 }
 
-fn detail(e: &Entry) -> Value {
-    let mut v = summary(e);
+fn detail(e: &Entry, who: &str) -> Value {
+    let mut v = summary(e, who);
     v["toolList"] = e
         .snapshot()
         .unwrap_or_default()
@@ -396,8 +426,52 @@ fn detail(e: &Entry) -> Value {
     v
 }
 
-async fn servers(State(a): Adm) -> Json<Value> {
-    Json(a.registry.entries().iter().map(|e| summary(e)).collect())
+async fn servers(State(a): Adm, Extension(p): Who) -> Json<Value> {
+    Json(a.registry.entries().iter().map(|e| summary(e, &p.name)).collect())
+}
+
+/// Who is signed in, and the personal servers of their workspaces with their own status.
+async fn me(State(a): Adm, Extension(p): Who) -> Json<Value> {
+    let workspaces = a.auth.workspaces_of(&p);
+    let personal: Vec<Value> = a
+        .registry
+        .entries()
+        .iter()
+        .filter(|e| e.personal && workspaces.iter().any(|w| e.granted(w)))
+        .map(|e| {
+            let mut v = summary(e, &p.name);
+            // The values a person enters by hand: everything but an OAuth grant.
+            let oauth = e.oauth_spec().and_then(|o| o.secret.clone());
+            v["secrets"] = json!(e.secret_names().filter(|n| Some(*n) != oauth.as_deref()).collect::<Vec<_>>());
+            v
+        })
+        .collect();
+    Json(json!({"name": p.name, "approver": p.can("approve"), "personal": personal}))
+}
+
+/// `name`, if `p` may sign in to it: an approver any server, a member a personal one granted
+/// to one of their workspaces. Also whose credentials that sign-in sets.
+fn sign_in_target(a: &Admin, name: &str, p: &Principal) -> Result<(Arc<Entry>, Option<String>), Failed> {
+    let e = entry(a, name)?;
+    if e.personal {
+        let granted = p.can("approve") || a.auth.workspaces_of(p).iter().any(|w| e.granted(w));
+        return if granted {
+            Ok((e, Some(p.name.clone())))
+        } else {
+            Err(fail(StatusCode::NOT_FOUND, format!("no server {name}")))
+        };
+    }
+    if p.can("approve") {
+        Ok((e, None))
+    } else {
+        Err(fail(StatusCode::FORBIDDEN, format!("{name} is shared: only an approver signs it in")))
+    }
+}
+
+/// A secret name some personal server reads: each person keeps their own value of it, which
+/// never lands in the shared store.
+fn personal_secret(a: &Admin, name: &str) -> bool {
+    a.registry.entries().iter().any(|e| e.personal && e.secret_names().any(|n| n == name))
 }
 
 fn entry(a: &Admin, name: &str) -> Result<Arc<Entry>, (StatusCode, Json<Value>)> {
@@ -408,14 +482,14 @@ fn entry(a: &Admin, name: &str) -> Result<Arc<Entry>, (StatusCode, Json<Value>)>
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no server {name}")))
 }
 
-async fn server(State(a): Adm, Path(name): Path<String>) -> Reply {
-    Ok(Json(with_network(&a, &*entry(&a, &name)?)))
+async fn server(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
+    Ok(Json(with_network(&a, &*entry(&a, &name)?, &p.name)))
 }
 
 /// `detail` plus where the server's processes went: its policy, the hosts seen, the list that
 /// would allow them.
-fn with_network(a: &Admin, e: &Entry) -> Value {
-    let mut v = detail(e);
+fn with_network(a: &Admin, e: &Entry, who: &str) -> Value {
+    let mut v = detail(e, who);
     if let Ok(store) = a.registry.store() {
         v["network"] = crate::egress::report(store.as_ref(), &e.name, e.network());
     }
@@ -440,7 +514,12 @@ struct ServerNetwork {
     network: Option<crate::egress::NetworkSpec>,
 }
 
-async fn server_network(State(a): Adm, Path(name): Path<String>, Json(n): Json<ServerNetwork>) -> Reply {
+async fn server_network(
+    State(a): Adm,
+    Extension(p): Who,
+    Path(name): Path<String>,
+    Json(n): Json<ServerNetwork>,
+) -> Reply {
     let e = entry(&a, &name)?;
     let bad = |err: String| fail(StatusCode::BAD_REQUEST, err);
     if let Some(spec) = &n.network {
@@ -465,7 +544,7 @@ async fn server_network(State(a): Adm, Path(name): Path<String>, Json(n): Json<S
         }
     }
     let e = a.registry.save(plugin).await.map_err(io)?;
-    Ok(Json(with_network(&a, &e)))
+    Ok(Json(with_network(&a, &e, &p.name)))
 }
 
 #[derive(Deserialize)]
@@ -485,6 +564,10 @@ struct AddServer {
     /// Replace the connection of an existing server, keeping its risk map and other settings.
     #[serde(default)]
     replace: bool,
+    /// Each member signs in with their own credentials; the token, variables or sign-in given
+    /// here are the adder's own.
+    #[serde(default)]
+    personal: bool,
 }
 
 #[derive(Deserialize)]
@@ -537,7 +620,7 @@ fn location(upstream: &Value) -> Result<serde_json::Map<String, Value>, String> 
     Ok(out)
 }
 
-async fn add_server(State(a): Adm, Json(req): Json<AddServer>) -> Reply {
+async fn add_server(State(a): Adm, Extension(p): Who, Json(req): Json<AddServer>) -> Reply {
     let bad = |e: String| fail(StatusCode::BAD_REQUEST, e);
     check_plugin_name(&req.name).map_err(bad)?;
     let exists = a.registry.entries().iter().any(|e| e.name == req.name);
@@ -553,13 +636,14 @@ async fn add_server(State(a): Adm, Json(req): Json<AddServer>) -> Reply {
     for k in req.env.keys() {
         secrets::check_name(k).map_err(bad)?;
     }
+    let owner = req.personal.then_some(p.name.as_str());
     if let Some(token) = req.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         let var = format!("{prefix}_TOKEN");
-        a.secrets.set(&var, token, "admin").map_err(bad)?;
+        a.secrets.set_for(owner, &var, token, "admin").map_err(bad)?;
         upstream.insert("token_env".into(), json!(var));
     }
     for (k, v) in req.env.iter().filter(|(_, v)| !v.is_empty()) {
-        a.secrets.set(k, v, "admin").map_err(bad)?;
+        a.secrets.set_for(owner, k, v, "admin").map_err(bad)?;
     }
     if let Some(s) = &req.signin {
         serde_json::from_value::<crate::signin::SigninSpec>(s.clone()).map_err(|e| bad(format!("signin: {e}")))?;
@@ -569,18 +653,25 @@ async fn add_server(State(a): Adm, Json(req): Json<AddServer>) -> Reply {
     }
 
     if let Some(o) = req.oauth {
-        let url = start_login(&a, o, req.name, Value::Object(upstream), req.replace)
+        let target = Target::Add {
+            name: req.name,
+            upstream: Value::Object(upstream),
+            replace: req.replace,
+            personal: req.personal,
+        };
+        let url = start_login(&a, o, target, owner.map(str::to_string))
             .await
             .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
         return Ok(Json(json!({"authorize": url})));
     }
-    let e = install(&a, &req.name, Value::Object(upstream), req.signin, req.replace)
+    let e = install(&a, &req.name, Value::Object(upstream), req.signin, req.replace, req.personal, owner)
         .await
         .map_err(|e| bad(format!("{e:#}")))?;
-    Ok(Json(detail(&e)))
+    Ok(Json(detail(&e, &p.name)))
 }
 
-async fn start_login(a: &Admin, o: OAuthStart, name: String, upstream: Value, replace: bool) -> anyhow::Result<String> {
+async fn start_login(a: &Admin, o: OAuthStart, target: Target, owner: Option<String>) -> anyhow::Result<String> {
+    let Target::Add { name, .. } = &target else { anyhow::bail!("start_login adds a server") };
     let meta = oauth::discover(&o.authorization_server).await?;
     let redirect = callback_url(&o.origin);
     let (client_id, client_secret) = match (o.client_id.filter(|c| !c.is_empty()), &meta.registration_endpoint) {
@@ -594,7 +685,7 @@ async fn start_login(a: &Admin, o: OAuthStart, name: String, upstream: Value, re
     let login = oauth::Login {
         spec: oauth::OAuthSpec {
             credentials: None,
-            secret: Some(format!("OAUTH_{}", secret_prefix(&name))),
+            secret: Some(format!("OAUTH_{}", secret_prefix(name))),
             scopes: meta.login_scopes(o.scopes),
             auth_url: meta.authorization_endpoint,
             token_url: meta.token_endpoint,
@@ -605,8 +696,9 @@ async fn start_login(a: &Admin, o: OAuthStart, name: String, upstream: Value, re
         client_secret,
         redirect,
         verifier: oauth::random_hex()? + &oauth::random_hex()?,
+        owner,
     };
-    a.remember(login, Target::Add { name, upstream, replace })
+    a.remember(login, target)
 }
 
 #[derive(Deserialize)]
@@ -616,8 +708,8 @@ struct Again {
 
 /// A new sign-in for a server whose grant stopped working. Reuses its client when it was
 /// registered for this page's callback; otherwise registers a new one.
-async fn sign_in_again(State(a): Adm, Path(name): Path<String>, Json(r): Json<Again>) -> Reply {
-    let e = entry(&a, &name)?;
+async fn sign_in_again(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(r): Json<Again>) -> Reply {
+    let (e, owner) = sign_in_target(&a, &name, &p)?;
     let mut spec = e
         .oauth_spec()
         .filter(|o| o.secret.is_some())
@@ -633,7 +725,9 @@ async fn sign_in_again(State(a): Adm, Path(name): Path<String>, Json(r): Json<Ag
         if let Some(meta) = &meta {
             spec.scopes = meta.login_scopes(std::mem::take(&mut spec.scopes));
         }
-        let (client_id, client_secret) = match oauth::load(&spec).ok().filter(|s| s.redirect == redirect) {
+        // Someone's own client, else the one kept for everyone when the server was added.
+        let stored = oauth::load(&spec, owner.as_deref()).or_else(|_| oauth::load(&spec, None));
+        let (client_id, client_secret) = match stored.ok().filter(|s| s.redirect == redirect) {
             Some(s) => (s.client_id, s.client_secret),
             None => {
                 let issuer = spec
@@ -647,7 +741,7 @@ async fn sign_in_again(State(a): Adm, Path(name): Path<String>, Json(r): Json<Ag
             }
         };
         let verifier = oauth::random_hex()? + &oauth::random_hex()?;
-        let login = oauth::Login { spec, client_id, client_secret, redirect, verifier };
+        let login = oauth::Login { spec, client_id, client_secret, redirect, verifier, owner };
         a.remember(login, Target::Again { name: name.clone() })
     };
     let url = start.await.map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
@@ -656,8 +750,8 @@ async fn sign_in_again(State(a): Adm, Path(name): Path<String>, Json(r): Json<Ag
 
 /// Starts a sign-in at the server's adapter and returns the link the human opens. When it
 /// finishes, the captured secrets are stored and the server reconnects.
-async fn signin_link(State(a): Adm, Path(name): Path<String>) -> Reply {
-    let e = entry(&a, &name)?;
+async fn signin_link(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
+    let (e, owner) = sign_in_target(&a, &name, &p)?;
     let spec = e
         .signin
         .clone()
@@ -666,16 +760,22 @@ async fn signin_link(State(a): Adm, Path(name): Path<String>) -> Reply {
         return Err(fail(StatusCode::BAD_REQUEST, "set COMPOSER_SECRET_KEY: captured sessions are stored encrypted"));
     }
     let id = a.signins.start(&name, &spec).await.map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    {
+        let mut owners = a.signin_owners.lock().expect("signin owners lock");
+        // Kept while the adapter still knows the sign-in, so its status stays readable.
+        owners.retain(|id, _| a.signins.get(id).is_some());
+        owners.insert(id.clone(), owner.clone());
+    }
     let allowed: Vec<String> = e.secret_names().map(str::to_string).collect();
     let (admin, sid) = (a.clone(), id.clone());
     tokio::spawn(async move {
         let secrets = admin.secrets.clone();
-        let store = |k: &str, v: &str| secrets.set(k, v, "signin");
+        let store = |k: &str, v: &str| secrets.set_for(owner.as_deref(), k, v, "signin");
         match admin.signins.follow(&sid, &allowed, store).await {
             Ok(names) => {
                 tracing::info!("sign-in for {} stored {}", e.name, names.join(", "));
-                e.sign_in.store(false, std::sync::atomic::Ordering::Relaxed);
-                if let Err(err) = e.discover().await {
+                e.signed_in(owner.as_deref());
+                if let Err(err) = e.discover(owner.as_deref()).await {
                     tracing::warn!("{} after sign-in: {err:#}", e.name);
                 }
             }
@@ -685,8 +785,18 @@ async fn signin_link(State(a): Adm, Path(name): Path<String>) -> Reply {
     Ok(Json(json!({"id": id, "link": format!("/admin/signin/{id}/")})))
 }
 
-async fn signin_status(State(a): Adm, Path(id): Path<String>) -> Reply {
-    let s = a.signins.get(&id).ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such sign-in"))?;
+/// Whether `p` may see adapter sign-in `id`: their own, or a shared one as an approver.
+fn may_see_signin(a: &Admin, id: &str, p: &Principal) -> bool {
+    match a.signin_owners.lock().expect("signin owners lock").get(id) {
+        Some(Some(owner)) => *owner == p.name,
+        Some(None) => p.can("approve"),
+        None => false,
+    }
+}
+
+async fn signin_status(State(a): Adm, Extension(p): Who, Path(id): Path<String>) -> Reply {
+    let found = a.signins.get(&id).filter(|_| may_see_signin(&a, &id, &p));
+    let s = found.ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such sign-in"))?;
     Ok(Json(serde_json::to_value(s).unwrap_or_default()))
 }
 
@@ -694,6 +804,7 @@ async fn signin_status(State(a): Adm, Path(id): Path<String>) -> Reply {
 /// body and content type go through: the adapter never sees this page's cookies or tokens.
 async fn signin_view(
     State(a): Adm,
+    Extension(p): Who,
     Path(params): Path<HashMap<String, String>>,
     RawQuery(query): RawQuery,
     method: axum::http::Method,
@@ -702,7 +813,7 @@ async fn signin_view(
 ) -> Response {
     let id = params.get("id").map_or("", String::as_str);
     let rest = params.get("rest").map_or("", String::as_str);
-    let Some(mut url) = a.signins.view_url(id, rest) else {
+    let Some(mut url) = a.signins.view_url(id, rest).filter(|_| may_see_signin(&a, id, &p)) else {
         return message("Sign-in finished", "This sign-in is over. Close this tab and go back to the admin page.")
             .into_response();
     };
@@ -749,25 +860,33 @@ async fn callback(State(a): Adm, Query(q): Query<Callback>) -> Response {
     };
     let result = match p.target {
         Target::Page { next } => return page_session(&a, p.login, &code, &next).await,
-        Target::Add { name, mut upstream, replace } => {
+        Target::Add { name, mut upstream, replace, personal } => {
             let spec = &p.login.spec;
             let oauth = json!({
                 "secret": spec.secret, "auth_url": spec.auth_url, "token_url": spec.token_url,
                 "scopes": spec.scopes, "resource": spec.resource, "issuer": spec.issuer,
             });
+            let owner = p.login.owner.clone();
             async {
                 p.login.finish(&code).await?;
                 upstream["oauth"] = oauth;
-                install(&a, &name, upstream, None, replace).await
+                install(&a, &name, upstream, None, replace, personal, owner.as_deref()).await
             }
             .await
         }
         Target::Again { name } => {
+            let owner = p.login.owner.clone();
             async {
                 p.login.finish(&code).await?;
                 let e = a.registry.entries().into_iter().find(|e| e.name == name);
                 let e = e.ok_or_else(|| anyhow::anyhow!("{name} was removed meanwhile"))?;
-                a.registry.refresh(&e).await
+                if owner.is_none() {
+                    return a.registry.refresh(&e).await;
+                }
+                // One person's sign-in: only their connection is made again.
+                e.signed_in(owner.as_deref());
+                e.discover(owner.as_deref()).await?;
+                Ok(e)
             }
             .await
         }
@@ -778,7 +897,7 @@ async fn callback(State(a): Adm, Query(q): Query<Callback>) -> Response {
     }
 }
 
-/// Finishes a person's sign-in to the page: their access token must carry `approve`.
+/// Finishes a person's sign-in to the page: an approver, or a member of some workspace.
 async fn page_session(a: &Admin, login: oauth::Login, code: &str, next: &str) -> Response {
     let secure = login.redirect.starts_with("https://");
     let principal = async {
@@ -787,7 +906,8 @@ async fn page_session(a: &Admin, login: oauth::Login, code: &str, next: &str) ->
     }
     .await;
     let p = match principal {
-        Ok(p) if p.can("approve") => p,
+        // Members who are not approvers come in to sign in to their personal servers.
+        Ok(p) if p.can("approve") || a.member(&p) => p,
         Ok(p) => return message("Not allowed", &format!("{} may not manage this Composer.", p.name)).into_response(),
         Err(e) => return message("Sign-in failed", &format!("{e:#}")).into_response(),
     };
@@ -811,12 +931,15 @@ fn escape(s: &str) -> String {
 
 /// Keeps the plugin in the store and connects it. A replaced one keeps everything but its
 /// `upstream`; one that does not load is not kept.
+/// A personal one is connected with `owner`'s credentials.
 async fn install(
     a: &Admin,
     name: &str,
     upstream: Value,
     signin: Option<Value>,
     replace: bool,
+    personal: bool,
+    owner: Option<&str>,
 ) -> anyhow::Result<Arc<Entry>> {
     let existing = if replace { a.registry.stored(name)? } else { None };
     let mut plugin = existing
@@ -825,7 +948,16 @@ async fn install(
     if let Some(s) = signin {
         plugin.manifest["signin"] = s;
     }
-    a.registry.save(plugin).await
+    if personal {
+        plugin.manifest["credentials"] = json!("personal");
+    }
+    let e = a.registry.save(plugin).await?;
+    if e.personal
+        && let Some(o) = owner
+    {
+        e.discover(Some(o)).await?;
+    }
+    Ok(e)
 }
 
 #[derive(Deserialize)]
@@ -835,7 +967,7 @@ struct Review {
 }
 
 /// Saves the risk classes and pins the tool definitions as they are now: the review step.
-async fn review(State(a): Adm, Path(name): Path<String>, Json(r): Json<Review>) -> Reply {
+async fn review(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(r): Json<Review>) -> Reply {
     let e = entry(&a, &name)?;
     let bad = |m: String| fail(StatusCode::BAD_REQUEST, m);
     let tools = e.snapshot().map_err(|err| fail(StatusCode::CONFLICT, format!("{name} is not connected: {err}")))?;
@@ -861,7 +993,7 @@ async fn review(State(a): Adm, Path(name): Path<String>, Json(r): Json<Review>) 
     }
     plugin.pins = registry::pins_of(&tools);
     let e = a.registry.save(plugin).await.map_err(io)?;
-    Ok(Json(detail(&e)))
+    Ok(Json(detail(&e, &p.name)))
 }
 
 /// Forgets the server, deletes its folder and the secrets named after it.
@@ -871,19 +1003,28 @@ async fn remove_server(State(a): Adm, Path(name): Path<String>) -> Reply {
     let prefix = secret_prefix(&name);
     for owned in [format!("{prefix}_TOKEN"), format!("OAUTH_{prefix}")] {
         let _ = a.secrets.delete(&owned);
+        if e.personal {
+            let _ = a.secrets.delete_personal_everywhere(&owned);
+        }
     }
     Ok(Json(json!({"removed": name})))
 }
 
-async fn list_secrets(State(a): Adm) -> Reply {
-    let names = a.secrets.names().map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+/// The shared secrets, and the caller's own personal ones (never anyone else's).
+async fn list_secrets(State(a): Adm, Extension(p): Who) -> Reply {
+    let io = |e: String| fail(StatusCode::INTERNAL_SERVER_ERROR, e);
+    let shared = a.secrets.names().map_err(io)?.into_iter().map(|n| (n, false));
+    let own = a.secrets.personal_names(&p.name).map_err(io)?.into_iter().map(|n| (n, true));
     let entries = a.registry.entries();
-    let list: Vec<Value> = names
-        .into_iter()
-        .map(|(name, at)| {
-            let used_by: Vec<&str> =
-                entries.iter().filter(|e| e.secret_names().any(|s| s == name)).map(|e| e.name.as_str()).collect();
-            json!({"name": name, "updatedAt": at, "usedBy": used_by})
+    let list: Vec<Value> = shared
+        .chain(own)
+        .map(|((name, at), personal)| {
+            let used_by: Vec<&str> = entries
+                .iter()
+                .filter(|e| e.personal == personal && e.secret_names().any(|s| s == name))
+                .map(|e| e.name.as_str())
+                .collect();
+            json!({"name": name, "updatedAt": at, "usedBy": used_by, "personal": personal})
         })
         .collect();
     Ok(Json(json!({"canStore": a.secrets.can_store(), "secrets": list})))
@@ -894,8 +1035,33 @@ struct SecretValue {
     value: String,
 }
 
-async fn set_secret(State(a): Adm, Path(name): Path<String>, Json(v): Json<SecretValue>) -> Reply {
-    a.secrets.set(&name, &v.value, "admin").map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+/// A name a personal server reads is set as the caller's own value; only an approver sets a
+/// shared one.
+fn secret_owner(a: &Admin, name: &str, p: &Principal) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    if personal_secret(a, name) {
+        Ok(Some(p.name.clone()))
+    } else if p.can("approve") {
+        Ok(None)
+    } else {
+        Err(fail(StatusCode::FORBIDDEN, format!("{name} is shared: only an approver sets it")))
+    }
+}
+
+async fn set_secret(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(v): Json<SecretValue>) -> Reply {
+    let owner = secret_owner(&a, &name, &p)?;
+    a.secrets.set_for(owner.as_deref(), &name, &v.value, "admin").map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    if owner.is_some() {
+        // That person's connections to the servers reading it start over with the new value.
+        for e in a.registry.entries().into_iter().filter(|e| e.personal && e.secret_names().any(|n| n == name)) {
+            let (who, var) = (owner.clone(), name.clone());
+            tokio::spawn(async move {
+                if let Err(err) = e.discover(who.as_deref()).await {
+                    tracing::warn!("{} after a new {var}: {err:#}", e.name);
+                }
+            });
+        }
+        return Ok(Json(json!({"saved": name, "personal": true})));
+    }
     // Servers that were waiting for this value can connect now, and those that read it take
     // the new one (their login step runs again with it).
     let (registry, changed) = (a.registry.clone(), name.clone());
@@ -966,16 +1132,16 @@ struct ServerTags {
 
 /// Sets the tags of a server and its tools. They replace the manifest's, for servers kept in
 /// git too, until reset.
-async fn server_tags(State(a): Adm, Path(name): Path<String>, Json(t): Json<ServerTags>) -> Reply {
+async fn server_tags(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(t): Json<ServerTags>) -> Reply {
     let retag = registry::Retag { tags: t.tags, tool_tags: t.tool_tags };
     a.registry.retag(&name, Some(retag)).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    Ok(Json(with_network(&a, &*entry(&a, &name)?)))
+    Ok(Json(with_network(&a, &*entry(&a, &name)?, &p.name)))
 }
 
 /// Back to the manifest's tags.
-async fn reset_server_tags(State(a): Adm, Path(name): Path<String>) -> Reply {
+async fn reset_server_tags(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
     a.registry.retag(&name, None).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    Ok(Json(with_network(&a, &*entry(&a, &name)?)))
+    Ok(Json(with_network(&a, &*entry(&a, &name)?, &p.name)))
 }
 
 /// The workspace's saved scripts: what they take and return, their tags, where they live.
@@ -1027,8 +1193,9 @@ async fn script_tags(
     list_scripts(State(a), Query(q)).await
 }
 
-async fn delete_secret(State(a): Adm, Path(name): Path<String>) -> Reply {
-    match a.secrets.delete(&name) {
+async fn delete_secret(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
+    let owner = secret_owner(&a, &name, &p)?;
+    match a.secrets.delete_for(owner.as_deref(), &name) {
         Ok(true) => Ok(Json(json!({"deleted": name}))),
         Ok(false) => Err(fail(StatusCode::NOT_FOUND, format!("no secret {name}"))),
         Err(e) => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e)),
@@ -1080,7 +1247,7 @@ fn run_log(a: &Admin) -> Result<&Arc<crate::telemetry::RunLog>, (StatusCode, Jso
 }
 
 /// Totals for the period, runs per hour over the last day, and what waits on a human.
-async fn overview(State(a): Adm, Query(p): Query<Period>) -> Reply {
+async fn overview(State(a): Adm, Extension(who): Who, Query(p): Query<Period>) -> Reply {
     let ws = p.workspace()?;
     let log = run_log(&a)?;
     let stats = log.stats(p.days.unwrap_or(1).clamp(1, 90), Some(&ws));
@@ -1092,7 +1259,7 @@ async fn overview(State(a): Adm, Query(p): Query<Period>) -> Reply {
         "hourly": log.hourly(24, Some(&ws)),
         "pending": a.registry.approvals.list(&ws, Some("pending")).len(),
         "learning": entries.iter().filter(|e| matches!(crate::egress::Policy::of(e.network()), crate::egress::Policy::Learn)).count(),
-        "signIn": entries.iter().filter(|e| e.sign_in.load(std::sync::atomic::Ordering::Relaxed) || !e.missing_secrets().is_empty()).count(),
+        "signIn": entries.iter().filter(|e| e.needs_sign_in(Some(&who.name))).count(),
         "untypedScripts": scripts.iter().filter(|s| s.output.is_none()).count(),
         "servers": entries.len(),
     })))
@@ -1242,6 +1409,97 @@ mod tests {
             }),
         ))
         .await
+    }
+
+    /// A personal server runs each call with the caller's own key: never someone else's, never
+    /// the shared one, and an approved write with the key of whoever proposed it.
+    #[tokio::test]
+    async fn personal_credentials_never_reach_another_person() {
+        let secrets = shared_secrets();
+        let api = notes_api("alice-key").await;
+        let registry = stored_registry();
+        // A shared value that would work: a personal server must never use it.
+        secrets.set_for(None, "PNOTES_TOKEN", "alice-key", "test").unwrap();
+        let manifest = json!({
+            "name": "pnotes", "credentials": "personal", "risk": {"listNotes": "write-hard"}, "autonomy": {"listNotes": "approve"},
+            "upstream": {"openapi": {"spec": format!("{api}/openapi.json"), "base_url": api}, "token_env": "PNOTES_TOKEN"},
+        });
+        let e = registry.save(crate::registry::Stored { manifest, ..Default::default() }).await.unwrap();
+        assert!(e.snapshot().unwrap_err().contains("connects once someone signs in"), "not with the shared key");
+
+        secrets.set_for(Some("oidc:alice"), "PNOTES_TOKEN", "alice-key", "test").unwrap();
+        secrets.set_for(Some("oidc:bob"), "PNOTES_TOKEN", "bob-key", "test").unwrap();
+        let tools = e.discover_any().await.unwrap();
+        let mut stored = registry.stored("pnotes").unwrap().unwrap();
+        stored.pins = crate::registry::pins_of(&tools);
+        let e = registry.save(stored).await.unwrap();
+
+        let call = |who: Option<&'static str>| {
+            let r = registry.clone();
+            async move {
+                r.call_pre("default", who, "pnotes", "listNotes", json!({}), None, crate::registry::Pre::None).await
+            }
+        };
+        let alice = call(Some("oidc:alice")).await.unwrap();
+        let bob = call(Some("oidc:bob")).await.unwrap();
+        assert_eq!((alice["status"].as_str(), bob["status"].as_str()), (Some("pending"), Some("pending")));
+        let proposal = |v: &Value| v["proposalId"].as_str().unwrap().to_string();
+        let ran = registry.approve("default", &proposal(&alice)).await.unwrap();
+        assert!(ran.to_string().contains("hi"), "alice's write ran with her key: {ran}");
+        let refused = registry.approve("default", &proposal(&bob)).await.unwrap_err();
+        assert!(!refused.contains("hi"), "bob's write ran with his own key, not alice's: {refused}");
+
+        let carol = call(Some("oidc:carol")).await.unwrap_err();
+        assert!(carol.contains("needs your own PNOTES_TOKEN"), "{carol}");
+        assert!(call(None).await.unwrap_err().contains("personal credentials"));
+        assert_eq!(e.missing_secrets(Some("oidc:carol")), ["PNOTES_TOKEN"]);
+        assert!(e.missing_secrets(Some("oidc:alice")).is_empty());
+        assert!(e.needs_sign_in(None), "nobody in particular is never signed in");
+    }
+
+    /// A member who may not approve sets their own key for a personal server, and nothing else.
+    #[tokio::test]
+    async fn members_sign_in_to_their_own_servers_only() {
+        const MEMBER: &str = "member-token";
+        let secrets = shared_secrets();
+        let auth =
+            Arc::new(Auth::from_config(AuthConfig::default(), Some(MEMBER.into()), Some(APPROVER.into())).unwrap());
+        let registry = stored_registry();
+        let api_url = notes_api("m-key").await;
+        let manifest = json!({
+            "name": "mnotes", "credentials": "personal",
+            "upstream": {"openapi": {"spec": format!("{api_url}/openapi.json"), "base_url": api_url}, "token_env": "MNOTES_TOKEN"},
+        });
+        registry.save(crate::registry::Stored { manifest, ..Default::default() }).await.unwrap();
+        let base = serve(api(Arc::new(Admin::new(registry, secrets.clone(), auth)))).await;
+        let as_ = |token: &'static str, method: reqwest::Method, path: &str, body: Option<Value>| {
+            let mut req = reqwest::Client::new().request(method, format!("{base}/admin/api{path}")).bearer_auth(token);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            async move {
+                let res = req.send().await.unwrap();
+                (res.status().as_u16(), res.json::<Value>().await.unwrap_or_default())
+            }
+        };
+        use reqwest::Method;
+
+        let (status, saved) = as_(MEMBER, Method::PUT, "/secrets/MNOTES_TOKEN", Some(json!({"value": "m-key"}))).await;
+        assert_eq!((status, saved["personal"].as_bool()), (200, Some(true)), "{saved}");
+        assert_eq!(secrets.get_for(Some("token:dev"), "MNOTES_TOKEN").unwrap().as_deref(), Some("m-key"));
+        assert_eq!(secrets.get_for(None, "MNOTES_TOKEN").unwrap(), None, "never in the shared store");
+
+        let (_, mine) = as_(MEMBER, Method::GET, "/me", None).await;
+        assert_eq!(mine["personal"][0]["name"], "mnotes");
+        assert_eq!(mine["personal"][0]["missing"], json!([]));
+        let (_, theirs) = as_(APPROVER, Method::GET, "/me", None).await;
+        assert_eq!(theirs["personal"][0]["missing"], json!(["MNOTES_TOKEN"]), "the member's key is not the approver's");
+
+        let shared = as_(MEMBER, Method::PUT, "/secrets/SHARED_THING", Some(json!({"value": "x"}))).await;
+        assert_eq!(shared.0, 403, "{}", shared.1);
+        assert_eq!(as_(MEMBER, Method::GET, "/servers", None).await.0, 403);
+        assert_eq!(as_(MEMBER, Method::GET, "/secrets", None).await.0, 403);
+        assert_eq!(as_(MEMBER, Method::DELETE, "/servers/mnotes", None).await.0, 403);
     }
 
     /// A registry with no plugins yet that keeps the ones the admin adds.
@@ -1396,10 +1654,10 @@ mod tests {
         assert_eq!(done["state"], "done", "{done}");
         assert_eq!(done["stored"], json!(["SITE_TOKEN"]));
         // Reconnected with the session in its home: the tool runs and reads it.
-        let tools = registry.entries()[0].discover().await.unwrap();
+        let tools = registry.entries()[0].discover(None).await.unwrap();
         crate::registry::write_pins(&registry.entries()[0], &tools).unwrap();
         let fresh = Registry::read(&dir).unwrap();
-        fresh.entries()[0].discover().await.unwrap();
+        fresh.entries()[0].discover(None).await.unwrap();
         let out = fresh.call("default", "site", "whoami", json!({}), None).await.unwrap();
         assert_eq!(out, json!({"token": "tok-42"}));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1440,7 +1698,7 @@ mod tests {
         let (_, secrets) = call(Method::GET, format!("{base}/admin/api/secrets"), None).await;
         assert_eq!(
             secrets["secrets"][0],
-            json!({"name": "NOTES_TOKEN", "updatedAt": secrets["secrets"][0]["updatedAt"], "usedBy": ["notes"]})
+            json!({"name": "NOTES_TOKEN", "updatedAt": secrets["secrets"][0]["updatedAt"], "usedBy": ["notes"], "personal": false})
         );
         assert!(!secrets.to_string().contains("k-123"));
 
@@ -1839,8 +2097,17 @@ mod tests {
         let r = browser.get(back).send().await.unwrap();
         assert_eq!(location(&r), "/admin?add=npx%20-y%20%40acme%2Fmcp");
 
-        // Someone the IdP knows but who may not approve gets no session.
+        // A member who may not approve gets a session for their own sign-ins, and nothing else.
         *group.lock().unwrap() = "staff";
+        let cookie = sign_in().await.expect("a member gets a session");
+        let r = browser.get(&servers).header("cookie", &cookie).header("x-composer", "1").send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 403);
+        let me = browser.get(format!("{base}/admin/api/me")).header("cookie", &cookie).header("x-composer", "1");
+        let me: Value = me.send().await.unwrap().json().await.unwrap();
+        assert_eq!((me["name"].as_str(), me["approver"].as_bool()), (Some("authentik:santi"), Some(false)));
+
+        // Someone the IdP knows who holds nothing in any workspace gets no session.
+        *group.lock().unwrap() = "visitor";
         assert_eq!(sign_in().await, None);
     }
 }

@@ -9,12 +9,9 @@ pub mod oauth;
 use composer_sdk::driver;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
@@ -111,8 +108,25 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source) -> an
     for tags in m.tool_tags.values() {
         crate::tags::check(tags).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
     }
+    let personal = m.credentials == Credentials::Personal;
+    if personal {
+        let up = &m.upstream;
+        if up.oauth.as_ref().is_some_and(|o| o.secret.is_none()) {
+            anyhow::bail!(
+                "plugin {}: personal credentials keep the sign-in in the secret store: give oauth a `secret`",
+                m.name
+            );
+        }
+        if up.token_env.is_none() && up.env.is_empty() && up.oauth.is_none() {
+            anyhow::bail!(
+                "plugin {}: personal credentials need something to sign in with (token_env, env or oauth)",
+                m.name
+            );
+        }
+    }
     let (provides, provides_calls) = load_provides(&m, &source)?;
     Ok(Entry {
+        personal,
         tags: m.tags,
         tool_tags: m.tool_tags,
         retag: RwLock::new(None),
@@ -132,8 +146,8 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source) -> an
         spec: m.upstream,
         tools: RwLock::new(Err("not connected".into())),
         version: RwLock::new(None),
-        conn: tokio::sync::Mutex::new(None),
-        sign_in: AtomicBool::new(false),
+        conns: Default::default(),
+        refused: Default::default(),
     })
 }
 
@@ -201,6 +215,10 @@ pub struct Manifest {
     /// Workspaces that may see and call this connection. Absent: `default` only.
     #[serde(default = "default_grants")]
     pub workspaces: Vec<String>,
+    /// Whose sign-in its calls use: `shared` (default), one set for every member, or
+    /// `personal`, each person's own, which no one else's calls ever reach.
+    #[serde(default)]
+    pub credentials: Credentials,
     /// How a human signs in when the service has no API login: a sign-in adapter and its
     /// settings, which only the adapter reads (see `signin.rs`).
     pub signin: Option<crate::signin::SigninSpec>,
@@ -210,6 +228,14 @@ pub struct Manifest {
     /// More tags for single tools, by upstream name: `{ expense_create: [money-out] }`.
     #[serde(default)]
     pub tool_tags: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Credentials {
+    #[default]
+    Shared,
+    Personal,
 }
 
 fn default_grants() -> Vec<String> {
@@ -400,11 +426,22 @@ pub struct Entry {
     pub tools: RwLock<Result<Vec<Tool>, String>>,
     /// Version the upstream reports (MCP serverInfo, OpenAPI info.version); scripts pin against it.
     pub version: RwLock<Option<String>>,
-    conn: tokio::sync::Mutex<Option<Conn>>,
+    /// Live connections by whose credentials they use: `""` for shared, else the person's name.
+    conns: std::sync::Mutex<HashMap<String, ConnSlot>>,
     /// Who answers this upstream's questions while its calls run.
     asker: Arc<AskerSlot>,
-    /// The OAuth grant was refused: a person must sign in again; retries cannot fix it.
-    pub sign_in: AtomicBool,
+    /// Whose OAuth grant was refused (same keys as `conns`): they must sign in again; retries
+    /// cannot fix it.
+    refused: std::sync::Mutex<BTreeSet<String>>,
+    /// Each person signs in with their own credentials (`credentials: personal`).
+    pub personal: bool,
+}
+
+type ConnSlot = Arc<tokio::sync::Mutex<Option<Conn>>>;
+
+/// The key of a connection or a refused grant: `""` for shared credentials.
+fn key_of(owner: Option<&str>) -> String {
+    owner.unwrap_or_default().to_string()
 }
 
 impl Entry {
@@ -480,15 +517,18 @@ impl Entry {
 
     /// Calls `tool` if `gate` allows it, judged against the definition the live connection reports.
     /// Reconnects when the connection is gone or its token is stale.
+    /// `who` is the caller: on a personal server its own credentials are the only ones used.
     async fn call(
         &self,
+        who: Option<&str>,
         tool: &str,
         args: Value,
         ask: Option<Arc<AskFn>>,
         gate: impl FnOnce(&Tool) -> Decision,
     ) -> Result<Outcome, String> {
+        let owner = self.owner(who)?;
         let _turn = self.asker.enter(ask).await;
-        let session = self.session().await.map_err(|e| format!("{}: {e}", self.name))?;
+        let session = self.session(owner).await.map_err(|e| format!("{}: {e}", self.name))?;
         let def = self
             .snapshot()?
             .into_iter()
@@ -504,7 +544,7 @@ impl Entry {
         match session.invoke(tool, args).await {
             Ok(v) => Ok(Outcome::Done(v)),
             Err(driver::Failure::Transport(e)) => {
-                self.forget(&session).await;
+                self.forget(owner, &session).await;
                 Err(format!("{}.{tool}: {e}", self.namespace))
             }
             Err(driver::Failure::Upstream(e) | driver::Failure::Rpc(_, e)) => {
@@ -515,14 +555,15 @@ impl Entry {
 
     /// A request outside the core protocol (an extension method such as `events/poll`) to an
     /// MCP upstream, on the same connection tool calls use. Errors carry the JSON-RPC code.
-    pub async fn custom(&self, method: &str, params: Value) -> Result<Value, (i32, String)> {
-        let session = self.session().await.map_err(|e| (0, format!("{}: {e:#}", self.name)))?;
+    pub async fn custom(&self, who: Option<&str>, method: &str, params: Value) -> Result<Value, (i32, String)> {
+        let owner = self.owner(who).map_err(|e| (0, e))?;
+        let session = self.session(owner).await.map_err(|e| (0, format!("{}: {e:#}", self.name)))?;
         match session.custom(method, params).await {
             Ok(v) => Ok(v),
             Err(driver::Failure::Rpc(code, e)) => Err((code, e)),
             Err(driver::Failure::Upstream(e)) => Err((0, format!("{}: {e}", self.name))),
             Err(driver::Failure::Transport(e)) => {
-                self.forget(&session).await;
+                self.forget(owner, &session).await;
                 Err((0, format!("{}: {e}", self.name)))
             }
         }
@@ -530,29 +571,68 @@ impl Entry {
 
     /// The live connection, made first when it is gone or its token is stale. The lock is held
     /// only while connecting, so calls overlap.
-    async fn session(&self) -> anyhow::Result<Arc<dyn driver::Session>> {
-        let mut conn = self.conn.lock().await;
+    async fn session(&self, owner: Option<&str>) -> anyhow::Result<Arc<dyn driver::Session>> {
+        let slot = self.slot(owner);
+        let mut conn = slot.lock().await;
         let stale = conn.as_ref().is_none_or(|c| c.expires.is_some_and(|e| Instant::now() + TOKEN_MARGIN > e));
         if stale {
             if let Some(old) = conn.take() {
                 old.session.close();
             }
-            *conn = Some(self.connect().await?);
+            *conn = Some(self.connect(owner).await?);
         }
         Ok(conn.as_ref().expect("connected above").session.clone())
     }
 
+    /// The connection slot for `owner`'s credentials; each is locked on its own, so one
+    /// person connecting never holds up another's calls.
+    fn slot(&self, owner: Option<&str>) -> ConnSlot {
+        self.conns.lock().expect("conns lock").entry(key_of(owner)).or_default().clone()
+    }
+
     /// Drops a connection that failed, unless another call already replaced it.
-    async fn forget(&self, session: &Arc<dyn driver::Session>) {
-        let mut conn = self.conn.lock().await;
+    async fn forget(&self, owner: Option<&str>, session: &Arc<dyn driver::Session>) {
+        let slot = self.slot(owner);
+        let mut conn = slot.lock().await;
         if conn.as_ref().is_some_and(|c| Arc::ptr_eq(&c.session, session)) {
             *conn = None;
         }
     }
 
-    /// Names this upstream needs that are set nowhere yet.
-    pub fn missing_secrets(&self) -> Vec<String> {
-        self.secret_names().filter(|k| crate::secrets::lookup(k).is_none()).map(str::to_string).collect()
+    /// Whose credentials a call by `who` uses: its own on a personal server, the shared ones
+    /// otherwise. A personal server refuses a caller with no name rather than share anything.
+    pub fn owner<'a>(&self, who: Option<&'a str>) -> Result<Option<&'a str>, String> {
+        if !self.personal {
+            return Ok(None);
+        }
+        who.filter(|w| !w.is_empty())
+            .map(Some)
+            .ok_or_else(|| format!("{} uses personal credentials: only a signed-in person can call it", self.name))
+    }
+
+    /// Names this upstream needs that are set nowhere yet, for `who`'s calls.
+    pub fn missing_secrets(&self, who: Option<&str>) -> Vec<String> {
+        let owner = self.owner(who);
+        self.secret_names()
+            .filter(|k| owner.as_ref().map_or(true, |o| crate::secrets::lookup_for(*o, k).is_none()))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// `who` must sign in (again) before calls work: its grant was refused or a value is missing.
+    pub fn needs_sign_in(&self, who: Option<&str>) -> bool {
+        let refused = self.owner(who).map_or(true, |o| self.refused.lock().expect("refused lock").contains(&key_of(o)));
+        refused || !self.missing_secrets(who).is_empty()
+    }
+
+    /// Only the refused grant: a sign-in that expired, as opposed to one never made.
+    pub fn sign_in_expired(&self, who: Option<&str>) -> bool {
+        self.owner(who).is_ok_and(|o| self.refused.lock().expect("refused lock").contains(&key_of(o)))
+    }
+
+    /// `owner` signed in again: their grant is no longer known to be refused.
+    pub fn signed_in(&self, owner: Option<&str>) {
+        self.refused.lock().expect("refused lock").remove(&key_of(owner));
     }
 
     /// Every secret or variable name the connection reads.
@@ -598,20 +678,38 @@ impl Entry {
             spec,
             tools: RwLock::new(tools),
             version: RwLock::new(None),
-            conn: tokio::sync::Mutex::new(None),
-            sign_in: AtomicBool::new(false),
+            conns: Default::default(),
+            refused: Default::default(),
+            personal: false,
             asker: Arc::default(),
         }
     }
 
-    /// Connects, stores the connection and returns the tool definitions it reports.
-    pub async fn discover(&self) -> anyhow::Result<Vec<Tool>> {
-        let c = self.connect().await?;
-        *self.conn.lock().await = Some(c);
+    /// Connects with `owner`'s credentials (None: the shared ones), stores the connection and
+    /// returns the tool definitions it reports.
+    pub async fn discover(&self, owner: Option<&str>) -> anyhow::Result<Vec<Tool>> {
+        let c = self.connect(owner).await?;
+        *self.slot(owner).lock().await = Some(c);
         self.snapshot().map_err(anyhow::Error::msg)
     }
 
-    async fn connect(&self) -> anyhow::Result<Conn> {
+    /// `discover` for listing tools: the shared credentials, or on a personal server those of
+    /// someone who signed in. Tool definitions are the same for everyone; calls are not.
+    pub async fn discover_any(&self) -> anyhow::Result<Vec<Tool>> {
+        if !self.personal {
+            return self.discover(None).await;
+        }
+        let first = self.secret_names().next().unwrap_or_default();
+        let signed_in = crate::secrets::owners_of(first).into_iter().find(|o| self.missing_secrets(Some(o)).is_empty());
+        let owner = signed_in
+            .with_context(|| format!("{} uses personal credentials: it connects once someone signs in", self.name))?;
+        self.discover(Some(&owner)).await
+    }
+
+    async fn connect(&self, owner: Option<&str>) -> anyhow::Result<Conn> {
+        if self.personal && owner.is_none() {
+            bail!("{} uses personal credentials: connect it as a signed-in person", self.name);
+        }
         let image = match &self.spec.image {
             Some(reference) => Some(crate::images::ensure(reference).await?),
             None => None,
@@ -621,17 +719,22 @@ impl Entry {
             anyhow::bail!("image {} has no entrypoint: give a command", self.spec.image.as_deref().unwrap_or_default());
         }
         let driver = drivers::for_config(&config)?;
-        let (token, expires) = self.token().await?;
+        let (token, expires) = self.token(owner).await?;
         // A home of its own: the server's is hidden from jailed processes, and tools that read
         // their session from a file get it written there.
         let jailed = crate::egress::current().is_some();
         // Absolute: children start in it, so a relative HOME would point inside itself.
+        // Each person's own on a personal server: its files and login hold their session.
+        let dir = match owner {
+            None => homes_dir().join(&self.name),
+            Some(o) => homes_dir().join(&self.name).join(format!("u-{}", &hex::encode(Sha256::digest(o))[..16])),
+        };
         let home = (jailed || !self.spec.files.is_empty() || self.spec.login.is_some())
-            .then(|| std::path::absolute(homes_dir().join(&self.name)))
+            .then(|| std::path::absolute(dir))
             .transpose()?;
         if let Some(h) = &home {
             std::fs::create_dir_all(h).with_context(|| format!("creating {}", h.display()))?;
-            crate::signin::write_files(h, &self.spec.files, crate::secrets::lookup)?;
+            crate::signin::write_files(h, &self.spec.files, |k| crate::secrets::lookup_for(owner, k))?;
         }
         let folder = match &self.source {
             Source::Git(dir) => Some(dir.as_path()),
@@ -645,9 +748,9 @@ impl Entry {
         let image_env: Vec<(String, std::ffi::OsString)> =
             image.iter().flat_map(|i| i.env.iter().map(|(k, v)| (k.clone(), v.into()))).collect();
         let env = {
-            let (names, base) = (self.spec.env.clone(), BASE_ENV);
+            let (names, base, owner) = (self.spec.env.clone(), BASE_ENV, owner.map(str::to_string));
             Arc::new(move || {
-                let mut env = child_env(&base, &names);
+                let mut env = child_env(&base, &names, owner.as_deref());
                 for (k, v) in &image_env {
                     env.retain(|(name, _)| name != k);
                     env.push((k.clone(), v.clone()));
@@ -660,7 +763,7 @@ impl Entry {
             }) as driver::ChildEnv
         };
         if let (Some(login), Some(h)) = (&self.spec.login, &login_home) {
-            run_login(&self.name, login, h, &net, &env).await?;
+            run_login(&self.name, login, h, &net, &env, owner).await?;
         }
         let call_timeout = self.spec.timeout.map_or(CALL_TIMEOUT, Duration::from_secs);
         let setup = driver::Setup {
@@ -679,15 +782,24 @@ impl Entry {
     }
 
     /// Bearer token for HTTP kinds, and when it expires.
-    async fn token(&self) -> anyhow::Result<(Option<String>, Option<Instant>)> {
+    async fn token(&self, owner: Option<&str>) -> anyhow::Result<(Option<String>, Option<Instant>)> {
         if let Some(var) = &self.spec.token_env {
-            let token = crate::secrets::lookup(var).with_context(|| format!("secret {var} is not set"))?;
+            let token = crate::secrets::lookup_for(owner, var).with_context(|| match owner {
+                Some(_) => format!("{} needs your own {var}: sign in to it first", self.name),
+                None => format!("secret {var} is not set"),
+            })?;
             return Ok((Some(token), None));
         }
         if let Some(o) = &self.spec.oauth {
-            let result = oauth::access_token(o).await;
+            let result = oauth::access_token(o, owner).await;
             let refused = result.as_ref().err().is_some_and(|e| e.downcast_ref::<oauth::SignInRequired>().is_some());
-            self.sign_in.store(refused, Ordering::Relaxed);
+            let mut held = self.refused.lock().expect("refused lock");
+            if refused {
+                held.insert(key_of(owner))
+            } else {
+                held.remove(&key_of(owner))
+            };
+            drop(held);
             let how = if o.secret.is_some() {
                 "sign in again from the Composer admin page (/admin)"
             } else {
@@ -874,7 +986,7 @@ impl Registry {
             *entry.shapes.write().expect("shapes lock") = shapes_in(store.as_ref(), &entry.name);
         }
         let entry = Arc::new(entry);
-        match entry.discover().await {
+        match entry.discover_any().await {
             Ok(t) => tracing::info!("upstream {}: {} tools", entry.name, t.len()),
             Err(err) => {
                 tracing::warn!("upstream {} failed: {err:#}", entry.name);
@@ -912,11 +1024,12 @@ impl Registry {
 
     /// Reconnects every upstream that reads secret `name`, so a new value (a sign-in pasted on
     /// the admin page) takes effect: its login step runs again with it.
+    /// Shared values only: a person's own value reconnects only their connection.
     pub async fn reconnect_using(&self, name: &str) {
         let entries = self.entries();
-        let using = entries.iter().filter(|e| e.secret_names().any(|n| n == name));
+        let using = entries.iter().filter(|e| !e.personal && e.secret_names().any(|n| n == name));
         let attempts = using.map(|e| async move {
-            match e.discover().await {
+            match e.discover(None).await {
                 Ok(t) => tracing::info!("upstream {} reconnected: {} tools", e.name, t.len()),
                 Err(err) => {
                     tracing::warn!("upstream {}: {err:#}", e.name);
@@ -937,7 +1050,7 @@ impl Registry {
         let entries = self.entries();
         let down = entries.iter().filter(|e| e.snapshot().is_err());
         let attempts = down.map(|e| async move {
-            match e.discover().await {
+            match e.discover_any().await {
                 Ok(t) => tracing::info!("upstream {} reconnected: {} tools", e.name, t.len()),
                 Err(err) => {
                     tracing::warn!("upstream {} still down: {err:#}", e.name);
@@ -958,12 +1071,8 @@ impl Registry {
         let registry = self;
         let entries = registry.entries();
         let attempts = entries.iter().map(|e| async move {
-            let result = e.connect().await;
-            match result {
-                Ok(c) => {
-                    tracing::info!("upstream {}: {} tools", e.name, e.snapshot().map_or(0, |t| t.len()));
-                    *e.conn.lock().await = Some(c);
-                }
+            match e.discover_any().await {
+                Ok(t) => tracing::info!("upstream {}: {} tools", e.name, t.len()),
                 Err(err) => {
                     tracing::warn!("upstream {} failed: {err:#}", e.name);
                     *e.tools.write().expect("tools lock") = Err(format!("{err:#}"));
@@ -994,14 +1103,17 @@ impl Registry {
         args: Value,
         ask: Option<Arc<AskFn>>,
     ) -> Result<Value, String> {
-        self.call_pre(workspace, ns, tool, args, ask, Pre::None).await
+        self.call_pre(workspace, None, ns, tool, args, ask, Pre::None).await
     }
 
     /// `call`, with what a human approved ahead of the call. A manifest's `deny`, and a tool
     /// that is unpinned, changed or unclassified, still decide first.
+    /// `who` is the caller's name: a personal server uses only that person's credentials.
+    #[allow(clippy::too_many_arguments)]
     pub async fn call_pre(
         &self,
         workspace: &str,
+        who: Option<&str>,
         ns: &str,
         tool: &str,
         args: Value,
@@ -1031,7 +1143,7 @@ impl Registry {
         };
         let gate =
             |def: &Tool| policy::decide(&entry.name, def, &risk, entry.pin_of(def), rule.as_ref(), &args, recent);
-        let outcome = entry.call(tool, args.clone(), ask, gate).await;
+        let outcome = entry.call(who, tool, args.clone(), ask, gate).await;
         if let Some((_, at)) = reserved
             && !matches!(outcome, Ok(Outcome::Done(_)))
         {
@@ -1043,7 +1155,7 @@ impl Registry {
                 Ok(v)
             }
             Outcome::Pending(reason) => {
-                let p = self.approvals.propose(workspace, ns, tool, args, reason.clone());
+                let p = self.approvals.propose(workspace, who, ns, tool, args, reason.clone());
                 tracing::info!("proposal {} for {key}: {reason}", p.id);
                 Ok(serde_json::json!({"status": "pending", "proposalId": p.id, "reason": reason}))
             }
@@ -1052,6 +1164,10 @@ impl Registry {
 
     /// Folds `result` into what `tool` is known to return, when its server declares nothing.
     fn learn_shape(&self, entry: &Entry, tool: &str, result: &Value) {
+        // A shape keeps object keys, which can be one person's data; personal results stay theirs.
+        if entry.personal {
+            return;
+        }
         let declared = entry
             .tools
             .read()
@@ -1101,7 +1217,8 @@ impl Registry {
                     _ => Decision::Allow,
                 },
             };
-            match entry.call(&p.tool, p.args.clone(), None, gate).await? {
+            // On a personal server, the write runs as the person whose run proposed it.
+            match entry.call(p.by.as_deref(), &p.tool, p.args.clone(), None, gate).await? {
                 Outcome::Done(v) => Ok(v),
                 Outcome::Pending(_) => Err("unreachable: approved call asked for approval".to_string()),
             }
@@ -1122,12 +1239,13 @@ async fn run_login(
     home: &Path,
     net: &composer_sdk::Net,
     env: &driver::ChildEnv,
+    owner: Option<&str>,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     // No value yet: nothing to log in with, so the server starts as it is (it may hold a
     // login already), and the admin page asks for the value.
     let input = match &login.input {
-        Some(t) => match crate::signin::render(t, crate::secrets::lookup) {
+        Some(t) => match crate::signin::render(t, |k| crate::secrets::lookup_for(owner, k)) {
             Ok(text) => text,
             Err(e) => {
                 tracing::info!("upstream {name}: no login yet ({e})");
@@ -1186,10 +1304,11 @@ fn homes_dir() -> PathBuf {
 }
 
 /// PATH, HOME, TMPDIR and the variables the manifest names; nothing else reaches a child.
-fn child_env(base: &[&str], names: &[String]) -> Vec<(String, std::ffi::OsString)> {
+fn child_env(base: &[&str], names: &[String], owner: Option<&str>) -> Vec<(String, std::ffi::OsString)> {
     let base = base.iter().filter_map(|k| std::env::var_os(k).map(|v| (k.to_string(), v)));
-    // The variables the manifest names: a stored secret first, else the server's environment.
-    let named = names.iter().filter_map(|k| crate::secrets::lookup(k).map(|v| (k.clone(), v.into())));
+    // The variables the manifest names: a stored secret first, else the server's environment;
+    // for a person, only their own stored values.
+    let named = names.iter().filter_map(|k| crate::secrets::lookup_for(owner, k).map(|v| (k.clone(), v.into())));
     base.chain(named).collect()
 }
 
@@ -1291,7 +1410,7 @@ mod tests {
         )
         .unwrap();
         for entry in Registry::read(&dir).unwrap().entries() {
-            write_pins(&entry, &entry.discover().await.unwrap()).unwrap();
+            write_pins(&entry, &entry.discover(None).await.unwrap()).unwrap();
         }
         let registry = Arc::new(Registry::read(&dir).unwrap());
         let timed = |asks: Vec<Option<Arc<AskFn>>>| {
@@ -1336,7 +1455,7 @@ mod tests {
         let net = composer_sdk::Net::open();
         let run = |l: super::LoginSpec| {
             let (home, net, env) = (home.clone(), &net, env.clone());
-            async move { super::run_login("t", &l, &home, net, &env).await }
+            async move { super::run_login("t", &l, &home, net, &env, None).await }
         };
         run(append.clone()).await.unwrap();
         assert!(!home.join("got").exists(), "no value yet: nothing runs, and the server starts as it is");

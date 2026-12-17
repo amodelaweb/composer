@@ -48,6 +48,10 @@ pub struct Proposal {
     /// The workspace whose run proposed it; only its approvers see and decide it.
     #[serde(default = "default_workspace")]
     pub workspace: String,
+    /// Who ran the code that proposed it: a personal server's write runs with their
+    /// credentials, whoever approves it.
+    #[serde(default)]
+    pub by: Option<String>,
     pub namespace: String,
     pub tool: String,
     pub args: Value,
@@ -95,10 +99,19 @@ impl Approvals {
         }
     }
 
-    pub fn propose(&self, workspace: &str, namespace: &str, tool: &str, args: Value, reason: String) -> Proposal {
+    pub fn propose(
+        &self,
+        workspace: &str,
+        by: Option<&str>,
+        namespace: &str,
+        tool: &str,
+        args: Value,
+        reason: String,
+    ) -> Proposal {
         let p = Proposal {
             id: random_id(),
             workspace: workspace.into(),
+            by: by.map(str::to_string),
             namespace: namespace.into(),
             tool: tool.into(),
             args,
@@ -227,7 +240,7 @@ mod tests {
     #[test]
     fn approval_is_single_use_and_rejection_is_final() {
         let a = Approvals::default();
-        let p = a.propose("default", "gmail", "reply", json!({"to": "x"}), "needs approval".into());
+        let p = a.propose("default", None, "gmail", "reply", json!({"to": "x"}), "needs approval".into());
         let started = a.start("default", &p.id).unwrap();
         assert_eq!(started.args, json!({"to": "x"}));
         assert!(a.start("default", &p.id).unwrap_err().contains("running"));
@@ -235,13 +248,13 @@ mod tests {
         assert_eq!(a.get("default", &p.id).unwrap().status, Status::Done);
         assert!(a.reject("default", &p.id).is_err());
 
-        let q = a.propose("default", "gmail", "reply", json!({}), "r".into());
+        let q = a.propose("default", None, "gmail", "reply", json!({}), "r".into());
         a.reject("default", &q.id).unwrap();
         assert!(a.start("default", &q.id).unwrap_err().contains("rejected"));
         assert_eq!(a.list("default", Some("rejected")).len(), 1);
         // Another workspace sees none of them and cannot decide them.
         assert!(a.list("research", None).is_empty());
-        let r = a.propose("research", "gmail", "reply", json!({}), "r".into());
+        let r = a.propose("research", None, "gmail", "reply", json!({}), "r".into());
         assert!(a.get("default", &r.id).is_none());
         assert_eq!(a.start("default", &r.id).unwrap_err(), format!("no proposal {}", r.id));
         assert!(a.reject("default", &r.id).is_err());
@@ -251,7 +264,7 @@ mod tests {
     #[test]
     fn stale_proposals_expire() {
         let a = Approvals::default();
-        let p = a.propose("default", "gmail", "reply", json!({}), "r".into());
+        let p = a.propose("default", None, "gmail", "reply", json!({}), "r".into());
         a.proposals.lock().unwrap().get_mut(&p.id).unwrap().created_at -= 25 * 3600 * 1000;
         assert!(a.start("default", &p.id).unwrap_err().contains("expired"));
     }
@@ -260,8 +273,8 @@ mod tests {
     fn proposals_survive_a_restart_and_interrupted_ones_fail() {
         let store = memory::open("memory").unwrap();
         let a = Approvals::with_store(store.clone()).unwrap();
-        let waiting = a.propose("default", "gmail", "reply", json!({"to": "dean"}), "needs approval".into());
-        let running = a.propose("default", "todoist", "add-tasks", json!({}), "r".into());
+        let waiting = a.propose("default", None, "gmail", "reply", json!({"to": "dean"}), "needs approval".into());
+        let running = a.propose("default", None, "todoist", "add-tasks", json!({}), "r".into());
         a.start("default", &running.id).unwrap();
 
         let b = Approvals::with_store(store).unwrap();

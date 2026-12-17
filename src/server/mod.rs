@@ -230,7 +230,8 @@ impl Composer {
     }
 
     /// Links into the admin page: the page does the work, behind its own sign-in.
-    fn connect_links(&self, workspace: &str, add: Option<String>, server: Option<String>) -> Value {
+    /// `who` is the caller: a personal server's status is theirs alone.
+    fn connect_links(&self, workspace: &str, who: Option<&str>, add: Option<String>, server: Option<String>) -> Value {
         if let Some(input) = add.map(|a| a.trim().to_string()).filter(|a| !a.is_empty()) {
             return json!({
                 "link": self.admin_link(&[("add", &input)]),
@@ -243,21 +244,21 @@ impl Composer {
                 let known: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
                 return json!({"error": format!("no server {name}; known: {}", known.join(", "))});
             };
-            return json!({"server": e.name, "status": attention(e), "link": self.server_link(e)});
+            return json!({"server": e.name, "status": attention(e, who), "link": self.server_link(e, who)});
         }
         let needs: Vec<Value> = entries
             .iter()
             .filter_map(|e| {
-                attention(e).map(|why| json!({"server": e.name, "status": why, "link": self.server_link(e)}))
+                attention(e, who).map(|why| json!({"server": e.name, "status": why, "link": self.server_link(e, who)}))
             })
             .collect();
         json!({"admin": self.admin_url, "needsAttention": needs})
     }
 
-    fn server_link(&self, e: &crate::registry::Entry) -> String {
+    fn server_link(&self, e: &crate::registry::Entry, who: Option<&str>) -> String {
         let oauth = e.oauth_spec().is_some_and(|o| o.secret.is_some());
-        let signed_out = e.sign_in.load(std::sync::atomic::Ordering::Relaxed) || !e.missing_secrets().is_empty();
-        if (oauth || e.signin.is_some()) && signed_out {
+        // A personal server always signs in from the page: each person enters their own key.
+        if (oauth || e.signin.is_some() || e.personal) && e.needs_sign_in(who) {
             self.admin_link(&[("signin", &e.name)])
         } else {
             self.admin_link(&[("server", &e.name)])
@@ -546,7 +547,15 @@ impl Composer {
                         Some(l) => registry::Pre::Lease(l),
                         None => registry::Pre::None,
                     };
-                    let out = handle.block_on(registry.call_pre(&ws, ns, tool, args.clone(), call_ask.clone(), pre))?;
+                    let out = handle.block_on(registry.call_pre(
+                        &ws,
+                        client.as_deref(),
+                        ns,
+                        tool,
+                        args.clone(),
+                        call_ask.clone(),
+                        pre,
+                    ))?;
                     match (&call_ask, out.get("status").and_then(Value::as_str)) {
                         (Some(ask), Some("pending")) if host_approvals => {
                             let by = client.as_deref().unwrap_or("agent");
@@ -1283,11 +1292,11 @@ pub struct WaitArgs {
 }
 
 /// Why a server needs a human, if it does.
-fn attention(e: &crate::registry::Entry) -> Option<String> {
-    if e.sign_in.load(std::sync::atomic::Ordering::Relaxed) {
+fn attention(e: &crate::registry::Entry, who: Option<&str>) -> Option<String> {
+    if e.sign_in_expired(who) {
         return Some("sign-in expired".into());
     }
-    let missing = e.missing_secrets();
+    let missing = e.missing_secrets(who);
     if !missing.is_empty() {
         return Some(format!("needs {}", missing.join(", ")));
     }
@@ -1539,7 +1548,8 @@ impl Composer {
         let body = if principal(&ctx).is_none() {
             json!({"error": "not signed in"})
         } else {
-            self.connect_links(&workspace(&ctx), add, server)
+            let who = principal(&ctx).map(|p| p.name);
+            self.connect_links(&workspace(&ctx), who.as_deref(), add, server)
         };
         CallToolResponse::Complete(CallToolResult::structured(body))
     }
@@ -2095,7 +2105,7 @@ mod wire {
         .unwrap();
         let unpinned = Registry::read(&dir).unwrap();
         for entry in unpinned.entries() {
-            let tools = entry.discover().await.unwrap();
+            let tools = entry.discover(None).await.unwrap();
             crate::registry::write_pins(&entry, &tools).unwrap();
         }
 
@@ -3206,7 +3216,7 @@ mod wire {
             )
             .unwrap();
             let unpinned = Registry::read(&dir).unwrap();
-            let tools = unpinned.entries()[0].discover().await.unwrap();
+            let tools = unpinned.entries()[0].discover(None).await.unwrap();
             crate::registry::write_pins(&unpinned.entries()[0], &tools).unwrap();
             let registry = Arc::new(Registry::load(&dir).await.unwrap());
 
