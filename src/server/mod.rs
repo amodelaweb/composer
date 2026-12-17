@@ -2058,6 +2058,7 @@ mod wire {
         let principal = crate::auth::Principal {
             name: "token:test".into(),
             groups: Default::default(),
+            aliases: Default::default(),
             workspace: crate::auth::DEFAULT_WORKSPACE.into(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
             email: None,

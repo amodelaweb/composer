@@ -34,8 +34,15 @@ pub fn install(s: Arc<Secrets>) {
     let _ = GLOBAL.set(s);
 }
 
+/// The Composer's own credentials in its environment. No upstream gets them by naming them:
+/// the master key would decrypt every person's secrets, the tokens would act as the host.
+const HOST_ONLY: [&str; 3] = ["COMPOSER_SECRET_KEY", "COMPOSER_DEV_TOKEN", "COMPOSER_APPROVER_TOKEN"];
+
 /// A named value for an upstream: the stored secret, else the process environment.
 pub fn lookup(name: &str) -> Option<String> {
+    if HOST_ONLY.contains(&name) {
+        return None;
+    }
     GLOBAL.get().and_then(|s| s.get(name).ok().flatten()).or_else(|| std::env::var(name).ok())
 }
 
@@ -246,6 +253,14 @@ mod tests {
         s.delete_personal_everywhere("GITHUB_TOKEN").unwrap();
         assert!(s.personal_names("oidc:alice").unwrap().is_empty());
         assert!(s.set_for(Some(""), "A", "v", "x").is_err());
+    }
+
+    #[test]
+    fn the_master_key_never_reaches_an_upstream() {
+        // SAFETY: test-only variable, read back only through `lookup` here.
+        unsafe { std::env::set_var("COMPOSER_SECRET_KEY", KEY) };
+        assert_eq!(super::lookup("COMPOSER_SECRET_KEY"), None);
+        assert_eq!(super::lookup_for(None, "COMPOSER_APPROVER_TOKEN"), None);
     }
 
     #[test]
