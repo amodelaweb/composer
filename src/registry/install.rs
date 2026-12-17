@@ -189,7 +189,7 @@ pub async fn add(plugins: &Path, source: &str) -> anyhow::Result<()> {
     let registry = Registry::read(plugins)?;
     let entries = registry.entries();
     let entry = entries.iter().find(|e| e.name == name).context("installed plugin not found")?;
-    let tools = entry.discover().await.with_context(|| format!("connecting to {name}"))?;
+    let tools = entry.discover_any().await.with_context(|| format!("connecting to {name}"))?;
     println!("{name} offers {} tools:", tools.len());
     for t in &tools {
         println!("  {:12} {}", entry.risk_of(&t.name), t.name);

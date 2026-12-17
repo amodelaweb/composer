@@ -18,6 +18,9 @@ use serde_json::json;
 use crate::memory::{Item, MemoryStore, now_ms};
 
 const NS: &str = "_secrets";
+/// Personal secrets: one person's values for servers with `credentials: personal`. Kept apart
+/// from shared ones, so no shared listing or lookup ever returns them.
+const PERSONAL_NS: &str = "_secrets_personal";
 
 pub struct Secrets {
     store: Arc<dyn MemoryStore>,
@@ -36,9 +39,33 @@ pub fn lookup(name: &str) -> Option<String> {
     GLOBAL.get().and_then(|s| s.get(name).ok().flatten()).or_else(|| std::env::var(name).ok())
 }
 
-/// Stores through the installed secrets; used for values the server itself refreshes.
-pub fn store(name: &str, value: &str) -> Result<(), String> {
-    GLOBAL.get().ok_or("no secret store")?.set(name, value, "composer")
+/// `owner`'s personal value for `name`, or the shared one when `owner` is None. A personal
+/// lookup never falls back to a shared secret or the environment: those belong to everyone.
+pub fn lookup_for(owner: Option<&str>, name: &str) -> Option<String> {
+    match owner {
+        None => lookup(name),
+        Some(o) => GLOBAL.get().and_then(|s| s.get_for(Some(o), name).ok().flatten()),
+    }
+}
+
+/// Stores through the installed secrets, as `owner`'s personal value when there is one; used
+/// for values the server itself refreshes.
+pub fn store_for(owner: Option<&str>, name: &str, value: &str) -> Result<(), String> {
+    GLOBAL.get().ok_or("no secret store")?.set_for(owner, name, value, "composer")
+}
+
+/// The people who stored a personal value for `name`.
+pub fn owners_of(name: &str) -> Vec<String> {
+    GLOBAL.get().and_then(|s| s.personal_owners(name).ok()).unwrap_or_default()
+}
+
+/// Where a secret lives: its namespace and key. A personal key is `<owner>/<NAME>`; names
+/// cannot hold `/`, so owners never collide with each other's names.
+fn slot(owner: Option<&str>, name: &str) -> (&'static str, String) {
+    match owner {
+        None => (NS, name.to_string()),
+        Some(o) => (PERSONAL_NS, format!("{o}/{name}")),
+    }
 }
 
 /// Secret names look like environment variables, since that is how upstreams receive them.
@@ -75,18 +102,63 @@ impl Secrets {
         self.cipher.as_ref().ok_or_else(|| "no COMPOSER_SECRET_KEY set; secrets cannot be stored".to_string())
     }
 
-    pub fn set(&self, name: &str, value: &str, by: &str) -> Result<(), String> {
+    pub fn get(&self, name: &str) -> Result<Option<String>, String> {
+        self.get_for(None, name)
+    }
+
+    /// `set`, as `owner`'s personal value when there is one. The key is the associated data,
+    /// so a personal ciphertext moved to another owner or to a shared name does not decrypt.
+    pub fn set_for(&self, owner: Option<&str>, name: &str, value: &str, by: &str) -> Result<(), String> {
         check_name(name)?;
+        if owner.is_some_and(str::is_empty) {
+            return Err("a personal secret needs an owner".into());
+        }
         if value.is_empty() || value.len() > 16 * 1024 {
             return Err(format!("{name}: value must be 1 to 16384 bytes"));
         }
-        let value = self.seal(name, value)?;
-        self.store.put(&Item { ns: NS.into(), key: name.into(), value, by: by.into(), updated_at: now_ms() })
+        let (ns, key) = slot(owner, name);
+        let value = self.seal(&key, value)?;
+        self.store.put(&Item { ns: ns.into(), key, value, by: by.into(), updated_at: now_ms() })
     }
 
-    pub fn get(&self, name: &str) -> Result<Option<String>, String> {
-        let Some(item) = self.store.get(NS, name)? else { return Ok(None) };
-        self.open(name, &item.value).map(Some)
+    pub fn get_for(&self, owner: Option<&str>, name: &str) -> Result<Option<String>, String> {
+        let (ns, key) = slot(owner, name);
+        let Some(item) = self.store.get(ns, &key)? else { return Ok(None) };
+        self.open(&key, &item.value).map(Some)
+    }
+
+    pub fn delete_for(&self, owner: Option<&str>, name: &str) -> Result<bool, String> {
+        let (ns, key) = slot(owner, name);
+        self.store.delete(ns, &key)
+    }
+
+    /// `owner`'s personal secret names and when each was set; never values.
+    pub fn personal_names(&self, owner: &str) -> Result<Vec<(String, u64)>, String> {
+        let prefix = format!("{owner}/");
+        let items = self.store.list(PERSONAL_NS, &prefix, usize::MAX)?;
+        // A name has no `/`: a longer owner that starts with this one is someone else.
+        let own = |i: crate::memory::Item| {
+            let name = i.key.strip_prefix(&prefix)?;
+            (!name.contains('/')).then(|| (name.to_string(), i.updated_at))
+        };
+        Ok(items.into_iter().filter_map(own).collect())
+    }
+
+    /// Who stored a personal value for `name`.
+    pub fn personal_owners(&self, name: &str) -> Result<Vec<String>, String> {
+        let items = self.store.list(PERSONAL_NS, "", usize::MAX)?;
+        Ok(items
+            .into_iter()
+            .filter_map(|i| Some(i.key.rsplit_once('/').filter(|(_, n)| *n == name)?.0.to_string()))
+            .collect())
+    }
+
+    /// Deletes everyone's personal value for `name`: the server that read it is gone.
+    pub fn delete_personal_everywhere(&self, name: &str) -> Result<(), String> {
+        for owner in self.personal_owners(name)? {
+            self.delete_for(Some(&owner), name)?;
+        }
+        Ok(())
     }
 
     /// Encrypts `value` bound to `label`: it only decrypts under the same label.
@@ -133,7 +205,7 @@ mod tests {
     fn secrets_round_trip_encrypted_and_bound_to_their_name() {
         let store = memory::open("memory").unwrap();
         let s = Secrets::new(store.clone(), Some(KEY)).unwrap();
-        s.set("TODOIST_API_KEY", "tk_live_123", "token:me").unwrap();
+        s.set_for(None, "TODOIST_API_KEY", "tk_live_123", "token:me").unwrap();
         assert_eq!(s.get("TODOIST_API_KEY").unwrap().as_deref(), Some("tk_live_123"));
         assert_eq!(s.names().unwrap()[0].0, "TODOIST_API_KEY");
 
@@ -151,13 +223,39 @@ mod tests {
     }
 
     #[test]
+    fn personal_secrets_belong_to_one_owner_only() {
+        let store = memory::open("memory").unwrap();
+        let s = Secrets::new(store.clone(), Some(KEY)).unwrap();
+        s.set_for(Some("oidc:alice"), "GITHUB_TOKEN", "ghp_alice", "admin").unwrap();
+        s.set_for(None, "GITHUB_TOKEN", "ghp_shared", "admin").unwrap();
+
+        assert_eq!(s.get_for(Some("oidc:alice"), "GITHUB_TOKEN").unwrap().as_deref(), Some("ghp_alice"));
+        assert_eq!(s.get_for(Some("oidc:bob"), "GITHUB_TOKEN").unwrap(), None, "bob never sees alice's");
+        assert_eq!(s.get("GITHUB_TOKEN").unwrap().as_deref(), Some("ghp_shared"), "shared stays shared");
+        assert_eq!(s.names().unwrap().len(), 1, "shared listing holds no personal names");
+        assert_eq!(s.personal_names("oidc:alice").unwrap()[0].0, "GITHUB_TOKEN");
+        assert!(s.personal_names("oidc:bob").unwrap().is_empty());
+        assert!(s.personal_names("oidc:al").unwrap().is_empty(), "an owner prefix is not an owner");
+
+        // Moved to bob's key, alice's ciphertext does not decrypt.
+        let raw = store.get("_secrets_personal", "oidc:alice/GITHUB_TOKEN").unwrap().unwrap();
+        store.put(&Item { key: "oidc:bob/GITHUB_TOKEN".into(), ..raw }).unwrap();
+        assert!(s.get_for(Some("oidc:bob"), "GITHUB_TOKEN").unwrap_err().contains("cannot decrypt"));
+
+        assert_eq!(s.personal_owners("GITHUB_TOKEN").unwrap(), ["oidc:alice", "oidc:bob"]);
+        s.delete_personal_everywhere("GITHUB_TOKEN").unwrap();
+        assert!(s.personal_names("oidc:alice").unwrap().is_empty());
+        assert!(s.set_for(Some(""), "A", "v", "x").is_err());
+    }
+
+    #[test]
     fn names_and_keys_are_checked() {
         let store = memory::open("memory").unwrap();
         assert!(Secrets::new(store.clone(), Some("abcd")).is_err());
         let none = Secrets::new(store.clone(), None).unwrap();
-        assert!(none.set("A", "b", "x").unwrap_err().contains("COMPOSER_SECRET_KEY"));
+        assert!(none.set_for(None, "A", "b", "x").unwrap_err().contains("COMPOSER_SECRET_KEY"));
         let s = Secrets::new(store, Some(KEY)).unwrap();
-        assert!(s.set("lower", "v", "x").is_err());
-        assert!(s.set("A", "", "x").is_err());
+        assert!(s.set_for(None, "lower", "v", "x").is_err());
+        assert!(s.set_for(None, "A", "", "x").is_err());
     }
 }

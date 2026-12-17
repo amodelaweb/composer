@@ -103,8 +103,34 @@ workspaces:
 
 **Connections are shared by grant.** A connection belongs to the organization and lists the
 workspaces that may use it (`workspaces: [default, research]` in its manifest; absent means
-`default` only). A workspace sees and calls only the connections granted to it. Credentials
-stay with the connection; per-person sign-ins to the same service are a later phase.
+`default` only). A workspace sees and calls only the connections granted to it.
+
+**Credentials are shared or personal.** `credentials: shared` (the default) keeps one set
+with the connection, used by every member's calls. `credentials: personal` gives each
+person their own (GitHub, mail, anything tied to one account):
+
+- Each person's keys and OAuth grants are stored under their name in a separate part of
+  the secret store, encrypted with that key as associated data, so a value moved to another
+  person does not decrypt. A personal lookup never falls back to a shared secret or the
+  environment.
+- A call runs on a connection made with the caller's own credentials; connections, homes
+  (and the session files in them) are kept per person. A caller with no sign-in gets
+  "sign in first", never someone else's connection. Triggers belong to nobody, so a
+  personal server refuses them.
+- An approved write runs as the person whose run proposed it, whoever approves it.
+- Result shapes are not learned from personal servers: their keys can be one person's data.
+- Tool definitions are the same for everyone: the first person signed in lists them.
+- Members who are not approvers can sign in to the admin page, where they see only
+  **My sign-ins**: the personal servers of their workspaces, with their own status, keys
+  and sign-in buttons. Every shared server and secret stays approver-only.
+
+**Organization admins.** `admins:` in `auth.yaml` names who runs the organization. They
+create workspaces and add, change or remove members from the admin page; those memberships
+are kept in the store and apply on top of `auth.yaml`, whose own workspaces and members
+change only in the file. A workspace made in the page can be deleted there; its stored
+data stays. The People page lists everyone who signed in (noted at most once an hour), the
+roles they hold in each workspace, and which personal servers they signed in to. Being an
+org admin opens the whole admin page; it grants no scopes in any workspace.
 
 **Approvals.** Any `approver` of the workspace a write was proposed in may decide it,
 including writes proposed by that workspace's triggers.

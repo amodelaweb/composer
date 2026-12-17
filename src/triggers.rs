@@ -711,7 +711,8 @@ impl Triggers {
         if spec.arguments.is_object() {
             params["arguments"] = spec.arguments.clone();
         }
-        entry.custom("events/poll", params).await
+        // A trigger is nobody: a personal server refuses it rather than lend anyone's sign-in.
+        entry.custom(None, "events/poll", params).await
     }
 
     /// For the catalog: each trigger of `workspace`, its schedule, and how its runs went.
@@ -973,7 +974,7 @@ mod end_to_end {
         )
         .unwrap();
         for entry in Registry::read(&dir).unwrap().entries() {
-            crate::registry::write_pins(&entry, &entry.discover().await.unwrap()).unwrap();
+            crate::registry::write_pins(&entry, &entry.discover(None).await.unwrap()).unwrap();
         }
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
         std::fs::write(

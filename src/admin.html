@@ -106,15 +106,22 @@
 <div id="app" class="layout" hidden>
   <nav class="side" aria-label="Composer">
     <div class="brand"><div class="mark" aria-hidden="true">C</div><div><div style="font-weight:500">Composer</div><div class="muted" id="host"></div></div></div>
-    <label class="field" style="padding: 0 10px">Workspace<input id="ws" value="default" aria-label="Workspace"></label>
-    <div class="group"><div class="group-title">Activity</div>
+    <label class="field" style="padding: 0 10px" data-approver>Workspace<input id="ws" value="default" aria-label="Workspace"></label>
+    <div class="group"><div class="group-title">You</div>
+      <a class="nav" href="#/mine">My sign-ins</a>
+    </div>
+    <div class="group" data-admin><div class="group-title">Organization</div>
+      <a class="nav" href="#/workspaces">Workspaces</a>
+      <a class="nav" href="#/people">People<span class="count" id="count-people"></span></a>
+    </div>
+    <div class="group" data-approver><div class="group-title">Activity</div>
       <a class="nav" href="#/overview">Overview</a>
       <a class="nav" href="#/executions">Executions</a>
       <a class="nav" href="#/pipelines">Pipelines</a>
       <a class="nav" href="#/events">Events</a>
       <a class="nav" href="#/clients">Clients</a>
     </div>
-    <div class="group"><div class="group-title">Manage</div>
+    <div class="group" data-approver><div class="group-title">Manage</div>
       <a class="nav" href="#/servers">Servers<span class="count" id="count-servers"></span></a>
       <a class="nav" href="#/scripts">Scripts<span class="count" id="count-scripts"></span></a>
       <a class="nav" href="#/tags">Tags</a>
@@ -204,7 +211,7 @@
               <p class="muted">Redirect URI: <code id="redirect"></code></p>
             </details>
           </div>
-          <div class="row"><button class="primary" id="add">Add server</button><label class="muted"><input type="checkbox" id="replace" style="min-height:0"> replace existing</label></div>
+          <div class="row"><button class="primary" id="add">Add server</button><label class="muted"><input type="checkbox" id="replace" style="min-height:0"> replace existing</label><label class="muted" title="Each member signs in with their own account; the key or sign-in you give now is yours"><input type="checkbox" id="personal" style="min-height:0"> personal credentials</label></div>
         </div>
       </section>
 
@@ -247,6 +254,28 @@
     </div>
 
     <!-- Secrets -->
+    <!-- Organization: workspaces and their members (org admins only) -->
+    <div class="page" data-view="workspaces" hidden>
+      <div class="head"><div><h1>Workspaces</h1><p class="lead">Who acts where. Members from auth.yaml change only there; the ones added here apply at once.</p></div></div>
+      <section class="panel"><div class="row" style="align-items:flex-end">
+        <label class="field" style="flex:1 1 220px">New workspace<input id="ws-new" placeholder="research"></label>
+        <button class="primary" id="ws-create">Create</button></div>
+        <div class="err" id="ws-err"></div></section>
+      <div id="ws-list"></div>
+    </div>
+
+    <div class="page" data-view="people" hidden>
+      <div class="head"><div><h1>People</h1><p class="lead">Everyone who signed in, their roles in each workspace, and the personal servers they signed in to. Keys are never shown.</p></div></div>
+      <section class="box scroll"><table><thead><tr><th>Name</th><th>Groups</th><th>Workspaces</th><th>Own sign-ins</th><th>Last seen</th></tr></thead><tbody id="people"></tbody></table></section>
+    </div>
+
+    <!-- My sign-ins: each person's own keys and sign-ins for servers with personal credentials -->
+    <div class="page" data-view="mine" hidden>
+      <div class="head"><div><h1>My sign-ins</h1><p class="lead">Servers where each person uses their own account. What you enter here is yours alone: no one else's calls use it.</p></div></div>
+      <section class="box" id="mine"></section>
+      <div class="err" id="mine-err"></div>
+    </div>
+
     <div class="page" data-view="secrets" hidden>
       <div class="head"><div><h1>Secrets</h1><p class="lead" id="store-note"></p></div></div>
       <section class="box scroll"><table><thead><tr><th>Name</th><th>Used by</th><th>Set</th><th></th></tr></thead><tbody id="secrets"></tbody></table></section>
@@ -271,6 +300,8 @@ const h = (tag, attrs = {}, ...kids) => {
   return el;
 };
 let token = sessionStorage.getItem("composer-token") || "";
+// Who is signed in (`/me`): an approver manages everything, a member only their own sign-ins.
+let me = null;
 let detected = null;
 const state = { servers: [], scripts: [], custom: [], openServer: null, openScript: null, openRun: null, tag: "all", kind: "all" };
 
@@ -299,10 +330,14 @@ const empty = (cols, text) => h("tr", {}, h("td", { colspan: cols, class: "muted
 
 // ---- routing --------------------------------------------------------------------------
 const views = { overview: loadOverview, executions: loadExecutions, pipelines: loadPipelines, events: loadEvents, clients: loadClients,
-  servers: loadServers, scripts: loadScripts, tags: loadTags, network: loadNetwork, secrets: loadSecrets };
+  servers: loadServers, scripts: loadScripts, tags: loadTags, network: loadNetwork, secrets: loadSecrets, mine: loadMine,
+  workspaces: loadWorkspaces, people: loadPeople };
+const orgViews = ["workspaces", "people"];
 function route() {
-  const name = (location.hash.match(/^#\/(\w+)/) || [])[1] || "servers";
-  const view = views[name] ? name : "servers";
+  const home = me && me.approver ? "servers" : "mine";
+  const name = (location.hash.match(/^#\/(\w+)/) || [])[1] || home;
+  const allowed = name === "mine" || (orgViews.includes(name) ? me.admin : me.approver);
+  const view = views[name] && allowed ? name : home;
   for (const el of document.querySelectorAll("[data-view]")) el.hidden = el.dataset.view !== view;
   for (const a of document.querySelectorAll(".nav")) if (a.getAttribute("href") === "#/" + view) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   views[view]().catch((e) => alert(e.message));
@@ -320,7 +355,10 @@ $("unlock").onclick = () => busy($("unlock"), $("gate-err"), async () => {
 let preloaded = null;
 const fetchServers = async () => { const s = preloaded || await api("GET", "/servers"); preloaded = null; return s; };
 async function show() {
-  preloaded = await api("GET", "/servers");
+  me = await api("GET", "/me");
+  if (me.approver) preloaded = await api("GET", "/servers");
+  for (const el of document.querySelectorAll("[data-approver]")) el.hidden = !me.approver;
+  for (const el of document.querySelectorAll("[data-admin]")) el.hidden = !me.admin;
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
   $("host").textContent = location.host;
@@ -334,7 +372,7 @@ async function show() {
 function followLink() {
   const q = new URLSearchParams(location.search);
   history.replaceState(null, "", location.pathname + location.hash);
-  if (q.get("add")) { location.hash = "#/servers"; $("add-panel").hidden = false; $("input").value = q.get("add"); setTimeout(() => $("detect").click()); }
+  if (q.get("add") && me.approver) { location.hash = "#/servers"; $("add-panel").hidden = false; $("input").value = q.get("add"); setTimeout(() => $("detect").click()); }
   const again = q.get("signin");
   if (again) {
     // A button, not an automatic popup: browsers block tabs a click did not open.
@@ -484,7 +522,7 @@ function renderServers() {
     const line = h("button", { class: "line", style: `grid-template-columns:${cols}`, "aria-expanded": String(open), onclick: () => toggleServer(s.name) },
       h("span", { class: "chev", "aria-hidden": "true" }, open ? "v" : ">"),
       h("span", {}, h("span", { class: "name" }, h("span", { class: "dot" + (problems.length ? " bad" : "") }), s.name),
-        h("span", { class: "muted", style: `display:block;color:${problems.length ? "var(--ciruela)" : ""}` }, [s.kind, s.inGit ? "kept in git" : "added here", problems.length ? problems.join(", ") : "connected"].join(" · "))),
+        h("span", { class: "muted", style: `display:block;color:${problems.length ? "var(--ciruela)" : ""}` }, [s.kind, s.inGit ? "kept in git" : "added here", s.personal ? "personal" : "", problems.length ? problems.join(", ") : "connected"].filter(Boolean).join(" · "))),
       h("span", {}, h("div", {}, `${s.tools || 0} tools`), h("div", { class: "muted" }, mix(s))),
       chips(s.tags),
       h("span", { class: "tag " + net[1], style: "justify-self:start" }, net[0]));
@@ -721,12 +759,78 @@ async function deleteSecret(name) {
   try { await api("DELETE", "/secrets/" + encodeURIComponent(name)); await loadSecrets(); } catch (e) { $("sec-err").textContent = e.message; }
 }
 
+// ---- organization ---------------------------------------------------------------------
+const roleOf = (scopes) => scopes.includes("approve") ? "approver" : scopes.includes("execute") ? "runner" : "viewer";
+const memberKind = (m) => m.user ? ["user", m.user] : m.group ? ["group", m.group] : ["token", m.token];
+async function loadWorkspaces() {
+  const org = await api("GET", "/org");
+  $("ws-list").replaceChildren(...org.workspaces.map((w) => {
+    const err = h("div", { class: "err" });
+    const path = "/org/workspaces/" + encodeURIComponent(w.name);
+    const rows = w.members.length ? w.members.map((m) => {
+      const [kind, value] = memberKind(m);
+      const remove = m.fromConfig ? h("span", { class: "muted" }, "auth.yaml")
+        : h("button", { class: "danger", onclick: () => busy(null, err, async () => { await api("DELETE", path + "/members", { [kind]: value, role: m.role }); await loadWorkspaces(); }) }, "Remove");
+      return h("tr", {}, h("td", { class: "name" }, value), h("td", { class: "muted" }, kind), h("td", {}, m.role), h("td", { style: "text-align:right" }, remove));
+    }) : [empty(4, "No members yet.")];
+    const kind = h("select", { "aria-label": "Member kind" }, ["user", "group", "token"].map((k) => h("option", { value: k }, k)));
+    const who = h("input", { placeholder: "authentik:ana, a group, or a token name", "aria-label": "Member", style: "flex:1 1 260px" });
+    const role = h("select", { "aria-label": "Role" }, ["viewer", "runner", "approver"].map((r) => h("option", { value: r }, r)));
+    const add = h("button", { class: "primary", onclick: () => busy(add, err, async () => {
+      await api("POST", path + "/members", { [kind.value]: who.value.trim(), role: role.value }); await loadWorkspaces();
+    }) }, "Add member");
+    const del = !w.fromConfig && h("button", { class: "danger", onclick: () => {
+      if (confirm(`Delete workspace ${w.name}? Its members go; its scripts, memory and runs stay stored.`)) busy(null, err, async () => { await api("DELETE", path); await loadWorkspaces(); });
+    } }, "Delete");
+    const servers = w.servers.map((sv) => sv.personal ? sv.name + " (personal)" : sv.name);
+    return h("section", { class: "panel" },
+      h("div", { class: "row" }, h("h2", {}, w.name), h("span", { class: "muted grow" }, w.fromConfig ? "from auth.yaml" : "added here"), del),
+      h("div", { class: "row" }, h("span", { class: "muted" }, "Servers "), chips(servers)),
+      h("table", { class: "sub" }, h("thead", {}, h("tr", {}, h("th", {}, "Member"), h("th", {}, "Kind"), h("th", {}, "Role"), h("th", {}))), h("tbody", {}, rows)),
+      h("div", { class: "row" }, kind, who, role, add), err);
+  }));
+}
+$("ws-create").onclick = () => busy($("ws-create"), $("ws-err"), async () => {
+  await api("POST", "/org/workspaces", { name: $("ws-new").value.trim() });
+  $("ws-new").value = ""; await loadWorkspaces();
+});
+async function loadPeople() {
+  const { people } = await api("GET", "/org");
+  $("count-people").textContent = people.length;
+  $("people").replaceChildren(...(people.length ? people.map((p) => h("tr", {},
+    h("td", { class: "name" }, p.name, p.admin ? h("span", { class: "tag", style: "margin-left:6px" }, "org admin") : ""),
+    h("td", {}, chips(p.groups)),
+    h("td", {}, chips(p.workspaces.map((w) => `${w.workspace}: ${roleOf(w.scopes)}`))),
+    h("td", {}, chips(p.signedIn)),
+    h("td", { class: "muted" }, ago(p.lastSeen)))) : [empty(5, "Nobody has signed in yet.")]));
+}
+
+// ---- my sign-ins ----------------------------------------------------------------------
+async function loadMine() {
+  me = await api("GET", "/me");
+  $("mine").replaceChildren(...(me.personal.length ? me.personal.map((s) => {
+    const status = s.signIn ? "sign-in expired" : (s.missing || []).length ? "needs " + s.missing.join(", ") : "signed in";
+    const signIn = (s.oauth || s.signinAdapter) && h("button", { class: s.signIn || (s.missing || []).length ? "primary" : "", onclick: () => signInAgain(s.name) }, "Sign in");
+    const err = h("div", { class: "err" });
+    const keys = s.secrets.map((name) => {
+      const value = h("input", { type: "password", autocomplete: "off", placeholder: (s.missing || []).includes(name) ? "not set" : "set · enter to replace", "aria-label": name });
+      const save = h("button", { onclick: () => busy(save, err, async () => { await api("PUT", "/secrets/" + encodeURIComponent(name), { value: value.value }); value.value = ""; await loadMine(); }) }, "Save");
+      return h("div", { class: "row" }, h("span", { class: "name", style: "min-width:200px" }, name), value, save);
+    });
+    return h("div", { class: "item", style: "padding:12px 16px" },
+      h("div", { class: "row" }, h("span", { class: "name" }, h("span", { class: "dot" + (status === "signed in" ? "" : " bad") }), s.name), h("span", { class: "muted grow" }, status), signIn),
+      ...keys, err);
+  }) : [h("p", { class: "muted", style: "padding:16px" }, "No server in your workspaces needs a sign-in of your own.")]));
+}
+
 // ---- sign-in, add, remove -------------------------------------------------------------
 async function signInAgain(name) {
   // Opened now, while the click still counts, and pointed at the sign-in once it is known.
   const tab = window.open("about:blank", "_blank");
   try {
-    const server = await api("GET", `/servers/${encodeURIComponent(name)}`);
+    // A member reads their own servers from `/me`; only approvers open any server.
+    const mine = me && me.personal.find((s) => s.name === name);
+    const server = mine || await api("GET", `/servers/${encodeURIComponent(name)}`);
     if (server.signinAdapter) return await adapterSignIn(name, tab);
     const { authorize } = await api("POST", `/servers/${encodeURIComponent(name)}/sign-in`, { origin: location.origin });
     tab.location = authorize;
@@ -745,7 +849,7 @@ async function adapterSignIn(name, tab) {
     if (s.state === "waiting") continue;
     banner(s.state === "done" ? `Signed in to ${name}: stored ${s.stored.join(", ")}.` : `Sign-in to ${name} failed: ${s.error}`, "Close", () => { $("banner").hidden = true; });
     if (tab && !tab.closed) tab.close();
-    return loadServers();
+    return me.approver ? loadServers() : loadMine();
   }
 }
 
@@ -801,7 +905,7 @@ $("detect").onclick = () => busy($("detect"), $("add-err"), async () => {
 });
 
 $("add").onclick = () => busy($("add"), $("add-err"), async () => {
-  const body = { name: $("name").value.trim(), upstream: detected.upstream, replace: $("replace").checked };
+  const body = { name: $("name").value.trim(), upstream: detected.upstream, replace: $("replace").checked, personal: $("personal").checked };
   if (!$("token-box").hidden && $("key").value) body.token = $("key").value;
   if (!$("env-box").hidden) {
     body.env = {};
@@ -832,6 +936,7 @@ $("add").onclick = () => busy($("add"), $("add-err"), async () => {
 
 window.addEventListener("message", async (e) => {
   if (e.origin !== location.origin || e.data !== "composer-oauth") return;
+  if (!me.approver) return loadMine();
   $("add-err").textContent = "";
   $("found").hidden = true; $("add-panel").hidden = true;
   const name = $("name").value.trim();

@@ -138,6 +138,8 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let addr = std::env::var("COMPOSER_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
 
     let store = open_store()?;
+    // Workspaces and members added in the admin page, on top of auth.yaml's.
+    auth.use_store(store.clone())?;
     // Secrets before upstreams: connecting reads them.
     let secrets = Arc::new(secrets::Secrets::new(store.clone(), std::env::var("COMPOSER_SECRET_KEY").ok().as_deref())?);
     if !secrets.can_store() {

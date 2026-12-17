@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use base64::Engine as _;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -50,7 +50,7 @@ pub fn valid_workspace(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Viewer,
@@ -69,25 +69,66 @@ impl Role {
 }
 
 /// One of `user` (`<provider>:<user>`), `group` or `token` (a token's name), and its role.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Member {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     pub role: Role,
 }
 
-impl Member {
-    fn matches(&self, p: &Principal) -> bool {
-        match (&self.user, &self.group, &self.token) {
-            (Some(u), None, None) => &p.name == u,
-            (None, Some(g), None) => p.groups.contains(g),
-            (None, None, Some(t)) => p.name.strip_prefix("token:") == Some(t.as_str()),
-            _ => false,
-        }
+/// `user`, `group` or `token`: exactly one names who an entry covers.
+fn names_principal(user: &Option<String>, group: &Option<String>, token: &Option<String>, p: &Principal) -> bool {
+    match (user, group, token) {
+        (Some(u), None, None) => &p.name == u,
+        (None, Some(g), None) => p.groups.contains(g),
+        (None, None, Some(t)) => p.name.strip_prefix("token:") == Some(t.as_str()),
+        _ => false,
     }
 }
+
+impl Member {
+    fn matches(&self, p: &Principal) -> bool {
+        names_principal(&self.user, &self.group, &self.token, p)
+    }
+
+    /// The same person, group or token, whatever the role.
+    pub fn same_ident(&self, other: &Member) -> bool {
+        (&self.user, &self.group, &self.token) == (&other.user, &other.group, &other.token)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if [&self.user, &self.group, &self.token].iter().filter(|x| x.as_ref().is_some_and(|v| !v.is_empty())).count()
+            != 1
+        {
+            return Err("a member names exactly one of user, group or token".into());
+        }
+        Ok(())
+    }
+}
+
+/// An organization admin: manages workspaces and their members from the admin page.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrgAdmin {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// Store namespace of the memberships set in the admin page, by workspace name.
+const WORKSPACES_NS: &str = "_workspaces";
+/// Store namespace of the people who signed in, by principal name.
+const PEOPLE_NS: &str = "_people";
+/// How often a person's last-seen time is written, at most.
+const SEEN_EVERY: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,6 +159,9 @@ pub struct AuthConfig {
     /// Workspaces besides `default` (which always exists), and who may act in each.
     #[serde(default)]
     pub workspaces: BTreeMap<String, WorkspaceConfig>,
+    /// Organization admins: they manage every workspace and its members in the admin page.
+    #[serde(default)]
+    pub admins: Vec<OrgAdmin>,
 }
 
 /// People sign in with the authorization-code flow at the provider; the access token that comes
@@ -192,7 +236,14 @@ pub struct Auth {
     http: reqwest::Client,
     /// Tokens this server issued to MCP clients (set once the store is open).
     issuer: std::sync::OnceLock<std::sync::Arc<crate::issuer::Issuer>>,
+    /// Workspaces and members from auth.yaml: fixed while the server runs.
     workspaces: BTreeMap<String, Vec<Member>>,
+    /// Workspaces and members added in the admin page, on top of auth.yaml's.
+    stored: std::sync::RwLock<BTreeMap<String, Vec<Member>>>,
+    store: std::sync::OnceLock<std::sync::Arc<dyn crate::memory::MemoryStore>>,
+    admins: Vec<OrgAdmin>,
+    /// When each person's last-seen time was last written.
+    seen: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
 }
 
 fn scopes(list: &[String], context: &str) -> anyhow::Result<BTreeSet<String>> {
@@ -284,9 +335,7 @@ impl Auth {
                 bail!("workspace {name:?}: use lowercase letters, digits and -, starting with a letter");
             }
             for m in &w.members {
-                if [&m.user, &m.group, &m.token].iter().filter(|x| x.is_some()).count() != 1 {
-                    bail!("workspace {name}: each member names exactly one of user, group or token");
-                }
+                m.check().map_err(|e| anyhow::anyhow!("workspace {name}: {e}"))?;
             }
             workspaces.insert(name, w.members);
         }
@@ -298,12 +347,29 @@ impl Auth {
             http: reqwest::Client::new(),
             issuer: Default::default(),
             workspaces,
+            stored: Default::default(),
+            store: Default::default(),
+            seen: Default::default(),
+            admins: {
+                for a in &config.admins {
+                    if [&a.user, &a.group, &a.token].iter().filter(|x| x.is_some()).count() != 1 {
+                        bail!("admins: each names exactly one of user, group or token");
+                    }
+                }
+                config.admins
+            },
         })
     }
 
     /// Who `bearer` is, with its token scopes and grants (those of `default`), before any
     /// workspace is chosen.
     pub async fn identify(&self, bearer: &str) -> Result<Principal, String> {
+        let who = self.identify_bearer(bearer).await?;
+        self.saw(&who);
+        Ok(who)
+    }
+
+    async fn identify_bearer(&self, bearer: &str) -> Result<Principal, String> {
         if bearer.starts_with(crate::issuer::ACCESS_PREFIX) {
             return self.issuer.get().ok_or("no token issuer")?.verify(bearer);
         }
@@ -332,7 +398,7 @@ impl Auth {
 
     /// `who` acting in `workspace`: its scopes there. None for a workspace that does not exist.
     pub fn resolve(&self, who: &Principal, workspace: &str) -> Option<Principal> {
-        let members = self.workspaces.get(workspace)?;
+        let members = self.members(workspace)?;
         let mut scopes = if workspace == DEFAULT_WORKSPACE { who.scopes.clone() } else { BTreeSet::new() };
         for m in members.iter().filter(|m| m.matches(who)) {
             scopes.extend(m.role.scopes().iter().map(|s| s.to_string()));
@@ -342,7 +408,171 @@ impl Auth {
 
     /// Workspaces where `who` holds any scope.
     pub fn workspaces_of(&self, who: &Principal) -> Vec<String> {
-        self.workspaces.keys().filter(|w| self.resolve(who, w).is_some_and(|p| !p.scopes.is_empty())).cloned().collect()
+        self.workspace_names()
+            .into_iter()
+            .filter(|w| self.resolve(who, w).is_some_and(|p| !p.scopes.is_empty()))
+            .collect()
+    }
+
+    /// Every workspace: auth.yaml's and the admin page's.
+    pub fn workspace_names(&self) -> Vec<String> {
+        let stored = self.stored.read().expect("workspaces lock");
+        self.workspaces.keys().chain(stored.keys()).cloned().collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// The members of `workspace`, auth.yaml's first; None if it does not exist.
+    pub fn members(&self, workspace: &str) -> Option<Vec<Member>> {
+        let stored = self.stored.read().expect("workspaces lock");
+        let (fixed, added) = (self.workspaces.get(workspace), stored.get(workspace));
+        if fixed.is_none() && added.is_none() {
+            return None;
+        }
+        Some(fixed.into_iter().chain(added).flatten().cloned().collect())
+    }
+
+    /// Whether `member` of `workspace` comes from auth.yaml, which only a file change alters.
+    pub fn in_config(&self, workspace: &str, member: &Member) -> bool {
+        self.workspaces.get(workspace).is_some_and(|ms| ms.contains(member))
+    }
+
+    /// Whether `workspace` is declared in auth.yaml (or is `default`).
+    pub fn workspace_in_config(&self, workspace: &str) -> bool {
+        self.workspaces.contains_key(workspace)
+    }
+
+    /// An organization admin: manages workspaces and members, and the whole admin page.
+    pub fn is_admin(&self, p: &Principal) -> bool {
+        self.admins.iter().any(|a| names_principal(&a.user, &a.group, &a.token, p))
+    }
+
+    pub fn admins(&self) -> &[OrgAdmin] {
+        &self.admins
+    }
+
+    /// Reads the memberships and people kept in `store`, and keeps later changes there.
+    pub fn use_store(&self, store: std::sync::Arc<dyn crate::memory::MemoryStore>) -> anyhow::Result<()> {
+        let mut stored = BTreeMap::new();
+        for item in store.list(WORKSPACES_NS, "", usize::MAX).map_err(anyhow::Error::msg)? {
+            let members: Vec<Member> = serde_json::from_value(item.value["members"].clone())
+                .with_context(|| format!("stored workspace {}", item.key))?;
+            stored.insert(item.key, members);
+        }
+        *self.stored.write().expect("workspaces lock") = stored;
+        let _ = self.store.set(store);
+        Ok(())
+    }
+
+    fn persist(&self, workspace: &str, members: Option<&Vec<Member>>, by: &str) -> Result<(), String> {
+        let store = self.store.get().ok_or("no store: workspaces cannot be changed here")?;
+        match members {
+            Some(m) => store.put(&crate::memory::Item {
+                ns: WORKSPACES_NS.into(),
+                key: workspace.into(),
+                value: json!({"members": m}),
+                by: by.into(),
+                updated_at: crate::memory::now_ms(),
+            }),
+            None => store.delete(WORKSPACES_NS, workspace).map(|_| ()),
+        }
+    }
+
+    /// A new, empty workspace.
+    pub fn create_workspace(&self, name: &str, by: &str) -> Result<(), String> {
+        if !valid_workspace(name) {
+            return Err(format!("workspace {name:?}: use lowercase letters, digits and -, starting with a letter"));
+        }
+        let mut stored = self.stored.write().expect("workspaces lock");
+        if self.workspaces.contains_key(name) || stored.contains_key(name) {
+            return Err(format!("workspace {name} exists"));
+        }
+        self.persist(name, Some(&vec![]), by)?;
+        stored.insert(name.into(), vec![]);
+        Ok(())
+    }
+
+    /// Removes a workspace made in the admin page, with its members. Its data stays stored.
+    pub fn delete_workspace(&self, name: &str) -> Result<(), String> {
+        if self.workspaces.contains_key(name) {
+            return Err(format!("{name} is declared in auth.yaml: remove it there"));
+        }
+        let mut stored = self.stored.write().expect("workspaces lock");
+        if !stored.contains_key(name) {
+            return Err(format!("no workspace {name}"));
+        }
+        self.persist(name, None, "")?;
+        stored.remove(name);
+        Ok(())
+    }
+
+    /// Adds `member` to `workspace`, or changes the role of the one already added here.
+    pub fn add_member(&self, workspace: &str, member: Member, by: &str) -> Result<(), String> {
+        member.check()?;
+        let mut stored = self.stored.write().expect("workspaces lock");
+        if !self.workspaces.contains_key(workspace) && !stored.contains_key(workspace) {
+            return Err(format!("no workspace {workspace}"));
+        }
+        let mut members = stored.get(workspace).cloned().unwrap_or_default();
+        members.retain(|m| !m.same_ident(&member));
+        members.push(member);
+        self.persist(workspace, Some(&members), by)?;
+        stored.insert(workspace.into(), members);
+        Ok(())
+    }
+
+    /// Removes a member added in the admin page; auth.yaml's stay.
+    pub fn remove_member(&self, workspace: &str, member: &Member, by: &str) -> Result<(), String> {
+        let mut stored = self.stored.write().expect("workspaces lock");
+        let mut members = stored.get(workspace).cloned().unwrap_or_default();
+        let before = members.len();
+        members.retain(|m| !m.same_ident(member));
+        if members.len() == before {
+            let fixed = self.workspaces.get(workspace).is_some_and(|ms| ms.iter().any(|m| m.same_ident(member)));
+            return Err(if fixed {
+                "this member is declared in auth.yaml: remove it there".into()
+            } else {
+                "no such member".into()
+            });
+        }
+        self.persist(workspace, Some(&members), by)?;
+        stored.insert(workspace.into(), members);
+        Ok(())
+    }
+
+    /// Notes that `who` signed in, at most once an hour per person.
+    fn saw(&self, who: &Principal) {
+        let Some(store) = self.store.get() else { return };
+        {
+            let mut seen = self.seen.lock().expect("seen lock");
+            if seen.get(&who.name).is_some_and(|at| at.elapsed() < SEEN_EVERY) {
+                return;
+            }
+            seen.insert(who.name.clone(), Instant::now());
+        }
+        let item = crate::memory::Item {
+            ns: PEOPLE_NS.into(),
+            key: who.name.clone(),
+            value: json!({"groups": who.groups}),
+            by: "composer".into(),
+            updated_at: crate::memory::now_ms(),
+        };
+        if let Err(e) = store.put(&item) {
+            tracing::warn!("noting {} signed in: {e}", who.name);
+        }
+    }
+
+    /// The people who signed in: name, groups, and when last seen. A person is rebuilt from
+    /// what was kept, so their scopes here are their memberships, not their token's.
+    pub fn people(&self) -> Vec<(Principal, u64)> {
+        let Some(store) = self.store.get() else { return vec![] };
+        let items = store.list(PEOPLE_NS, "", usize::MAX).unwrap_or_default();
+        items
+            .into_iter()
+            .map(|i| {
+                let groups = serde_json::from_value(i.value["groups"].clone()).unwrap_or_default();
+                let p = Principal { name: i.key, groups, workspace: DEFAULT_WORKSPACE.into(), scopes: BTreeSet::new() };
+                (p, i.updated_at)
+            })
+            .collect()
     }
 
     pub fn set_issuer(&self, issuer: std::sync::Arc<crate::issuer::Issuer>) {
@@ -674,6 +904,59 @@ pub(crate) mod tests {
             let parsed = serde_norway::from_str::<AuthConfig>(bad);
             assert!(parsed.map_or(true, |c| Auth::from_config(c, Some("t".into()), None).is_err()), "{bad}");
         }
+    }
+
+    /// Members added in the admin page act at once, survive a restart, and never touch
+    /// auth.yaml's; only `admins` are organization admins.
+    #[tokio::test]
+    async fn stored_memberships_add_to_the_config() {
+        use super::{Member, Role};
+        let cfg = || -> AuthConfig {
+            serde_norway::from_str(
+                "admins:\n  - { token: dev }\nworkspaces:\n  research:\n    members:\n      - { token: ci, role: viewer }\n",
+            )
+            .unwrap()
+        };
+        let tokens = |c: AuthConfig| Auth::from_config(c, Some("devtok".into()), Some("apptok".into())).unwrap();
+        let a = tokens(cfg());
+        let store = crate::memory::open("memory").unwrap();
+        a.use_store(store.clone()).unwrap();
+
+        let dev = a.identify("devtok").await.unwrap();
+        let approver = a.identify("apptok").await.unwrap();
+        assert!(a.is_admin(&dev) && !a.is_admin(&approver));
+
+        let member = |token: &str, role| Member { user: None, group: None, token: Some(token.into()), role };
+        a.create_workspace("lab", "token:dev").unwrap();
+        assert!(a.create_workspace("lab", "token:dev").is_err(), "exists");
+        assert!(a.create_workspace("Lab", "token:dev").is_err(), "bad name");
+        a.add_member("lab", member("approver", Role::Runner), "token:dev").unwrap();
+        assert!(a.resolve(&approver, "lab").unwrap().can("execute"));
+        a.add_member("lab", member("approver", Role::Viewer), "token:dev").unwrap();
+        assert!(!a.resolve(&approver, "lab").unwrap().can("execute"), "a second add changes the role");
+        assert!(a.add_member("nowhere", member("approver", Role::Viewer), "x").is_err());
+        assert!(a.add_member("lab", Member { user: Some("u".into()), ..member("t", Role::Viewer) }, "x").is_err());
+
+        // Added to a workspace of auth.yaml, beside its own members.
+        a.add_member("research", member("approver", Role::Approver), "token:dev").unwrap();
+        assert!(a.resolve(&approver, "research").unwrap().can("approve"));
+        assert!(a.remove_member("research", &member("ci", Role::Viewer), "x").unwrap_err().contains("auth.yaml"));
+        assert!(a.delete_workspace("research").unwrap_err().contains("auth.yaml"));
+
+        // A restart reads them back.
+        let again = tokens(cfg());
+        again.use_store(store).unwrap();
+        assert_eq!(again.workspace_names(), ["default", "lab", "research"]);
+        assert_eq!(again.workspaces_of(&approver), ["default", "lab", "research"]);
+        assert_eq!(
+            again.people().iter().map(|(p, _)| p.name.as_str()).collect::<Vec<_>>(),
+            ["token:approver", "token:dev"]
+        );
+
+        again.remove_member("research", &member("approver", Role::Approver), "x").unwrap();
+        assert!(again.resolve(&approver, "research").unwrap().scopes.is_empty());
+        again.delete_workspace("lab").unwrap();
+        assert!(again.resolve(&approver, "lab").is_none());
     }
 
     #[tokio::test]

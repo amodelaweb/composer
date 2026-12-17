@@ -411,9 +411,22 @@ workspaces:
 Roles: `viewer` (search), `runner` (search, execute), `approver` (runner, plus approve).
 Membership is checked on every request, so a change applies at once.
 
+**Organization admins** (`admins:` in `auth.yaml`, by `user`, `group` or `token`) run the
+whole admin page and its **Workspaces** and **People** pages: they create workspaces and add
+or remove members there, on top of `auth.yaml` (whose own entries change only in the file),
+and see everyone who signed in, their roles and their personal sign-ins (never the values).
+
+```yaml
+admins:
+  - { group: infra-admin }
+```
+
 - **Connections** are shared by grant: `workspaces: [default, research]` in a plugin's
   `manifest.yaml` (absent means `default` only). A workspace sees and calls only the
   connections granted to it.
+- **Credentials** are shared by default. `credentials: personal` in a manifest makes each
+  member sign in with their own account (the admin page's **My sign-ins**); their key or
+  grant is used only for their calls and never falls back to a shared one.
 - **Scripts and triggers** go in `scripts/<workspace>/` and `triggers/<workspace>/`; files
   at the top belong to `default`. Webhooks are `/w/<workspace>/hooks/<name>`.
 - **Memory, proposals, events and the run log** are kept per workspace. Only the
