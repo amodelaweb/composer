@@ -515,6 +515,7 @@ const UI_PRELUDE: &str = r#"
 // Waiting happens on the host, off the JavaScript clock (see the bridge's `sleep`).
 const pause = (ms) => call("__composer", "sleep", { ms: Math.max(0, Number(ms) || 0) });
 globalThis.sleep = async (ms) => { await pause(ms); };
+globalThis.autonomy = Object.freeze({ request: (o) => call("__composer", "lease", o || {}) });
 let timers = 0;
 const cancelled = new Set();
 globalThis.setTimeout = (fn, ms, ...args) => {
