@@ -188,6 +188,7 @@
         <h2>Add a server</h2>
         <p class="muted">A URL (MCP over HTTP or SSE, or an API with an OpenAPI document) or a command such as <code>npx -y @scope/server</code>.</p>
         <div class="row"><input id="input" class="grow" placeholder="https://… or npx -y …" aria-label="URL or command"><button class="primary" id="detect">Detect</button></div>
+        <label class="field">Runs in image (optional)<input id="image" placeholder="e.g. node:24-bookworm-slim or ghcr.io/vendor/server:1.2; empty command runs its entrypoint"></label>
         <div class="err" id="add-err"></div>
         <div id="found" hidden style="display:flex;flex-direction:column;gap:10px">
           <div class="row"><span class="tag" id="found-kind"></span><span id="found-detail"></span></div>
@@ -751,7 +752,7 @@ $("env-add").onclick = () => envRow();
 $("detect").onclick = () => busy($("detect"), $("add-err"), async () => {
   $("found").hidden = true;
   const input = $("input").value.trim();
-  detected = await api("POST", "/detect", { input });
+  detected = await api("POST", "/detect", { input, image: $("image").value.trim() || undefined });
   if (detected.kind === "unknown") throw new Error(detected.detail);
   $("found").hidden = false;
   $("found-kind").textContent = detected.kind + (detected.auth !== "none" ? " · " + detected.auth : "");

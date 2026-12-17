@@ -33,19 +33,33 @@ pub fn for_config(config: &Config) -> anyhow::Result<Arc<dyn Driver>> {
 }
 
 /// What `input` (a URL or a command) is, asking each driver in turn.
-/// A command it starts to find out runs jailed, under the name `_probe`, in learn mode.
-pub async fn detect(input: &str) -> Detected {
-    let net = match crate::egress::net_for("_probe", None, None, None) {
-        Ok(net) => net,
-        Err(e) => {
-            return Detected {
-                kind: "unknown".into(),
-                detail: format!("cannot set up its network: {e}"),
-                ..Default::default()
-            };
-        }
+/// A command it starts to find out runs jailed, under the name `_probe`, in learn mode; with
+/// `image`, inside that image (an empty `input` runs its entrypoint).
+pub async fn detect(input: &str, image: Option<&str>) -> Detected {
+    let unknown = |detail: String| Detected { kind: "unknown".into(), detail, ..Default::default() };
+    let image = match image.map(str::trim).filter(|i| !i.is_empty()) {
+        Some(reference) => match crate::images::ensure(reference).await {
+            Ok(i) => Some(i),
+            Err(e) => return unknown(format!("{e:#}")),
+        },
+        None => None,
     };
-    composer_extensions::probe::detect(input, &all(), &net).await
+    let mut net = match crate::egress::net_for("_probe", None, None, None, image.as_ref()) {
+        Ok(net) => net,
+        Err(e) => return unknown(format!("cannot set up its network: {e}")),
+    };
+    let mut input = input.trim().to_string();
+    if let Some(i) = &image {
+        net.env.extend(i.env.iter().map(|(k, v)| (k.clone(), v.into())));
+        if input.is_empty() {
+            input = i.entrypoint.join(" ");
+        }
+    }
+    let mut found = composer_extensions::probe::detect(&input, &all(), &net).await;
+    if let (Some(i), Some(up)) = (&image, found.upstream.as_object_mut()) {
+        up.insert("image".into(), i.reference.clone().into());
+    }
+    found
 }
 
 #[cfg(test)]

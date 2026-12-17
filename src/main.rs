@@ -5,6 +5,7 @@ mod cron;
 mod dts;
 mod egress;
 mod events;
+mod images;
 mod import;
 mod issuer;
 mod judge;

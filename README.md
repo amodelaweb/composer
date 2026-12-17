@@ -299,6 +299,8 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_WORKSPACE` | `default` | the workspace CLI commands act in |
 | `COMPOSER_ADAPTER_<NAME>` | none | URL of a sign-in adapter, e.g. `COMPOSER_ADAPTER_RELAY=http://127.0.0.1:8791` (see [docs/adapters.md](docs/adapters.md)) |
 | `COMPOSER_HOMES` | `homes` | where each plugin gets its private home (its `files:`, its caches) |
+| `COMPOSER_IMAGES` | `images` | where the images servers run in are kept, flattened, one folder per digest |
+| `COMPOSER_CRANE` | `crane` | the `crane` binary that pulls them (the container image has it) |
 | `COMPOSER_PLUGIN_JAIL` | auto | jail for plugin processes: `gvisor`, `bwrap`, `seatbelt` or `off`; auto picks the strongest that works and refuses to start without one (unless `COMPOSER_UNSAFE_NO_SANDBOX=1`) |
 | `COMPOSER_NETWORK_DEFAULT` | `learn` | what a plugin without a `network:` list may reach: `learn` (public hosts, recorded) or `deny` |
 | `COMPOSER_JAIL_HIDE` | none | more paths plugin processes must not see, `:`-separated (the store's folder, the homes and `/secrets` are always hidden) |
@@ -451,6 +453,21 @@ Membership is checked on every request, so a change applies at once.
   suggested list and an *Allow only these* button. Private addresses (loopback, LAN,
   link-local, CGNAT) are refused unless a list names them. `COMPOSER_NETWORK_DEFAULT=deny`
   gives plugins without a list no network.
+- **Server images.** A server that needs a runtime the Composer's image does not ship
+  (a newer Node, another Python, a vendor's image) names it, and runs in it:
+
+  ```yaml
+  upstream:
+    image: node:24-bookworm-slim        # its runtime
+    command: npx
+    args: [-y, "@thebriangao/totem@2.0.0", start]
+  ```
+
+  Without `command`, the image's own entrypoint runs (`image: ghcr.io/vendor/server:1.2`).
+  The Composer pulls the image with `crane` once per digest into `COMPOSER_IMAGES`, and
+  gVisor runs the server on that root filesystem with the image's environment, behind the
+  same egress proxy and with the same home (gVisor only: other jails refuse it). The admin
+  page's *Add a server* takes the image too, and probes the command inside it.
 - **Pins.** A tool runs only if its definition matches `pins.json`; a changed definition
   is denied until it is pinned again (`composer pin` or the admin page).
 - **Risk and autonomy.** Every tool has a class (`read`, `write-soft`, `write-hard`).
