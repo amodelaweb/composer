@@ -171,7 +171,8 @@
 
     <!-- Clients -->
     <div class="page" data-view="clients" hidden>
-      <div class="head"><div><h1>Clients</h1><p class="lead">Who called in the last 7 days, and the apps registered to sign in. Revoking an app ends its tokens.</p></div></div>
+      <div class="head"><div><h1>Clients</h1><p class="lead">Who called in the last 7 days, the autonomy agents asked for, and the apps registered to sign in. Revoking an app ends its tokens.</p></div></div>
+      <section class="box scroll"><h2>Task leases</h2><table><thead><tr><th>Purpose</th><th>Covers</th><th>Status</th><th></th></tr></thead><tbody id="cl-leases"></tbody></table></section>
       <section class="box scroll"><h2>Active callers</h2><table><thead><tr><th>Caller</th><th>Runs</th><th>Success</th><th>p50</th></tr></thead><tbody id="cl-active"></tbody></table></section>
       <section class="box scroll"><h2>Registered apps</h2><table><thead><tr><th>App</th><th>Redirects to</th><th>Registered</th><th></th></tr></thead><tbody id="cl-apps"></tbody></table></section>
       <div class="err" id="cl-err"></div>
@@ -339,6 +340,7 @@ function followLink() {
     banner(`${again} needs you to sign in again.`, "Sign in to " + again, () => { $("banner").hidden = true; signInAgain(again); });
   }
   if (q.get("server")) { state.openServer = q.get("server"); location.hash = "#/servers"; }
+  if (q.get("lease")) location.hash = "#/clients";
 }
 function banner(text, button, onclick) {
   $("banner").hidden = false; $("banner-text").textContent = text;
@@ -424,6 +426,21 @@ async function loadClients() {
   const active = Object.entries(c.active || {}).sort((a, b) => b[1].count - a[1].count);
   $("cl-active").replaceChildren(...(active.length ? active.map(([n, a]) => h("tr", {}, h("td", { class: "name" }, h("span", { class: "dot" }), n),
     h("td", {}, String(a.count)), h("td", {}, Math.round(a.okRate * 100) + "%"), h("td", {}, ms(a.p50Ms)))) : [empty(4, "No runs in the last 7 days.")]));
+  const now = Date.now();
+  $("cl-leases").replaceChildren(...((c.leases || []).length ? c.leases.map((l) => {
+    const live = l.status === "active" && l.expires > now;
+    const status = l.status === "pending" ? "waiting for you" : live ? `active, ${Math.ceil((l.expires - now) / 60000)} min left` : l.status === "revoked" ? "revoked" : "ended";
+    const covers = l.scope.length ? l.scope.map((a) => a.server + ": " + ([...a.tools, ...(a.risk ? ["any " + a.risk] : [])].join(", ") || "every write")).join("; ") : "every write on every server";
+    const act = (verb, label, cls) => {
+      const b = h("button", { class: cls || "" }, label);
+      b.onclick = () => busy(b, $("cl-err"), async () => { await api("POST", `/leases/${encodeURIComponent(l.id)}/${verb}?workspace=${ws()}`); await loadClients(); });
+      return b;
+    };
+    const button = l.status === "pending" ? act("approve", `Allow for ${l.minutes} min`, "primary") : live ? act("revoke", "Revoke", "danger") : "";
+    return h("tr", { id: "lease-" + l.id }, h("td", {}, h("div", { class: "name" }, l.purpose), h("div", { class: "muted" }, `${l.client}, asked ${ago(l.at)}`)),
+      h("td", { style: "font-size:13px" }, covers), h("td", {}, h("span", { class: "tag " + (live ? "" : l.status === "pending" ? "rosa" : "gray") }, status)),
+      h("td", { style: "text-align:right" }, button));
+  }) : [empty(4, "No leases. Agents ask for one at the start of a long task (autonomy.request).")]));
   $("cl-apps").replaceChildren(...(c.registered.length ? c.registered.map((r) => {
     const revoke = h("button", { class: "danger" }, "Revoke");
     revoke.onclick = () => { if (confirm(`Revoke ${r.name}? Its tokens stop working and it must register again.`)) busy(revoke, $("cl-err"), async () => { await api("DELETE", "/clients/" + encodeURIComponent(r.id)); await loadClients(); }); };

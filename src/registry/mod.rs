@@ -645,12 +645,22 @@ enum Outcome {
     Pending(String),
 }
 
+/// What a human approved before a call was made.
+#[derive(Clone, Copy)]
+pub enum Pre<'a> {
+    None,
+    /// A lease the caller holds: the writes it covers run.
+    Lease(&'a crate::policy::leases::Lease),
+}
+
 #[derive(Default)]
 pub struct Registry {
     /// Changes at runtime when the admin page adds or removes a server; readers take a snapshot.
     entries: RwLock<Vec<Arc<Entry>>>,
     pub approvals: Approvals,
     pub grants: Grants,
+    /// Autonomy agents asked for at the start of a task (`autonomy.request`).
+    pub leases: crate::policy::leases::Leases,
     /// Custom tags people define per workspace.
     pub tags: crate::tags::Tags,
     /// Where the plugins added at runtime are kept; none in a git-only registry (CLI, tests).
@@ -663,6 +673,7 @@ impl Registry {
             entries: RwLock::new(entries.into_iter().map(Arc::new).collect()),
             approvals: Approvals::default(),
             grants: Grants::default(),
+            leases: Default::default(),
             tags: Default::default(),
             store: None,
         }
@@ -888,6 +899,7 @@ impl Registry {
     }
 
     /// The gate for agent calls: runs, becomes a proposal (returned as `{status: "pending"}`), or is refused.
+    #[cfg(test)]
     pub async fn call(
         &self,
         workspace: &str,
@@ -896,13 +908,39 @@ impl Registry {
         args: Value,
         ask: Option<Arc<AskFn>>,
     ) -> Result<Value, String> {
+        self.call_pre(workspace, ns, tool, args, ask, Pre::None).await
+    }
+
+    /// `call`, with what a human approved ahead of the call. A manifest's `deny`, and a tool
+    /// that is unpinned, changed or unclassified, still decide first.
+    pub async fn call_pre(
+        &self,
+        workspace: &str,
+        ns: &str,
+        tool: &str,
+        args: Value,
+        ask: Option<Arc<AskFn>>,
+        pre: Pre<'_>,
+    ) -> Result<Value, String> {
         let entry = self.by_namespace(workspace, ns).ok_or_else(|| format!("unknown namespace {ns}"))?;
         let key = format!("{ns}.{tool}");
         let risk = entry.risk_of(tool).to_string();
         // Reserved before the call, so overlapping writes cannot all pass the hourly cap.
         let reserved = (risk != "read").then(|| self.approvals.reserve_auto(&key));
         let recent = reserved.map_or(0, |(n, _)| n);
-        let rule = self.rule_for(workspace, &entry, tool, &risk);
+        let cap = match pre {
+            Pre::Lease(l) if l.covers(&entry.name, &entry.namespace, tool, &js_name(tool), &risk) => {
+                Some(l.max_per_hour)
+            }
+            _ => None,
+        };
+        let denied = entry.autonomy.get(tool).is_some_and(|r| r.mode() == policy::Mode::Deny);
+        let rule = match cap {
+            Some(cap) if !denied && risk != "read" => {
+                Some(Rule::Full { mode: policy::Mode::Auto, auto_when: BTreeMap::new(), max_per_hour: Some(cap) })
+            }
+            _ => self.rule_for(workspace, &entry, tool, &risk),
+        };
         let gate =
             |def: &Tool| policy::decide(&entry.name, def, &risk, entry.pin_of(def), rule.as_ref(), &args, recent);
         let outcome = entry.call(tool, args.clone(), ask, gate).await;

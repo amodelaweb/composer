@@ -76,6 +76,15 @@ struct Run {
 /// Writes a dry run planned, in order.
 type Planned = Arc<std::sync::Mutex<Vec<Value>>>;
 
+/// How one run goes beyond the defaults.
+#[derive(Clone, Default)]
+struct RunExtra {
+    /// A dry run: the writes it planned instead of making.
+    planned: Option<Planned>,
+    /// The lease its writes go under: `execute({lease})`, or the one `autonomy.request` got.
+    lease: Arc<std::sync::Mutex<Option<String>>>,
+}
+
 /// Runs paused on a question for a client that answers by retrying (protocol 2026-07-28).
 /// Keyed by a random id that only the asking client receives, as its `requestState`.
 #[derive(Default)]
@@ -262,7 +271,7 @@ impl Composer {
         state: Option<String>,
         responses: Option<rmcp::model::InputResponses>,
         view: bool,
-        dry: bool,
+        extra: RunExtra,
     ) -> CallToolResponse {
         let channel = channel(&ctx);
         if let Some(id) = state {
@@ -295,8 +304,8 @@ impl Composer {
             Ok(l) => l,
             Err(e) => return failed(e),
         };
-        let planned = dry.then(Planned::default);
-        let bridge = self.bridge(&workspace, ask, allowed, may_approve, client.clone(), limits, planned.clone());
+        let planned = extra.planned.clone();
+        let bridge = self.bridge(&workspace, ask, allowed, may_approve, client.clone(), limits, extra);
         let snippet = code.clone();
         let launcher = self.launcher.clone();
         let handle = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge));
@@ -323,7 +332,8 @@ impl Composer {
     pub async fn run_headless(&self, workspace: &str, name: &str, args: Value, who: &str) -> Result<Value, String> {
         let (code, allowed, timeout) = self.script_call(workspace, name, &args)?;
         let limits = self.limits.with_timeout(timeout).map_err(|e| format!("script {name}: {e}"))?;
-        let bridge = self.bridge(workspace, None, Some(allowed), false, Some(who.to_string()), limits, None);
+        let bridge =
+            self.bridge(workspace, None, Some(allowed), false, Some(who.to_string()), limits, RunExtra::default());
         let (launcher, snippet, started) = (self.launcher.clone(), code.clone(), Instant::now());
         let out = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge))
             .await
@@ -383,8 +393,10 @@ impl Composer {
         may_approve: bool,
         client: Option<String>,
         limits: runtime::Limits,
-        planned: Option<Planned>,
+        extra: RunExtra,
     ) -> runtime::Bridge {
+        let RunExtra { planned, lease } = extra;
+        let admin_url = self.admin_url.clone();
         let mut namespaces: Vec<(String, Vec<(String, String)>)> = self
             .registry
             .entries_in(workspace)
@@ -416,6 +428,14 @@ impl Composer {
             // The executor runs on a blocking thread, so it may block on the async call.
             call: Arc::new(move |ns, tool, args| {
                 // `sleep` and `setTimeout`: waits on this thread, within the run's allowance.
+                // `autonomy.request`: one approval up front for the writes of a whole task.
+                if ns == runtime::HOST_NS && tool == "lease" {
+                    let out = request_lease(&registry, &ws, client.as_deref(), call_ask.as_ref(), &args, &admin_url)?;
+                    if out["status"] == "active" {
+                        *lease.lock().expect("lease lock") = out["leaseId"].as_str().map(str::to_string);
+                    }
+                    return Ok(out);
+                }
                 if ns == runtime::HOST_NS {
                     let ms = args["ms"].as_u64().unwrap_or(0);
                     if tool != "sleep" || ms > limits.sleep * 1000 {
@@ -465,7 +485,10 @@ impl Composer {
                         model_usage = Some(usage);
                         return Ok(answer);
                     }
-                    let out = handle.block_on(registry.call(&ws, ns, tool, args.clone(), call_ask.clone()))?;
+                    let held = lease.lock().expect("lease lock").clone();
+                    let held = held.and_then(|id| registry.leases.usable(&ws, client.as_deref()?, &id));
+                    let pre = held.as_ref().map_or(registry::Pre::None, registry::Pre::Lease);
+                    let out = handle.block_on(registry.call_pre(&ws, ns, tool, args.clone(), call_ask.clone(), pre))?;
                     match (&call_ask, out.get("status").and_then(Value::as_str)) {
                         (Some(ask), Some("pending")) if host_approvals => {
                             let by = client.as_deref().unwrap_or("agent");
@@ -589,6 +612,62 @@ impl Composer {
             }
         }
     }
+}
+
+/// `autonomy.request({purpose, scope, minutes, maxPerHour})`: asks the human once, in the chat,
+/// to let this client's runs make the writes `scope` covers until the lease ends. Without a
+/// way to ask, the lease waits for approval on the admin page.
+fn request_lease(
+    registry: &Registry,
+    ws: &str,
+    client: Option<&str>,
+    ask: Option<&Arc<AskFn>>,
+    args: &Value,
+    admin_url: &str,
+) -> Result<Value, String> {
+    use crate::policy::leases;
+    let who = client.ok_or("sign in to ask for a lease")?;
+    let scope = leases::parse_scope(args.get("scope").unwrap_or(&json!("all")))?;
+    let max = args["maxPerHour"].as_u64().map(|n| n as usize);
+    let purpose = args["purpose"].as_str().unwrap_or_default();
+    let l = registry.leases.request(ws, who, purpose, scope, args["minutes"].as_u64(), max)?;
+    let Some(ask) = ask else {
+        let link = reqwest::Url::parse_with_params(admin_url, [("lease", l.id.as_str())])
+            .map_or_else(|_| admin_url.to_string(), |u| format!("{u}#/clients"));
+        return Ok(json!({
+            "status": "pending", "leaseId": l.id, "approve": link,
+            "next": "This chat cannot ask the human: send them the link; once approved, pass lease to execute."
+        }));
+    };
+    let allow = format!("Allow for {} min", l.minutes);
+    let question = Question {
+        message: format!(
+            "Let {who} work without asking for {} minutes?\n\nFor: {}\nCovers: {}\nStill refused: tools a server's settings deny, and unpinned or unclassified tools.",
+            l.minutes,
+            l.purpose,
+            l.describe()
+        ),
+        schema: json!({
+            "type": "object",
+            "properties": {"decision": {
+                "type": "string", "title": "Allow this task to run without asking?",
+                "description": l.describe(), "enum": [allow, "No"], "default": allow,
+            }},
+            "required": ["decision"]
+        }),
+    };
+    let answer = ask(question);
+    let yes = answer.action == "accept"
+        && answer.content.as_ref().and_then(|c| c["decision"].as_str()) == Some(allow.as_str());
+    if !yes {
+        registry.leases.revoke(ws, &l.id)?;
+        return Err("the human declined the lease; writes will ask one by one".into());
+    }
+    let l = registry.leases.approve(ws, &l.id, who)?;
+    Ok(json!({
+        "status": "active", "leaseId": l.id, "expires": l.expires, "covers": l.describe(),
+        "next": "This run uses it already; pass lease to later execute calls.",
+    }))
 }
 
 /// In a dry run, the write `ns.tool(args)` would make, checked as far as it can be without
@@ -962,6 +1041,8 @@ pub struct ExecuteArgs {
     /// checked and returns `{dryRun: true, planned}`, and the run lists them under `planned`.
     #[serde(rename = "dryRun", default)]
     pub dry_run: bool,
+    /// A lease from `autonomy.request`: the writes it covers run without asking.
+    pub lease: Option<String>,
 }
 
 /// A script to save in the caller's workspace.
@@ -1241,7 +1322,8 @@ impl ServerHandler for Composer {
         Ok(match self.script_call(&workspace(&ctx), &name, &args) {
             Ok((code, allowed, timeout)) => {
                 let (state, responses) = (request.request_state, request.input_responses);
-                self.run_code(ctx, code, Some((name, allowed)), timeout, state, responses, false, false).await
+                self.run_code(ctx, code, Some((name, allowed)), timeout, state, responses, false, RunExtra::default())
+                    .await
             }
             Err(e) => failed(e),
         })
@@ -1412,7 +1494,7 @@ impl Composer {
 
     #[tool(
         meta = ui_meta(false),
-        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything (put // @ts-nocheck in the code to skip that). Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`, and `verify({write, read})`, which makes a write, reads it back and returns {changed, ids, readBack, verified}: report a write as done only when verified is true. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. To test without changing anything, pass `dryRun: true`: reads run, writes are checked and only planned (they return {dryRun, planned}). Returns {result, error, logs} (and `planned` in a dry run)."
+        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything (put // @ts-nocheck in the code to skip that). Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`, and `verify({write, read})`, which makes a write, reads it back and returns {changed, ids, readBack, verified}: report a write as done only when verified is true. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. For a long task with many writes, ask once up front: `await autonomy.request({purpose, scope, minutes})` (the human approves it in the chat), then pass `lease: leaseId` to later execute calls so the writes it covers run without asking. To test without changing anything, pass `dryRun: true`: reads run, writes are checked and only planned (they return {dryRun, planned}). Returns {result, error, logs} (and `planned` in a dry run)."
     )]
     async fn execute(
         &self,
@@ -1564,7 +1646,7 @@ impl Composer {
     async fn execute_as(
         &self,
         ctx: RequestContext<RoleServer>,
-        ExecuteArgs { code, script, args, timeout, dry_run }: ExecuteArgs,
+        ExecuteArgs { code, script, args, timeout, dry_run, lease }: ExecuteArgs,
         state: Option<String>,
         responses: Option<rmcp::model::InputResponses>,
         view: bool,
@@ -1589,7 +1671,17 @@ impl Composer {
             _ if state.is_some() => (String::new(), None, None),
             _ => return failed("give either `code` or `script`".into()),
         };
-        self.run_code(ctx, code, script, timeout, state, responses, view, dry_run).await
+        // A lease must be live and the caller's: a stale one is an error, not a silent ask.
+        if let Some(id) = &lease {
+            let who = principal(&ctx).map(|p| p.name).unwrap_or_default();
+            if self.registry.leases.usable(&workspace(&ctx), &who, id).is_none() {
+                return failed(format!(
+                    "lease {id} is not active for you (pending, expired or revoked); ask again with autonomy.request"
+                ));
+            }
+        }
+        let extra = RunExtra { planned: dry_run.then(Planned::default), lease: Arc::new(std::sync::Mutex::new(lease)) };
+        self.run_code(ctx, code, script, timeout, state, responses, view, extra).await
     }
 }
 
@@ -1719,9 +1811,17 @@ mod wire {
             request: ElicitRequestParams,
             _: RequestContext<RoleClient>,
         ) -> Result<ElicitResult, ErrorData> {
+            let schema = serde_json::to_value(&request).unwrap()["requestedSchema"].clone();
             let ElicitRequestParams::FormElicitationParams { message, .. } = request else { unreachable!() };
             self.asked.lock().unwrap().push(message.lines().next().unwrap_or("").to_string());
-            let content = if message.starts_with("Run ") { json!({"decision": "Yes"}) } else { json!({"choice": "b"}) };
+            let content = if message.starts_with("Run ") {
+                json!({"decision": "Yes"})
+            } else if message.starts_with("Let ") {
+                // A lease: what the prompt offers first.
+                json!({"decision": schema["properties"]["decision"]["default"]})
+            } else {
+                json!({"choice": "b"})
+            };
             let mut r = ElicitResult::new(ElicitationAction::Accept);
             r.content = Some(content);
             Ok(r)
@@ -2143,6 +2243,54 @@ mod wire {
         // Planned writes are still checked.
         let (bad, _) = dry(r#"/* @ts-nocheck */ async () => notes.add_note({})"#).await;
         assert!(bad["error"].as_str().unwrap().contains("text"), "{bad}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lease_asked_once_lets_the_task_write_without_asking() {
+        let url = server().await;
+        let (human, asked) = connect_with(url.clone(), ProtocolVersion::LATEST, false, true).await;
+        let (quiet, _) = connect_with(url, ProtocolVersion::LATEST, false, false).await;
+        let out = execute(
+            &human,
+            r#"async () => {
+                const lease = await autonomy.request({ purpose: "File my notes", scope: [{ server: "notes", tools: ["add_note"] }], minutes: 30 });
+                const note = await notes.add_note({ text: "a" });
+                return { lease, note };
+            }"#,
+        )
+        .await;
+        let lease = &out["result"]["lease"];
+        assert_eq!(
+            (lease["status"].clone(), out["result"]["note"].clone()),
+            (json!("active"), json!({"added": "a"})),
+            "{out}"
+        );
+        let asked = asked.lock().unwrap().clone();
+        assert!(
+            asked[0].starts_with("Let ") && asked.len() == 1,
+            "asked once, for the lease, not for the write: {asked:?}"
+        );
+
+        // Later runs that name it write without asking; others still wait.
+        let id = lease["leaseId"].as_str().unwrap();
+        let with = |code: &'static str, lease: &str| {
+            let quiet = &quiet;
+            let args = json!({"code": code, "lease": lease});
+            async move {
+                let req = CallToolRequestParams::new("execute").with_arguments(args.as_object().unwrap().clone());
+                quiet.call_tool(req).await.unwrap().structured_content.unwrap()
+            }
+        };
+        let add = r#"async () => notes.add_note({ text: "b" })"#;
+        assert_eq!(with(add, id).await["result"], json!({"added": "b"}));
+        assert_eq!(execute(&quiet, add).await["result"]["status"], "pending", "no lease, so it asks");
+        let stale = with(add, "lnope").await;
+        assert!(stale["error"].as_str().unwrap().contains("not active"), "{stale}");
+
+        // A client that cannot ask gets a link to approve it on the admin page instead.
+        let pending = execute(&quiet, r#"async () => autonomy.request({ purpose: "Later", scope: "all" })"#).await;
+        assert_eq!(pending["result"]["status"], "pending", "{pending}");
+        assert!(pending["result"]["approve"].as_str().unwrap().contains("lease="), "{pending}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

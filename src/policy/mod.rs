@@ -2,6 +2,7 @@
 
 pub mod approvals;
 pub mod grants;
+pub mod leases;
 
 use std::collections::BTreeMap;
 

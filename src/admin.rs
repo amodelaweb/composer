@@ -13,7 +13,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, RawQuery, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
@@ -176,6 +176,8 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/events", get(events))
         .route("/admin/api/clients", get(clients))
         .route("/admin/api/clients/{id}", axum::routing::delete(revoke_client))
+        .route("/admin/api/leases/{id}/approve", post(approve_lease))
+        .route("/admin/api/leases/{id}/revoke", post(revoke_lease))
         .route("/admin/api/servers/{name}/network", put(server_network))
         .route("/admin/api/network", get(network))
         .route("/admin/api/logout", post(logout))
@@ -1112,7 +1114,27 @@ async fn clients(State(a): Adm, Query(p): Query<Period>) -> Reply {
     let ws = p.workspace()?;
     let active = run_log(&a)?.stats(p.days.unwrap_or(7).clamp(1, 90), Some(&ws))["clients"].clone();
     let store = a.registry.store().map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
-    Ok(Json(json!({"workspace": ws, "active": active, "registered": crate::issuer::registered(store.as_ref())})))
+    let leases = a.registry.leases.list(&ws);
+    Ok(Json(json!({
+        "workspace": ws, "active": active, "registered": crate::issuer::registered(store.as_ref()), "leases": leases,
+    })))
+}
+
+/// Approves a lease an agent asked for from a chat that could not ask the human.
+async fn approve_lease(
+    State(a): Adm,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Query(q): Query<InWorkspace>,
+) -> Reply {
+    let lease = a.registry.leases.approve(&q.name()?, &id, &p.name).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    Ok(Json(json!(lease)))
+}
+
+/// Ends a lease now.
+async fn revoke_lease(State(a): Adm, Path(id): Path<String>, Query(q): Query<InWorkspace>) -> Reply {
+    let lease = a.registry.leases.revoke(&q.name()?, &id).map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!(lease)))
 }
 
 /// Forgets a registered app and ends its tokens.
@@ -1475,6 +1497,18 @@ mod tests {
             call(Method::DELETE, format!("{base}/admin/api/clients/cmpc_1"), None).await.0,
             StatusCode::NOT_FOUND
         );
+        // A lease asked for from a chat that could not prompt: approved here, then revoked.
+        let lease = admin.registry.leases.request("default", "token:dev", "Tidy notes", vec![], Some(5), None).unwrap();
+        let (_, cl) = call(Method::GET, format!("{base}/admin/api/clients"), None).await;
+        assert_eq!(cl["leases"][0]["status"], "pending", "{cl}");
+        let approve = format!("{base}/admin/api/leases/{}/approve", lease.id);
+        let (status, l) = call(Method::POST, approve.clone(), None).await;
+        assert_eq!((status, l["status"].clone()), (StatusCode::OK, json!("active")), "{l}");
+        assert!(admin.registry.leases.usable("default", "token:dev", &lease.id).is_some());
+        assert_eq!(call(Method::POST, approve, None).await.0, StatusCode::CONFLICT, "approved once");
+        let revoke = format!("{base}/admin/api/leases/{}/revoke", lease.id);
+        assert_eq!(call(Method::POST, revoke, None).await.0, StatusCode::OK);
+        assert!(admin.registry.leases.usable("default", "token:dev", &lease.id).is_none());
         let (_, ev) = call(Method::GET, format!("{base}/admin/api/events"), None).await;
         assert_eq!(ev["types"], json!([]));
 

@@ -37,6 +37,10 @@ declare const events: {
 };
 /** Waits `ms` milliseconds (at most 60 s at a time, 120 s per run), e.g. for a message to arrive. `setTimeout` works too. */
 declare function sleep(ms: number): Promise<void>;
+/** Asks the human once, in the chat, to let this task's writes run without asking (until `minutes`, default 120, max 1440, are up). `scope` is "all" or which servers, tools or risk classes. Pass the leaseId to later execute calls (`lease`); this run uses it already. A server's deny, and unpinned or unclassified tools, still refuse. */
+declare const autonomy: {
+  request(args: { purpose: string; scope?: "all" | { server: string; tools?: string[]; risk?: "write-soft" | "write-hard" }[]; minutes?: number; maxPerHour?: number }): Promise<{ status: "active" | "pending"; leaseId: string; expires?: number; covers?: string; approve?: string; next: string }>;
+};
 declare function setTimeout(fn: (...args: any[]) => void, ms?: number, ...args: any[]): number;
 declare function clearTimeout(id?: number): void;
 /** An instant: an ISO string with Z or an offset, epoch milliseconds, or a Date. */
