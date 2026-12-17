@@ -1304,7 +1304,7 @@ impl Composer {
     }
 
     #[tool(
-        description = "Save a script in this workspace, so later runs send only its name: `execute({script: name, args})`, or a routine runs it by name. It is typed: `params` or `input` say what it takes, `output` what it returns, so other scripts and agents can build on it (`scripts.<name>(args)` is typed and checked both ways). Checked like `composer lint` before it is saved: it must compile and typecheck, and it may call only the upstreams in `uses` (read from the code when you leave it out). Replacing an existing one needs `replace: true`. Returns {saved, uses, problems}."
+        description = "Save a script in this workspace, so later runs send only its name: `execute({script: name, args})`, or a routine runs it by name. It is typed: `params` or `input` say what it takes, `output` what it returns, so other scripts and agents can build on it (`scripts.<name>(args)` is typed and checked both ways). A script that calls write tools must return proof: an `output` with `verified: boolean` (build it with verify()). Checked like `composer lint` before it is saved: it must compile and typecheck, and it may call only the upstreams in `uses` (read from the code when you leave it out). Replacing an existing one needs `replace: true`. Returns {saved, uses, problems}."
     )]
     async fn save_script(
         &self,
@@ -1412,7 +1412,7 @@ impl Composer {
 
     #[tool(
         meta = ui_meta(false),
-        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything (put // @ts-nocheck in the code to skip that). Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. To test without changing anything, pass `dryRun: true`: reads run, writes are checked and only planned (they return {dryRun, planned}). Returns {result, error, logs} (and `planned` in a dry run)."
+        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything (put // @ts-nocheck in the code to skip that). Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`, and `verify({write, read})`, which makes a write, reads it back and returns {changed, ids, readBack, verified}: report a write as done only when verified is true. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. To test without changing anything, pass `dryRun: true`: reads run, writes are checked and only planned (they return {dryRun, planned}). Returns {result, error, logs} (and `planned` in a dry run)."
     )]
     async fn execute(
         &self,
@@ -2256,9 +2256,17 @@ mod wire {
                     .unwrap()
             }
         };
-        let code = "async ({ text }) => (await notes.add_note({ text })).added";
+        let unproven = "async ({ text }) => (await notes.add_note({ text })).added";
+        let refused = save(
+            json!({"name": "jot", "description": "Adds a note.", "code": unproven, "params": {"text": {}}, "output": {"type": "string"}}),
+        )
+        .await;
+        assert!(refused["problems"][0].as_str().unwrap().contains("no `verified: boolean`"), "{refused}");
+        // With proof: the write, then what reading it back found.
+        let code = "async ({ text }) => verify({ write: () => notes.add_note({ text }), read: (c) => c.added })";
+        let proof = json!({"type": "object", "properties": {"verified": {"type": "boolean"}, "readBack": {"type": "string"}}, "required": ["verified"]});
         let saved =
-            save(json!({"name": "jot", "description": "Adds a note.", "code": code, "params": {"text": {}}, "output": {"type": "string"}})).await;
+            save(json!({"name": "jot", "description": "Adds a note.", "code": code, "params": {"text": {}}, "output": proof})).await;
         assert_eq!(saved["saved"], true, "{saved}");
         assert_eq!(saved["uses"], json!({"notes": {"tools": ["add_note"]}}), "read from the code");
 
@@ -2272,7 +2280,11 @@ mod wire {
             .unwrap()
             .structured_content
             .unwrap();
-        assert_eq!(res["result"], "hi", "{res}");
+        assert_eq!(
+            (res["result"]["verified"].clone(), res["result"]["readBack"].clone()),
+            (json!(true), json!("hi")),
+            "{res}"
+        );
 
         // No silent overwrite; a script that calls what it does not declare is refused and the
         // saved one stays.

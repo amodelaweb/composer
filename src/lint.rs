@@ -160,6 +160,7 @@ fn check(s: &Script, all: &[Script], registry: &Registry, ws: &str) -> Vec<Probl
         }
     }
     // Writes inside a script still go through the gate; say so up front.
+    let mut writes = Vec::new();
     for (ns, method) in &called {
         let Some(e) = entries.iter().find(|e| &e.namespace == ns) else { continue };
         let Some(raw) = e.snapshot().ok().and_then(|t| t.into_iter().find(|t| js_name(&t.name) == *method)) else {
@@ -168,7 +169,17 @@ fn check(s: &Script, all: &[Script], registry: &Registry, ws: &str) -> Vec<Probl
         let risk = e.risk_of(&raw.name);
         if risk != "read" && risk != "unclassified" {
             out.push(warning(format!("{ns}.{method} is {risk}: runs of this script may wait for approval")));
+            writes.push(format!("{ns}.{method}"));
         }
+    }
+    // A script that writes proves it: callers trust `verified`, read back, not the write's echo.
+    let proves = s.output.as_ref().and_then(|o| o.pointer("/properties/verified/type")) == Some(&"boolean".into());
+    if !writes.is_empty() && !proves {
+        out.push(error(format!(
+            "writes ({}) but its output has no `verified: boolean`: read back what changed with \
+             verify({{ write, read }}) and return what it gives",
+            writes.join(", ")
+        )));
     }
     out
 }
