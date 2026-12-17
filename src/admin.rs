@@ -45,6 +45,9 @@ pub struct Admin {
     signins: crate::signin::Sessions,
     /// Saved scripts, per workspace.
     scripts: Option<crate::scripts::Library>,
+    /// What ran and what was emitted, for the Activity screens.
+    run_log: Option<Arc<crate::telemetry::RunLog>>,
+    bus: Option<Arc<crate::events::Bus>>,
 }
 
 /// A sign-in between the authorize redirect and the callback.
@@ -80,7 +83,16 @@ impl Admin {
             sessions: Mutex::default(),
             signins: Default::default(),
             scripts: None,
+            run_log: None,
+            bus: None,
         }
+    }
+
+    /// Lets the page show runs, metrics and events.
+    pub fn with_activity(mut self, run_log: Arc<crate::telemetry::RunLog>, bus: Arc<crate::events::Bus>) -> Self {
+        self.run_log = Some(run_log);
+        self.bus = Some(bus);
+        self
     }
 
     /// Lets the page list and retag saved scripts.
@@ -156,6 +168,14 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/servers/{name}/tags", put(server_tags).delete(reset_server_tags))
         .route("/admin/api/scripts", get(list_scripts))
         .route("/admin/api/scripts/{name}/tags", put(script_tags))
+        .route("/admin/api/scripts/{name}/description", put(script_description))
+        .route("/admin/api/overview", get(overview))
+        .route("/admin/api/executions", get(executions))
+        .route("/admin/api/pipelines", get(pipelines))
+        .route("/admin/api/pipelines/{name}/run", post(run_pipeline))
+        .route("/admin/api/events", get(events))
+        .route("/admin/api/clients", get(clients))
+        .route("/admin/api/clients/{id}", axum::routing::delete(revoke_client))
         .route("/admin/api/servers/{name}/network", put(server_network))
         .route("/admin/api/logout", post(logout))
         .layer(middleware::from_fn_with_state(admin.clone(), guard))
@@ -306,7 +326,19 @@ fn summary(e: &Entry) -> Value {
     let tools = e.snapshot();
     let list = tools.as_deref().unwrap_or_default();
     let count = |pin: policy::Pin| list.iter().filter(|t| e.pin_of(t) == pin).count();
+    let mut risk_mix = BTreeMap::<&str, usize>::new();
+    for t in list {
+        *risk_mix.entry(e.risk_of(&t.name)).or_default() += 1;
+    }
+    let network = match crate::egress::Policy::of(e.network()) {
+        crate::egress::Policy::Learn => "learn",
+        crate::egress::Policy::Allow(l) if l.is_empty() => "none",
+        crate::egress::Policy::Allow(_) => "list",
+    };
     json!({
+        // Tools per risk class, and how far its network is confined.
+        "riskMix": risk_mix,
+        "networkMode": network,
         "name": e.name,
         "namespace": e.namespace,
         "kind": e.kind(),
@@ -917,6 +949,7 @@ async fn list_scripts(State(a): Adm, Query(q): Query<InWorkspace>) -> Reply {
                 "inGit": shelf.in_git(&s.name),
                 "uses": s.uses.keys().collect::<Vec<_>>(),
                 "timeout": s.timeout,
+                "code": s.code,
             })
         })
         .collect();
@@ -949,6 +982,130 @@ async fn delete_secret(State(a): Adm, Path(name): Path<String>) -> Reply {
     match a.secrets.delete(&name) {
         Ok(true) => Ok(Json(json!({"deleted": name}))),
         Ok(false) => Err(fail(StatusCode::NOT_FOUND, format!("no secret {name}"))),
+        Err(e) => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+}
+
+#[derive(Deserialize)]
+struct ScriptDescription {
+    description: String,
+}
+
+/// A saved script's description, which agents search by. Scripts in git change in git.
+async fn script_description(
+    State(a): Adm,
+    Path(name): Path<String>,
+    Query(q): Query<InWorkspace>,
+    Json(d): Json<ScriptDescription>,
+) -> Reply {
+    let ws = q.name()?;
+    let shelf =
+        a.scripts.as_ref().ok_or_else(|| fail(StatusCode::NOT_FOUND, "this server keeps no scripts"))?.shelf(&ws);
+    if shelf.in_git(&name) {
+        return Err(fail(StatusCode::CONFLICT, format!("{name} is kept in git: change its description there")));
+    }
+    let mut saved = shelf
+        .saved(&name)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no script {name} in {ws}")))?;
+    saved["description"] = json!(d.description.trim());
+    shelf.put(&name, Some(saved), "admin").map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    list_scripts(State(a), Query(q)).await
+}
+
+#[derive(Deserialize)]
+struct Period {
+    workspace: Option<String>,
+    days: Option<u32>,
+    limit: Option<usize>,
+}
+
+impl Period {
+    fn workspace(&self) -> Result<String, (StatusCode, Json<Value>)> {
+        InWorkspace { workspace: self.workspace.clone() }.name()
+    }
+}
+
+fn run_log(a: &Admin) -> Result<&Arc<crate::telemetry::RunLog>, (StatusCode, Json<Value>)> {
+    a.run_log.as_ref().ok_or_else(|| fail(StatusCode::NOT_FOUND, "this server keeps no run log"))
+}
+
+/// Totals for the period, runs per hour over the last day, and what waits on a human.
+async fn overview(State(a): Adm, Query(p): Query<Period>) -> Reply {
+    let ws = p.workspace()?;
+    let log = run_log(&a)?;
+    let stats = log.stats(p.days.unwrap_or(1).clamp(1, 90), Some(&ws));
+    let entries = a.registry.entries_in(&ws);
+    let scripts = a.scripts.as_ref().map(|l| l.shelf(&ws).load().0).unwrap_or_default();
+    Ok(Json(json!({
+        "workspace": ws,
+        "stats": stats,
+        "hourly": log.hourly(24, Some(&ws)),
+        "pending": a.registry.approvals.list(&ws, Some("pending")).len(),
+        "learning": entries.iter().filter(|e| matches!(crate::egress::Policy::of(e.network()), crate::egress::Policy::Learn)).count(),
+        "signIn": entries.iter().filter(|e| e.sign_in.load(std::sync::atomic::Ordering::Relaxed) || !e.missing_secrets().is_empty()).count(),
+        "untypedScripts": scripts.iter().filter(|s| s.output.is_none()).count(),
+        "servers": entries.len(),
+    })))
+}
+
+/// The latest runs, newest first, with the upstream calls each made.
+async fn executions(State(a): Adm, Query(p): Query<Period>) -> Reply {
+    let ws = p.workspace()?;
+    let runs = run_log(&a)?.recent(p.limit.unwrap_or(100).clamp(1, 500), Some(&ws));
+    Ok(Json(json!({"workspace": ws, "runs": runs})))
+}
+
+/// Triggers of the workspace: schedule, script, what they emit and how their runs went.
+async fn pipelines(Query(p): Query<Period>) -> Reply {
+    let ws = p.workspace()?;
+    let t = crate::triggers::active()
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "pipelines are not running on this server"))?;
+    Ok(Json(t.summary(&ws)))
+}
+
+async fn run_pipeline(Path(name): Path<String>, Query(p): Query<Period>) -> Reply {
+    let ws = p.workspace()?;
+    let t = crate::triggers::active()
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "pipelines are not running on this server"))?;
+    let result = t.fire(&crate::auth::scoped(&ws, &name), None).await.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"ran": name, "result": result})))
+}
+
+/// Event types agents can wait for, each with its latest occurrences.
+async fn events(State(a): Adm, Query(p): Query<Period>) -> Reply {
+    let ws = p.workspace()?;
+    let bus = a.bus.as_ref().ok_or_else(|| fail(StatusCode::NOT_FOUND, "this server has no events"))?;
+    let types: Vec<Value> = bus
+        .list(&ws)
+        .into_iter()
+        .map(|mut t| {
+            let key = crate::auth::scoped(&ws, t["name"].as_str().unwrap_or_default());
+            let head = bus.head(&key).unwrap_or(0);
+            let from = head.saturating_sub(5).to_string();
+            let latest = bus.read(&key, Some(&from), Some(5), None).map(|r| r.0).unwrap_or_default();
+            t["count"] = json!(head);
+            t["latest"] = json!(latest.iter().rev().map(|o| o.wire(false)).collect::<Vec<_>>());
+            t
+        })
+        .collect();
+    Ok(Json(json!({"workspace": ws, "types": types})))
+}
+
+/// Callers active in the period (from the run log) and the apps registered to sign in.
+async fn clients(State(a): Adm, Query(p): Query<Period>) -> Reply {
+    let ws = p.workspace()?;
+    let active = run_log(&a)?.stats(p.days.unwrap_or(7).clamp(1, 90), Some(&ws))["clients"].clone();
+    let store = a.registry.store().map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({"workspace": ws, "active": active, "registered": crate::issuer::registered(store.as_ref())})))
+}
+
+/// Forgets a registered app and ends its tokens.
+async fn revoke_client(State(a): Adm, Path(id): Path<String>) -> Reply {
+    let store = a.registry.store().map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    match crate::issuer::revoke(store.as_ref(), &id) {
+        Ok(true) => Ok(Json(json!({"revoked": id}))),
+        Ok(false) => Err(fail(StatusCode::NOT_FOUND, format!("no client {id}"))),
         Err(e) => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
 }
@@ -1031,7 +1188,12 @@ mod tests {
         let auth = Arc::new(Auth::from_config(AuthConfig::default(), None, Some(APPROVER.into())).unwrap());
         let registry = stored_registry();
         let library = crate::scripts::Library::new(dir.join("scripts"), registry.store().unwrap().clone());
-        let admin = Arc::new(Admin::new(registry, shared_secrets(), auth).with_scripts(library));
+        let store = registry.store().unwrap().clone();
+        let activity =
+            (Arc::new(crate::telemetry::RunLog::new(store.clone())), Arc::new(crate::events::Bus::new(store)));
+        let admin = Arc::new(
+            Admin::new(registry, shared_secrets(), auth).with_scripts(library).with_activity(activity.0, activity.1),
+        );
         let base = serve(api(admin.clone()).merge(public(admin.clone()))).await;
         (admin, base, dir)
     }
@@ -1221,6 +1383,83 @@ mod tests {
         assert_eq!(server["network"]["mode"], "learn");
         assert!(admin.registry.stored("notes").unwrap().unwrap().manifest["upstream"].get("network").is_none());
 
+        // Activity: runs show in the overview and the executions; apps can be revoked.
+        let log = admin.run_log.clone().unwrap();
+        log.record(
+            "default",
+            "async () => 1",
+            Some("recent"),
+            Some("tester"),
+            std::time::Duration::from_millis(12),
+            true,
+            2,
+            0,
+            &["notes.listNotes".into()],
+        );
+        log.record(
+            "default",
+            "async () => x",
+            None,
+            Some("tester"),
+            std::time::Duration::from_millis(30),
+            false,
+            0,
+            0,
+            &[],
+        );
+        log.record(
+            "research",
+            "async () => 2",
+            None,
+            Some("other"),
+            std::time::Duration::from_millis(5),
+            true,
+            1,
+            0,
+            &[],
+        );
+        let (status, o) = call(Method::GET, format!("{base}/admin/api/overview"), None).await;
+        assert_eq!(status, StatusCode::OK, "{o}");
+        assert_eq!(o["stats"]["runs"]["count"], 2, "this workspace only: {o}");
+        let hourly = o["hourly"].as_array().unwrap();
+        assert_eq!(hourly.len(), 24);
+        assert_eq!(
+            (hourly[23]["ok"].clone(), hourly[23]["failed"].clone()),
+            (json!(1), json!(1)),
+            "the current hour is last"
+        );
+        let (_, ex) = call(Method::GET, format!("{base}/admin/api/executions"), None).await;
+        let runs = ex["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!((runs[0]["ok"].clone(), runs[1]["script"].clone()), (json!(false), json!("recent")), "newest first");
+        assert_eq!(runs[1]["calls"], json!(["notes.listNotes"]));
+        let (_, cl) = call(Method::GET, format!("{base}/admin/api/clients"), None).await;
+        assert_eq!(cl["active"]["tester"]["count"], 2, "{cl}");
+        let store = admin.registry.store().unwrap();
+        let item = |key: &str, value: Value| crate::memory::Item {
+            ns: "_oauth".into(),
+            key: key.into(),
+            value,
+            by: "test".into(),
+            updated_at: 1,
+        };
+        store
+            .put(&item("client:cmpc_1", json!({"name": "Claude Code", "redirect_uris": ["http://localhost/cb"]})))
+            .unwrap();
+        store.put(&item("refresh:abc", json!({"client": "cmpc_1", "exp": u64::MAX}))).unwrap();
+        store.put(&item("refresh:def", json!({"client": "cmpc_2", "exp": u64::MAX}))).unwrap();
+        let (_, cl) = call(Method::GET, format!("{base}/admin/api/clients"), None).await;
+        assert_eq!(cl["registered"][0]["name"], "Claude Code");
+        assert_eq!(call(Method::DELETE, format!("{base}/admin/api/clients/cmpc_1"), None).await.0, StatusCode::OK);
+        assert!(store.get("_oauth", "refresh:abc").unwrap().is_none(), "its tokens end with it");
+        assert!(store.get("_oauth", "refresh:def").unwrap().is_some(), "other apps' tokens stay");
+        assert_eq!(
+            call(Method::DELETE, format!("{base}/admin/api/clients/cmpc_1"), None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (_, ev) = call(Method::GET, format!("{base}/admin/api/events"), None).await;
+        assert_eq!(ev["types"], json!([]));
+
         // Scripts: listed with their typed signature; retagged here and reset.
         let shelf = admin.scripts.as_ref().unwrap().shelf("default");
         let script = json!({
@@ -1243,6 +1482,15 @@ mod tests {
         let (_, listed) =
             call(Method::PUT, format!("{base}/admin/api/scripts/recent/tags"), Some(json!({"tags": null}))).await;
         assert_eq!(listed["scripts"][0]["tags"], json!(["notes-app"]));
+        let (status, listed) = call(
+            Method::PUT,
+            format!("{base}/admin/api/scripts/recent/description"),
+            Some(json!({"description": "  Recent notes, newest first. "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed["scripts"][0]["description"], "Recent notes, newest first.");
+        assert_eq!(listed["scripts"][0]["code"], "async ({ n }) => []", "the page shows the code");
         let (status, _) =
             call(Method::PUT, format!("{base}/admin/api/scripts/nope/tags"), Some(json!({"tags": []}))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
