@@ -113,7 +113,7 @@ async fn main() -> anyhow::Result<()> {
             };
             let log = telemetry::RunLog::new(open_store()?);
             let ws = std::env::var("COMPOSER_WORKSPACE").ok();
-            println!("{}", serde_json::to_string_pretty(&log.stats(days, ws.as_deref()))?);
+            println!("{}", serde_json::to_string_pretty(&log.stats(days, ws.as_deref(), None))?);
             Ok(())
         }
         Some("scripts") => manage_scripts(&plugins, &args[1..]),

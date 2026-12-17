@@ -1529,11 +1529,13 @@ impl Composer {
         ctx: RequestContext<RoleServer>,
         Parameters(SearchArgs { query }): Parameters<SearchArgs>,
     ) -> String {
-        if let Err(e) = require(&ctx, "search") {
-            return json!({"data": null, "errors": [{"message": e}]}).to_string();
-        }
+        let who = match require(&ctx, "search") {
+            Ok(p) => p,
+            Err(e) => return json!({"data": null, "errors": [{"message": e}]}).to_string(),
+        };
         // GraphQL response: {data, errors?}. Errors are returned to the agent, not raised.
-        let request = catalog::scoped(query, &self.scripts, &workspace(&ctx));
+        let caller = catalog::Caller { approver: who.can("approve"), name: who.name };
+        let request = catalog::scoped(query, &self.scripts, &who.workspace).data(caller);
         serde_json::to_string(&self.catalog.execute(request).await).unwrap_or_else(|e| e.to_string())
     }
 
@@ -2755,7 +2757,7 @@ mod wire {
         assert!(out["error"].as_str().unwrap().contains("unknown field type"), "{out}");
 
         // Metrics name the model and count its tokens.
-        let stats = log.stats(1, None);
+        let stats = log.stats(1, None, None);
         assert_eq!(stats["tools"]["judge.local.classify"]["modelTokens"]["input"], 50 * 5);
     }
 
@@ -3067,7 +3069,27 @@ mod wire {
         let out = execute(&client, r#"async () => await notes.add_note({ text: "x" })"#).await;
         assert_eq!(out["result"]["status"], "pending", "{out}");
         assert!(asked.lock().unwrap().is_empty());
-        assert_eq!(log.stats(1, None)["clients"]["token:test"]["count"], 1);
+        assert_eq!(log.stats(1, None, None)["clients"]["token:test"]["count"], 1);
+
+        // Usage: a member's own runs; the workspace's only where it shares them.
+        log.record("default", "() => 2", None, Some("token:other"), std::time::Duration::ZERO, true, 1, 0, &[]);
+        let stats = |q: &str| {
+            let req =
+                CallToolRequestParams::new("search").with_arguments(json!({"query": q}).as_object().unwrap().clone());
+            let c = &client;
+            async move {
+                serde_json::from_str::<Value>(&c.call_tool(req).await.unwrap().content[0].as_text().unwrap().text)
+                    .unwrap()
+            }
+        };
+        let mine = stats("{ stats(days: 1) }").await;
+        assert_eq!(mine["data"]["stats"]["runs"]["count"], 1, "{mine}");
+        let all = stats("{ stats(days: 1, scope: \"workspace\") }").await;
+        assert!(all["errors"][0]["message"].as_str().unwrap().contains("private"), "{all}");
+        log.set_shared("default", true, "test").unwrap();
+        let all = stats("{ stats(days: 1, scope: \"workspace\") }").await;
+        assert_eq!(all["data"]["stats"]["runs"]["count"], 2, "{all}");
+        assert!(all["data"]["stats"].get("clients").is_none(), "totals, not who ran what: {all}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3094,7 +3116,7 @@ mod wire {
         // Undeclared, every provider call is refused, and the fan-out reports all three accounts.
         assert_eq!(run("nosy", json!({})).await["result"], json!(3));
 
-        let s = log.stats(1, None);
+        let s = log.stats(1, None, None);
         assert_eq!(s["tools"]["notes.add_note"]["outcomes"], json!({"denied": 1, "pending": 1}));
         assert_eq!(s["scripts"]["addnote"]["count"], 1);
     }

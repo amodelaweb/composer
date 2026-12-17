@@ -107,9 +107,12 @@
 <div id="app" class="layout" hidden>
   <nav class="side" aria-label="Composer">
     <div class="brand"><div class="mark" aria-hidden="true">C</div><div><div style="font-weight:500">Composer</div><div class="muted" id="host"></div></div></div>
-    <label class="field" style="padding: 0 10px" data-approver>Workspace<input id="ws" value="default" aria-label="Workspace"></label>
+    <label class="field" style="padding: 0 10px">Workspace<input id="ws" value="default" aria-label="Workspace"></label>
+    <label class="field" style="padding: 0 10px">Metrics<select id="scope" aria-label="Whose metrics"><option value="mine">Mine</option><option value="workspace">Workspace</option></select></label>
     <div class="group"><div class="group-title">You</div>
       <a class="nav" href="#/mine">My sign-ins</a>
+      <a class="nav" href="#/overview" data-member>Usage</a>
+      <a class="nav" href="#/executions" data-member>Runs</a>
     </div>
     <div class="group" data-admin><div class="group-title">Organization</div>
       <a class="nav" href="#/workspaces">Workspaces</a>
@@ -140,12 +143,13 @@
       <div class="head"><div><h1>Overview</h1><p class="lead">What agents ran, and what is waiting on you.</p></div>
         <label class="field">Period<select id="ov-days"><option value="1">24 hours</option><option value="7">7 days</option><option value="30">30 days</option></select></label></div>
       <div class="stats" id="ov-stats"></div>
+      <label class="field" id="ov-share-field" hidden>Members of this workspace see<select id="ov-share"><option value="false">only their own runs</option><option value="true">the workspace's totals</option></select></label>
       <section class="panel"><div class="row"><h2>Runs per hour</h2><span class="muted">last 24 hours · ok and failed</span></div>
         <div class="bars" id="ov-bars" role="img" aria-label="Runs per hour"></div>
         <div class="row muted" style="justify-content:space-between"><span>24 h ago</span><span>now</span></div></section>
       <div class="row" style="align-items:flex-start;gap:20px">
         <section class="box grow" style="flex:1 1 420px"><h2>Busiest tools</h2><div class="scroll"><table><thead><tr><th>Tool</th><th>Calls</th><th>Errors</th><th>p50</th></tr></thead><tbody id="ov-tools"></tbody></table></div></section>
-        <section class="box" style="flex:1 1 320px"><h2>Waiting on you</h2><table><tbody id="ov-wait"></tbody></table></section>
+        <section class="box" style="flex:1 1 320px" id="ov-wait-box"><h2>Waiting on you</h2><table><tbody id="ov-wait"></tbody></table></section>
       </div>
       <div class="err" id="ov-err"></div>
     </div>
@@ -324,6 +328,7 @@ const busy = async (btn, errEl, fn) => {
   try { await fn(); } catch (e) { if (errEl) errEl.textContent = e.message; else alert(e.message); } finally { if (btn) btn.disabled = false; }
 };
 const ws = () => encodeURIComponent($("ws").value.trim() || "default");
+const scope = () => $("scope").value;
 const words = (text) => text.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean);
 const chips = (tags, cls = "") => (tags || []).length ? h("span", { class: "tags" }, (tags || []).map((t) => h("span", { class: "tag " + cls }, t))) : h("span", { class: "muted" }, "—");
 const ago = (ms) => { if (!ms) return "—"; const s = Math.round((Date.now() - ms) / 1000); return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : s < 86400 ? `${Math.round(s / 3600)}h ago` : new Date(ms).toLocaleDateString(); };
@@ -361,10 +366,12 @@ const views = { overview: loadOverview, executions: loadExecutions, pipelines: l
   servers: loadServers, scripts: loadScripts, tags: loadTags, network: loadNetwork, secrets: loadSecrets, mine: loadMine,
   workspaces: loadWorkspaces, people: loadPeople };
 const orgViews = ["workspaces", "people"];
+// Any member reads metrics; the server decides whose (`scope`) they may see.
+const memberViews = ["mine", "overview", "executions"];
 function route() {
   const home = me && me.approver ? "servers" : "mine";
   const name = (location.hash.match(/^#\/(\w+)/) || [])[1] || home;
-  const allowed = name === "mine" || (orgViews.includes(name) ? me.admin : me.approver);
+  const allowed = memberViews.includes(name) || (orgViews.includes(name) ? me.admin : me.approver);
   const view = views[name] && allowed ? name : home;
   for (const el of document.querySelectorAll("[data-view]")) el.hidden = el.dataset.view !== view;
   for (const a of document.querySelectorAll(".nav")) if (a.getAttribute("href") === "#/" + view) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
@@ -372,6 +379,7 @@ function route() {
 }
 window.addEventListener("hashchange", route);
 $("ws").addEventListener("change", route);
+$("scope").addEventListener("change", route);
 
 $("unlock").onclick = () => busy($("unlock"), $("gate-err"), async () => {
   token = $("token").value.trim();
@@ -387,6 +395,8 @@ async function show() {
   if (me.approver) preloaded = await api("GET", "/servers");
   for (const el of document.querySelectorAll("[data-approver]")) el.hidden = !me.approver;
   for (const el of document.querySelectorAll("[data-admin]")) el.hidden = !me.admin;
+  for (const el of document.querySelectorAll("[data-member]")) el.hidden = me.approver;
+  $("scope").value = me.approver ? "workspace" : "mine";
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
   $("who").replaceChildren(avatar(me), h("span", {}, me.name));
@@ -417,12 +427,15 @@ function banner(text, button, onclick) {
 
 // ---- overview -------------------------------------------------------------------------
 $("ov-days").onchange = () => loadOverview();
+$("ov-share").onchange = () => busy($("ov-share"), $("ov-err"), async () => { await api("PUT", `/metrics?workspace=${ws()}`, { shared: $("ov-share").value === "true" }); await loadOverview(); });
 async function loadOverview() {
-  const o = await api("GET", `/overview?workspace=${ws()}&days=${$("ov-days").value}`);
+  const o = await api("GET", `/overview?workspace=${ws()}&days=${$("ov-days").value}&scope=${scope()}`);
+  $("ov-share-field").hidden = !o.approver; $("ov-share").value = String(o.shared);
+  $("ov-wait-box").hidden = !o.approver;
   const runs = o.stats.runs || {};
   const calls = Object.values(o.stats.tools || {}).reduce((n, t) => n + (t.count || 0), 0);
   const tiles = [["Runs", runs.count ?? 0, "snippets and scripts"], ["Success", runs.count ? Math.round(runs.okRate * 100) + "%" : "—", "runs without an error"],
-    ["Upstream calls", calls, `across ${o.servers} servers`], ["p50 run", ms(runs.p50Ms), `p95 ${ms(runs.p95Ms)}`], ["Scripts", Math.round((o.stats.namedShare || 0) * 100) + "%", "of runs used a saved script"]];
+    ["Upstream calls", calls, o.approver ? `across ${o.servers} servers` : "made by these runs"], ["p50 run", ms(runs.p50Ms), `p95 ${ms(runs.p95Ms)}`], ["Scripts", Math.round((o.stats.namedShare || 0) * 100) + "%", "of runs used a saved script"]];
   $("ov-stats").replaceChildren(...tiles.map(([l, v, n]) => h("div", { class: "stat" }, h("span", { class: "muted" }, l), h("b", {}, String(v)), h("span", { class: "muted" }, n))));
   const peak = Math.max(1, ...o.hourly.map((b) => b.ok + b.failed));
   $("ov-bars").replaceChildren(...o.hourly.map((b) => h("div", { class: "bar", title: `${new Date(b.hour).getHours()}:00 · ${b.ok} ok, ${b.failed} failed` },
@@ -438,7 +451,7 @@ async function loadOverview() {
 // ---- executions -----------------------------------------------------------------------
 $("ex-q").oninput = () => renderExecutions(); $("ex-result").onchange = () => renderExecutions();
 let runs = [];
-async function loadExecutions() { runs = (await api("GET", `/executions?workspace=${ws()}&limit=200`)).runs; renderExecutions(); }
+async function loadExecutions() { runs = (await api("GET", `/executions?workspace=${ws()}&limit=200&scope=${scope()}`)).runs; renderExecutions(); }
 function renderExecutions() {
   const q = $("ex-q").value.toLowerCase(), want = $("ex-result").value;
   const shown = runs.filter((r) => (!want || (want === "ok") === !!r.ok) && (!q || JSON.stringify(r).toLowerCase().includes(q)));
@@ -490,7 +503,7 @@ async function loadEvents() {
 
 // ---- clients --------------------------------------------------------------------------
 async function loadClients() {
-  const c = await api("GET", `/clients?workspace=${ws()}`);
+  const c = await api("GET", `/clients?workspace=${ws()}&scope=${scope()}`);
   const active = Object.entries(c.active || {}).sort((a, b) => b[1].count - a[1].count);
   $("cl-active").replaceChildren(...(active.length ? active.map(([n, a]) => h("tr", {}, h("td", { class: "name" }, h("span", { class: "dot" }), n),
     h("td", {}, String(a.count)), h("td", {}, Math.round(a.okRate * 100) + "%"), h("td", {}, ms(a.p50Ms)))) : [empty(4, "No runs in the last 7 days.")]));
