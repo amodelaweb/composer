@@ -844,6 +844,8 @@ pub struct Registry {
     entries: RwLock<Vec<Arc<Entry>>>,
     pub approvals: Approvals,
     pub grants: Grants,
+    /// Which servers' data may reach which other servers' writes.
+    pub flows: crate::policy::flows::Flows,
     /// Autonomy agents asked for at the start of a task (`autonomy.request`).
     pub leases: crate::policy::leases::Leases,
     /// Custom tags people define per workspace.
@@ -858,6 +860,7 @@ impl Registry {
             entries: RwLock::new(entries.into_iter().map(Arc::new).collect()),
             approvals: Approvals::default(),
             grants: Grants::default(),
+            flows: Default::default(),
             leases: Default::default(),
             tags: Default::default(),
             store: None,
@@ -1156,12 +1159,13 @@ impl Registry {
         args: Value,
         ask: Option<Arc<AskFn>>,
     ) -> Result<Value, String> {
-        self.call_pre(workspace, None, ns, tool, args, ask, Pre::None).await
+        self.call_pre(workspace, None, ns, tool, args, ask, Pre::None, &[]).await
     }
 
     /// `call`, with what a human approved ahead of the call. A manifest's `deny`, and a tool
     /// that is unpinned, changed or unclassified, still decide first.
     /// `who` is the caller's name: a personal server uses only that person's credentials.
+    /// `sources` are the upstream tools the run read before, kept with a proposal.
     #[allow(clippy::too_many_arguments)]
     pub async fn call_pre(
         &self,
@@ -1172,6 +1176,7 @@ impl Registry {
         args: Value,
         ask: Option<Arc<AskFn>>,
         pre: Pre<'_>,
+        sources: &[(String, String)],
     ) -> Result<Value, String> {
         let entry = self.by_namespace(workspace, ns).ok_or_else(|| format!("unknown namespace {ns}"))?;
         let key = format!("{ns}.{tool}");
@@ -1208,7 +1213,7 @@ impl Registry {
                 Ok(v)
             }
             Outcome::Pending(reason) => {
-                let p = self.approvals.propose(workspace, who, ns, tool, args, reason.clone());
+                let p = self.approvals.propose(workspace, who, ns, tool, args, reason.clone(), sources);
                 tracing::info!("proposal {} for {key}: {reason}", p.id);
                 Ok(serde_json::json!({"status": "pending", "proposalId": p.id, "reason": reason}))
             }
@@ -1256,6 +1261,8 @@ impl Registry {
     pub async fn approve(&self, workspace: &str, id: &str) -> Result<Value, String> {
         let p = self.approvals.start(workspace, id)?;
         let outcome = async {
+            // So does a flow removed since: the run had read these servers.
+            self.flows.check(workspace, &p.sources, &p.namespace, &p.tool)?;
             // A grant withdrawn since the proposal was made withdraws the write too.
             let entry = self
                 .by_namespace(workspace, &p.namespace)

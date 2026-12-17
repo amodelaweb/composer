@@ -465,6 +465,8 @@ impl Composer {
         let (store, writer) = (self.store.clone(), client.clone().unwrap_or_else(|| "agent".into()));
         let (judge, judged) = (self.judge.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let slept = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // Upstream tools this run has read from: their data may be anywhere in the snippet.
+        let read: Arc<Mutex<crate::policy::flows::Sources>> = Arc::default();
         runtime::Bridge {
             namespaces,
             // The executor runs on a blocking thread, so it may block on the async call.
@@ -497,6 +499,10 @@ impl Composer {
                     std::thread::sleep(Duration::from_millis(ms));
                     return Ok(Value::Null);
                 }
+                // A write to another server than the ones read needs a flow from each of them.
+                if registry.by_namespace(&ws, ns).is_some_and(|e| e.risk_of(tool) != "read") {
+                    registry.flows.check(&ws, &read.lock().expect("read lock"), ns, tool)?;
+                }
                 // A dry run: reads run, writes are checked and planned instead of made.
                 if let Some(plan) = &planned
                     && let Some(step) = plan_write(&registry, &ws, ns, tool, &args, allowed.as_ref())?
@@ -509,7 +515,9 @@ impl Composer {
                 let out = (|| {
                     // Memory is the Composer's own store, not an upstream: no gate, no `uses`.
                     if ns == "memory" {
-                        return memory::call(store.as_ref(), &ws, tool, &args, &writer);
+                        let out = memory::call(store.as_ref(), &ws, tool, &args, &writer)?;
+                        crate::policy::flows::carry(store.as_ref(), &ws, tool, &args, &out, &read)?;
+                        return Ok(out);
                     }
                     if allowed.as_ref().is_some_and(|a| !a.contains(&(ns.to_string(), tool.to_string()))) {
                         return Err(format!("denied: {ns}.{} is not in this script's uses", registry::js_name(tool)));
@@ -542,6 +550,8 @@ impl Composer {
                         let mut a = a.lock().expect("approved lock");
                         a.iter().position(|w| *w == step).map(|i| a.remove(i)).is_some()
                     });
+                    // A proposal keeps them: approving it later checks the flows again.
+                    let sources = read.lock().expect("read lock").clone();
                     let pre = match &held {
                         _ if planned_ok => registry::Pre::Planned,
                         Some(l) => registry::Pre::Lease(l),
@@ -555,7 +565,9 @@ impl Composer {
                         args.clone(),
                         call_ask.clone(),
                         pre,
+                        &sources,
                     ))?;
+                    crate::policy::flows::note(&read, ns, tool);
                     match (&call_ask, out.get("status").and_then(Value::as_str)) {
                         (Some(ask), Some("pending")) if host_approvals => {
                             let by = client.as_deref().unwrap_or("agent");
@@ -2057,6 +2069,12 @@ mod wire {
     }
 
     async fn server_as(scopes: &[&str]) -> (String, Arc<RunLog>) {
+        let (url, log, _) = serve_as(scopes).await;
+        (url, log)
+    }
+
+    /// The same, with its registry, for tests that change policy while it runs.
+    async fn serve_as(scopes: &[&str]) -> (String, Arc<RunLog>, Arc<Registry>) {
         let principal = crate::auth::Principal {
             name: "token:test".into(),
             groups: Default::default(),
@@ -2162,7 +2180,7 @@ mod wire {
         let run_log = Arc::new(RunLog::new(store.clone()));
         let catalog = catalog::schema(registry.clone(), &library, run_log.clone());
         let paused = Arc::new(PausedRuns::default());
-        let log = run_log.clone();
+        let (log, reg) = (run_log.clone(), registry.clone());
         let judge = Arc::new(fake_model().await);
         let bus = Arc::new(crate::events::Bus::new(crate::memory::open("memory").unwrap()));
         bus.set_types(vec![
@@ -2205,7 +2223,7 @@ mod wire {
             },
         ));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (format!("http://{addr}/mcp"), log)
+        (format!("http://{addr}/mcp"), log, reg)
     }
 
     fn rand_suffix() -> u128 {
@@ -2381,6 +2399,55 @@ mod wire {
         let polled = request(lab, "events/poll", json!({"name": "lab.logged", "cursor": "0"})).await.unwrap();
         assert_eq!(polled["events"][0]["name"], "lab.logged");
         assert_eq!(polled["events"][0]["data"], json!({"text": "hi"}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn data_reaches_another_servers_writes_only_along_an_allowed_flow() {
+        let (url, _, registry) = serve_as(&["search", "execute", "approve"]).await;
+        // Cannot be asked, so an allowed write comes back pending instead of running.
+        let (client, _) = connect_with(url, ProtocolVersion::LATEST, false, false).await;
+        let pipe =
+            "async () => { const m = await fakeGmail.search({}); return await notes.add_note({ text: m[0].title }); }";
+
+        let out = execute(&client, pipe).await;
+        let err = out["error"].as_str().unwrap_or_default();
+        assert!(err.contains("denied") && err.contains("fakeGmail -> notes"), "{out}");
+
+        // Within one server, or a write before any read: no flow needed.
+        let same = "async () => { await notes.add_note({ text: 'a' }); return await notes.add_note({ text: 'b' }); }";
+        assert_eq!(execute(&client, same).await["result"]["status"], "pending");
+        let before =
+            "async () => { const w = await notes.add_note({ text: 'a' }); await fakeGmail.search({}); return w; }";
+        assert_eq!(execute(&client, before).await["result"]["status"], "pending");
+
+        // A flow allowed in another workspace does not count here.
+        registry.flows.allow("research", "fakeGmail", "notes", "admin").unwrap();
+        assert!(execute(&client, pipe).await["error"].as_str().unwrap_or_default().contains("denied"));
+
+        let flow = registry.flows.allow("default", "fakeGmail.search", "notes.add_note", "admin").unwrap();
+        let out = execute(&client, pipe).await;
+        assert_eq!(out["result"]["status"], "pending", "{out}");
+        let held = out["result"]["proposalId"].as_str().unwrap().to_string();
+        let again = execute(&client, pipe).await["result"]["proposalId"].as_str().unwrap().to_string();
+        assert_eq!(registry.approve("default", &again).await.unwrap(), json!({"added": "Grades due"}));
+
+        // Removing the flow refuses new pipes and the proposals already waiting.
+        registry.flows.remove("default", &flow.id).unwrap();
+        assert!(execute(&client, pipe).await["error"].as_str().unwrap_or_default().contains("denied"));
+        let err = registry.approve("default", &held).await.unwrap_err();
+        assert!(err.contains("fakeGmail -> notes"), "{err}");
+
+        // Memory carries where its data came from into the run that reads it back.
+        let stash = "async () => { const m = await fakeGmail.search({}); await memory.put({ ns: 'pipe', key: 'k', value: m[0].title }); }";
+        assert!(execute(&client, stash).await["error"].is_null());
+        let launder = "async () => notes.add_note({ text: await memory.get({ ns: 'pipe', key: 'k' }) })";
+        let err = execute(&client, launder).await["error"].as_str().unwrap_or_default().to_string();
+        assert!(err.contains("fakeGmail -> notes"), "{err}");
+        let listed = "async () => notes.add_note({ text: (await memory.list({ ns: 'pipe' }))[0].value })";
+        assert!(execute(&client, listed).await["error"].as_str().unwrap_or_default().contains("denied"));
+        // Overwritten by a run that read nothing, the item is clean again.
+        execute(&client, "async () => memory.put({ ns: 'pipe', key: 'k', value: 'mine' })").await;
+        assert_eq!(execute(&client, launder).await["result"]["status"], "pending");
     }
 
     #[tokio::test(flavor = "multi_thread")]
