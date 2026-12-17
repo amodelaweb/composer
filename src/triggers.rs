@@ -399,6 +399,9 @@ impl Triggers {
             tracing::warn!("trigger {e}");
         }
         *self.errors.lock().expect("errors lock") = errors;
+        // Published before the tasks start: a task that runs at once looks its trigger up here.
+        let count = active.len();
+        *self.loaded.lock().expect("loaded lock") = (hash, active.clone());
         let mut tasks = Vec::new();
         for t in active.values() {
             match &t.when {
@@ -426,9 +429,8 @@ impl Triggers {
                 }
             }
         }
-        tracing::info!("triggers: {} active", active.len());
+        tracing::info!("triggers: {count} active");
         *self.tasks.lock().expect("tasks lock") = tasks;
-        *self.loaded.lock().expect("loaded lock") = (hash, active);
     }
 
     /// The script exists, takes `event` when it will get one, and the declared events are valid
