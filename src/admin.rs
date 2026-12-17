@@ -463,8 +463,8 @@ async fn me(State(a): Adm, Extension(p): Who) -> Json<Value> {
             v
         })
         .collect();
-    // Every workspace, for those who choose which ones a server is shared with.
-    let all = if a.manages(&p) { a.auth.workspace_names() } else { vec![] };
+    // Approvers choose among every workspace when sharing a server; a member sees their own.
+    let all = if a.manages(&p) { a.auth.workspace_names() } else { workspaces };
     Json(json!({
         "name": p.name, "avatar": p.email.as_deref().map(crate::auth::avatar),
         "approver": a.manages(&p), "admin": a.auth.is_admin(&p), "personal": personal, "workspaces": all,
@@ -1994,6 +1994,7 @@ mod tests {
         // Bea acts in lab only: the personal server of default is not hers to see or sign in to.
         let (_, bea) = as_(BEA, Method::GET, "/me", None).await;
         assert_eq!(bea["personal"], json!([]), "{bea}");
+        assert_eq!(bea["workspaces"], json!(["lab"]), "the page opens in her own workspace, not default");
         assert_eq!(as_(BEA, Method::POST, "/servers/pn/signin-link", None).await.0, 404);
         assert_eq!(as_(BEA, Method::GET, "/secrets", None).await.0, 403);
         let shared = as_(BEA, Method::PUT, "/secrets/LABNOTES_TOKEN", Some(json!({"value": "bea"}))).await;

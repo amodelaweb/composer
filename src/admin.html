@@ -150,7 +150,7 @@
         <div class="row muted" style="justify-content:space-between"><span>24 h ago</span><span>now</span></div></section>
       <div class="row" style="align-items:flex-start;gap:20px">
         <section class="box grow" style="flex:1 1 420px"><h2>Busiest tools</h2><div class="scroll"><table><thead><tr><th>Tool</th><th>Calls</th><th>Errors</th><th>p50</th></tr></thead><tbody id="ov-tools"></tbody></table></div></section>
-        <section class="box" style="flex:1 1 320px" id="ov-wait-box"><h2>Waiting on you</h2><table><tbody id="ov-wait"></tbody></table></section>
+        <section class="box" style="flex:1 1 320px" id="ov-wait-box" hidden><h2>Waiting on you</h2><table><tbody id="ov-wait"></tbody></table></section>
       </div>
       <div class="err" id="ov-err"></div>
     </div>
@@ -411,6 +411,8 @@ async function show() {
   for (const el of document.querySelectorAll("[data-admin]")) el.hidden = !me.admin;
   for (const el of document.querySelectorAll("[data-member]")) el.hidden = me.approver;
   $("scope").value = me.approver ? "workspace" : "mine";
+  // Start in a workspace the caller holds a role in, not one that would refuse them.
+  if (me.workspaces.length && !me.workspaces.includes($("ws").value.trim())) $("ws").value = me.workspaces[0];
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
   $("who").replaceChildren(avatar(me), h("span", {}, me.name));
