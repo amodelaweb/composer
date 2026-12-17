@@ -553,6 +553,16 @@ globalThis.retry = async (fn, opts = {}) => {
     try { return await fn(i); } catch (e) { if (i >= tries) throw e; await pause(wait); }
   }
 };
+globalThis.verify = async ({ write, read, check, ids }) => {
+  const changed = await write();
+  // Nothing changed yet: it waits for a human, or it is a dry run.
+  if (changed && (changed.status === "pending" || changed.dryRun)) return { changed, ids: [], verified: false };
+  const readBack = await read(changed);
+  const verified = check
+    ? !!(await check(readBack, changed))
+    : readBack !== null && readBack !== undefined && !(Array.isArray(readBack) && readBack.length === 0);
+  return { changed, ids: ids ? ids(changed).map(String) : [], readBack, verified };
+};
 globalThis.paginate = async (page, opts) => {
   const { items, next, max = 1000, pages = 100 } = opts;
   const out = [];
@@ -667,6 +677,38 @@ mod tests {
             prelude: String::new(),
             limits: Limits::default(),
         }
+    }
+
+    #[test]
+    fn verify_reports_a_write_only_when_reading_it_back_confirms_it() {
+        let bridge = Bridge {
+            namespaces: vec![("crm".into(), vec![("add".into(), "add".into()), ("get".into(), "get".into())])],
+            call: Arc::new(|_, tool, args| match tool {
+                "add" if args["wait"] == true => Ok(json!({"status": "pending", "proposalId": "p1"})),
+                "add" => Ok(json!({"id": 7})),
+                "get" => Ok(if args["id"] == 7 { json!({"id": 7, "name": "Ana"}) } else { json!(null) }),
+                _ => Err(format!("no {tool}")),
+            }),
+            ..fake()
+        };
+        let code = r#"async () => {
+            const ok = await verify({ write: () => crm.add({}), read: (c) => crm.get({ id: c.id }), ids: (c) => [c.id] });
+            const wrong = await verify({ write: () => crm.add({}), read: (c) => crm.get({ id: c.id }), check: (r) => r.name === "Bo" });
+            const gone = await verify({ write: () => crm.add({}), read: () => crm.get({ id: 1 }) });
+            const waiting = await verify({ write: () => crm.add({ wait: true }), read: () => { throw new Error("not read"); } });
+            return [ok, wrong.verified, gone.verified, waiting];
+        }"#;
+        let out = run(code, &bridge);
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.result.unwrap(),
+            json!([
+                {"changed": {"id": 7}, "ids": ["7"], "readBack": {"id": 7, "name": "Ana"}, "verified": true},
+                false,
+                false,
+                {"changed": {"status": "pending", "proposalId": "p1"}, "ids": [], "verified": false},
+            ])
+        );
     }
 
     #[test]
