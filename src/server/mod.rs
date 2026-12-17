@@ -69,7 +69,12 @@ struct Run {
     started: Instant,
     /// Called through `show`: the result goes to the view, not only to the model.
     view: bool,
+    /// A dry run: the writes it planned instead of making.
+    planned: Option<Planned>,
 }
+
+/// Writes a dry run planned, in order.
+type Planned = Arc<std::sync::Mutex<Vec<Value>>>;
 
 /// Runs paused on a question for a client that answers by retrying (protocol 2026-07-28).
 /// Keyed by a random id that only the asking client receives, as its `requestState`.
@@ -257,6 +262,7 @@ impl Composer {
         state: Option<String>,
         responses: Option<rmcp::model::InputResponses>,
         view: bool,
+        dry: bool,
     ) -> CallToolResponse {
         let channel = channel(&ctx);
         if let Some(id) = state {
@@ -289,7 +295,8 @@ impl Composer {
             Ok(l) => l,
             Err(e) => return failed(e),
         };
-        let bridge = self.bridge(&workspace, ask, allowed, may_approve, client.clone(), limits);
+        let planned = dry.then(Planned::default);
+        let bridge = self.bridge(&workspace, ask, allowed, may_approve, client.clone(), limits, planned.clone());
         let snippet = code.clone();
         let launcher = self.launcher.clone();
         let handle = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge));
@@ -304,6 +311,7 @@ impl Composer {
                 workspace,
                 started: Instant::now(),
                 view,
+                planned,
             },
             channel,
         )
@@ -315,7 +323,7 @@ impl Composer {
     pub async fn run_headless(&self, workspace: &str, name: &str, args: Value, who: &str) -> Result<Value, String> {
         let (code, allowed, timeout) = self.script_call(workspace, name, &args)?;
         let limits = self.limits.with_timeout(timeout).map_err(|e| format!("script {name}: {e}"))?;
-        let bridge = self.bridge(workspace, None, Some(allowed), false, Some(who.to_string()), limits);
+        let bridge = self.bridge(workspace, None, Some(allowed), false, Some(who.to_string()), limits, None);
         let (launcher, snippet, started) = (self.launcher.clone(), code.clone(), Instant::now());
         let out = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge))
             .await
@@ -366,6 +374,7 @@ impl Composer {
     /// Stubs for every connected upstream; whether a call may proceed is decided per call by the gate.
     /// `allowed` limits a script run to the tools its `uses` declares.
     /// Writes are offered for approval in chat only when the caller holds the approve scope.
+    #[allow(clippy::too_many_arguments)]
     fn bridge(
         &self,
         workspace: &str,
@@ -374,6 +383,7 @@ impl Composer {
         may_approve: bool,
         client: Option<String>,
         limits: runtime::Limits,
+        planned: Option<Planned>,
     ) -> runtime::Bridge {
         let mut namespaces: Vec<(String, Vec<(String, String)>)> = self
             .registry
@@ -417,6 +427,13 @@ impl Composer {
                     }
                     std::thread::sleep(Duration::from_millis(ms));
                     return Ok(Value::Null);
+                }
+                // A dry run: reads run, writes are checked and planned instead of made.
+                if let Some(plan) = &planned
+                    && let Some(step) = plan_write(&registry, &ws, ns, tool, &args, allowed.as_ref())?
+                {
+                    plan.lock().expect("plan lock").push(step.clone());
+                    return Ok(json!({"dryRun": true, "planned": step}));
                 }
                 let started = std::time::Instant::now();
                 let mut model_usage: Option<crate::judge::Usage> = None;
@@ -539,6 +556,9 @@ impl Composer {
                         view["proposals"] = json!(queue);
                     }
                     let mut body = json!({"result": result, "error": error, "logs": out.logs});
+                    if let Some(plan) = &run.planned {
+                        body["planned"] = json!(*plan.lock().expect("plan lock"));
+                    }
                     if run.view {
                         fit_view(&mut body);
                     }
@@ -569,6 +589,42 @@ impl Composer {
             }
         }
     }
+}
+
+/// In a dry run, the write `ns.tool(args)` would make, checked as far as it can be without
+/// making it: `None` for a read (it runs). Unclassified tools are left to the gate, which
+/// denies them as in a real run.
+fn plan_write(
+    registry: &Registry,
+    ws: &str,
+    ns: &str,
+    tool: &str,
+    args: &Value,
+    allowed: Option<&scripts::Allowed>,
+) -> Result<Option<Value>, String> {
+    let name = format!("{ns}.{}", registry::js_name(tool));
+    let write = match ns {
+        "memory" => matches!(tool, "put" | "delete"),
+        "events" => true,
+        "judge" => false,
+        _ => {
+            let Some(e) = registry.by_namespace(ws, ns) else { return Ok(None) };
+            if !matches!(e.risk_of(tool), "write-soft" | "write-hard") {
+                return Ok(None);
+            }
+            if let Some(def) = e.snapshot().ok().and_then(|t| t.into_iter().find(|t| t.name == tool)) {
+                registry::args::check(&name, &def.input_schema, args)?;
+            }
+            true
+        }
+    };
+    if !write {
+        return Ok(None);
+    }
+    if ns != "memory" && allowed.is_some_and(|a| !a.contains(&(ns.to_string(), tool.to_string()))) {
+        return Err(format!("denied: {name} is not in this script's uses"));
+    }
+    Ok(Some(json!({"tool": name, "args": args})))
 }
 
 /// How a human settled a pending write.
@@ -902,6 +958,10 @@ pub struct ExecuteArgs {
     /// Seconds of JavaScript this run may take: more for long-running work, less to stop a
     /// runaway loop sooner. Left out: the script's own timeout, else the deployment default.
     pub timeout: Option<u64>,
+    /// Reads run, writes do not: each write tool, `memory.put`/`delete` and `events.emit` is
+    /// checked and returns `{dryRun: true, planned}`, and the run lists them under `planned`.
+    #[serde(rename = "dryRun", default)]
+    pub dry_run: bool,
 }
 
 /// A script to save in the caller's workspace.
@@ -1027,6 +1087,12 @@ fn readable(body: &Value) -> String {
         (_, Value::Null) => "(no result)".into(),
         (_, v) => v.to_string(),
     };
+    if let Some(plan) = body["planned"].as_array() {
+        text.push_str(&format!("\n\nDry run: {} write(s) planned, nothing written.", plan.len()));
+        for p in plan {
+            text.push_str(&format!("\n- {}({})", p["tool"].as_str().unwrap_or("?"), p["args"]));
+        }
+    }
     let logs: Vec<&str> = body["logs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !logs.is_empty() {
         text.push_str("\n\nLogs:\n");
@@ -1175,7 +1241,7 @@ impl ServerHandler for Composer {
         Ok(match self.script_call(&workspace(&ctx), &name, &args) {
             Ok((code, allowed, timeout)) => {
                 let (state, responses) = (request.request_state, request.input_responses);
-                self.run_code(ctx, code, Some((name, allowed)), timeout, state, responses, false).await
+                self.run_code(ctx, code, Some((name, allowed)), timeout, state, responses, false, false).await
             }
             Err(e) => failed(e),
         })
@@ -1346,7 +1412,7 @@ impl Composer {
 
     #[tool(
         meta = ui_meta(false),
-        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything (put // @ts-nocheck in the code to skip that). Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. Returns {result, error, logs}."
+        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything (put // @ts-nocheck in the code to skip that). Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. To test without changing anything, pass `dryRun: true`: reads run, writes are checked and only planned (they return {dryRun, planned}). Returns {result, error, logs} (and `planned` in a dry run)."
     )]
     async fn execute(
         &self,
@@ -1498,7 +1564,7 @@ impl Composer {
     async fn execute_as(
         &self,
         ctx: RequestContext<RoleServer>,
-        ExecuteArgs { code, script, args, timeout }: ExecuteArgs,
+        ExecuteArgs { code, script, args, timeout, dry_run }: ExecuteArgs,
         state: Option<String>,
         responses: Option<rmcp::model::InputResponses>,
         view: bool,
@@ -1523,7 +1589,7 @@ impl Composer {
             _ if state.is_some() => (String::new(), None, None),
             _ => return failed("give either `code` or `script`".into()),
         };
-        self.run_code(ctx, code, script, timeout, state, responses, view).await
+        self.run_code(ctx, code, script, timeout, state, responses, view, dry_run).await
     }
 }
 
@@ -2038,6 +2104,45 @@ mod wire {
         let polled = request(lab, "events/poll", json!({"name": "lab.logged", "cursor": "0"})).await.unwrap();
         assert_eq!(polled["events"][0]["name"], "lab.logged");
         assert_eq!(polled["events"][0]["data"], json!({"text": "hi"}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dry_run_runs_reads_and_only_plans_writes() {
+        let url = server().await;
+        let (client, _) = connect_with(url, ProtocolVersion::LATEST, false, false).await;
+        let dry = |code: &'static str| {
+            let client = &client;
+            async move {
+                let args = json!({"code": code, "dryRun": true});
+                let res = client
+                    .call_tool(CallToolRequestParams::new("execute").with_arguments(args.as_object().unwrap().clone()))
+                    .await
+                    .unwrap();
+                (res.structured_content.unwrap(), res.content[0].as_text().unwrap().text.clone())
+            }
+        };
+        let (out, text) = dry(r#"async () => {
+                const note = await notes.add_note({ text: "hi" });
+                await memory.put({ ns: "dry", key: "k", value: 1 });
+                return { note, seen: await memory.get({ ns: "dry", key: "k" }) };
+            }"#)
+        .await;
+        assert_eq!(
+            out["planned"],
+            json!([
+                {"tool": "notes.add_note", "args": {"text": "hi"}},
+                {"tool": "memory.put", "args": {"ns": "dry", "key": "k", "value": 1}},
+            ]),
+            "{out}"
+        );
+        assert_eq!(out["result"]["note"]["dryRun"], true, "the write returned its plan: {out}");
+        assert_eq!(out["result"]["seen"], Value::Null, "nothing was written: {out}");
+        assert!(text.contains("Dry run: 2 write(s) planned, nothing written."), "{text}");
+        // A real run finds nothing written either, and no proposal waits.
+        assert_eq!(execute(&client, r#"async () => memory.get({ ns: "dry", key: "k" })"#).await.get("result"), None);
+        // Planned writes are still checked.
+        let (bad, _) = dry(r#"/* @ts-nocheck */ async () => notes.add_note({})"#).await;
+        assert!(bad["error"].as_str().unwrap().contains("text"), "{bad}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
