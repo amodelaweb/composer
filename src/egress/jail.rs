@@ -44,6 +44,22 @@ pub struct Inside<'a> {
     pub sockets: &'a Path,
     /// The proxy's TCP port (Seatbelt).
     pub port: u16,
+    /// A server's own image (`crate::images`): its root filesystem, and where to start in it.
+    pub root: Option<(&'a Path, Option<&'a Path>)>,
+}
+
+/// Where the host's C library and the Composer's binary appear inside an image, so the
+/// forwarder runs whatever the image's own libraries are.
+const IMAGE_LIB: &str = "/.composer/lib";
+const IMAGE_BIN: &str = "/.composer/bin";
+
+/// The host's dynamic loader: its folder holds the libraries the Composer links (libc, libm,
+/// libgcc_s), and its name starts the forwarder inside an image.
+fn host_loader() -> Option<(PathBuf, OsString)> {
+    ["/lib/ld-linux-aarch64.so.1", "/lib64/ld-linux-x86-64.so.2"].iter().find_map(|l| {
+        let real = Path::new(l).canonicalize().ok()?;
+        Some((real.parent()?.to_path_buf(), real.file_name()?.to_os_string()))
+    })
 }
 
 impl Jail {
@@ -92,6 +108,11 @@ impl Jail {
         }
     }
 
+    /// Whether a server may run on its own image: only gVisor boots another root filesystem.
+    pub fn runs_images(&self) -> bool {
+        matches!(self, Self::Gvisor(_)) && host_loader().is_some()
+    }
+
     /// Linux jails reach the proxy through a socket; Seatbelt and no jail through TCP.
     pub fn uses_socket(&self) -> bool {
         matches!(self, Self::Gvisor(_) | Self::Bwrap)
@@ -103,7 +124,17 @@ impl Jail {
         std::fs::create_dir_all(&dir)?;
         let empty: [PathBuf; 0] = [];
         // Any real port: Seatbelt refuses port 0.
-        let mut argv = self.wrap(&dir, None, None, &empty, &dir, 1);
+        let inside = Inside {
+            shim: &[],
+            dir: &dir,
+            home: None,
+            folder: None,
+            hidden: &empty,
+            sockets: &dir,
+            port: 1,
+            root: None,
+        };
+        let mut argv = self.wrap(&inside);
         argv.extend(["/bin/sh", "-c", "exit 0"].map(OsString::from));
         let out = Command::new(&argv[0]).args(&argv[1..]).output();
         let _ = std::fs::remove_dir_all(&dir);
@@ -118,9 +149,19 @@ impl Jail {
 
     /// The argv a plugin's child starts behind: the jail, then (Linux) the forwarder.
     pub fn prefix(&self, i: &Inside) -> Vec<OsString> {
-        let mut argv = self.wrap(i.dir, i.home, i.folder, i.hidden, i.sockets, i.port);
+        let mut argv = self.wrap(i);
         if self.uses_socket() {
-            argv.extend(i.shim.iter().cloned());
+            match (i.root, i.shim.split_first(), host_loader()) {
+                // In an image, the forwarder runs on the host's loader and libraries.
+                (Some(_), Some((exe, rest)), Some((_, loader))) => {
+                    let name = Path::new(exe).file_name().unwrap_or_default();
+                    argv.push(Path::new(IMAGE_LIB).join(loader).into());
+                    argv.extend(["--library-path".into(), IMAGE_LIB.into()]);
+                    argv.push(Path::new(IMAGE_BIN).join(name).into());
+                    argv.extend(rest.iter().cloned());
+                }
+                _ => argv.extend(i.shim.iter().cloned()),
+            }
             argv.extend([i.dir.join("s").into(), SHIM_PORT.to_string().into(), "--".into()]);
         }
         argv
@@ -128,22 +169,18 @@ impl Jail {
 
     /// The jail around a command. `own` is the plugin's socket folder: visible inside, and the
     /// place its empty stand-ins for hidden folders live.
-    fn wrap(
-        &self,
-        own: &Path,
-        home: Option<&Path>,
-        folder: Option<&Path>,
-        hidden: &[PathBuf],
-        sockets: &Path,
-        port: u16,
-    ) -> Vec<OsString> {
+    fn wrap(&self, i: &Inside) -> Vec<OsString> {
+        let Inside { dir: own, home, folder, hidden, sockets, port, root, shim, .. } = *i;
         // Mounts and profiles need real paths: `homes` is relative to the working folder, and
         // Seatbelt matches /private/var, not the /var symlink.
         let abs = |p: &Path| p.canonicalize().or_else(|_| std::path::absolute(p)).unwrap_or_else(|_| p.to_path_buf());
         let keep: Vec<PathBuf> = [Some(own), home, folder].into_iter().flatten().map(abs).collect();
         let hide: Vec<PathBuf> =
             hidden.iter().map(PathBuf::as_path).chain([sockets]).filter(|h| h.exists()).map(abs).collect();
-        let cwd = home.map(abs).unwrap_or_else(|| PathBuf::from("/tmp"));
+        let cwd = match root {
+            Some((_, Some(workdir))) => workdir.to_path_buf(),
+            _ => home.map(abs).unwrap_or_else(|| PathBuf::from("/tmp")),
+        };
         let mut a: Vec<OsString> = Vec::new();
         match self {
             Self::Gvisor(runsc) => {
@@ -156,8 +193,28 @@ impl Jail {
                 a.extend(["--network=none", "--ignore-cgroups", "--host-uds=open"].map(OsString::from));
                 a.push(format!("--root={}", sockets.join(".runsc").display()).into());
                 a.extend(["do", "-force-overlay=false"].map(OsString::from));
-                for h in &hide {
-                    a.extend(["-volume".into(), format!("{}:{}", void.display(), h.display()).into()]);
+                match root {
+                    // Its own root: nothing of the host is there to hide; the forwarder and the
+                    // libraries it needs are mounted beside the plugin's own folders.
+                    Some((rootfs, _)) => {
+                        a.extend(["-root".into(), rootfs.as_os_str().to_owned()]);
+                        let exe_dir = shim.first().and_then(|e| Path::new(e).parent()).map(abs);
+                        let lib = host_loader().map(|(dir, _)| dir);
+                        for (host, inside) in [(lib, IMAGE_LIB), (exe_dir, IMAGE_BIN)] {
+                            if let Some(host) = host {
+                                let _ = std::fs::create_dir_all(rootfs.join(inside.trim_start_matches('/')));
+                                a.extend(["-volume".into(), format!("{}:{inside}", host.display()).into()]);
+                            }
+                        }
+                        for k in &keep {
+                            let _ = std::fs::create_dir_all(rootfs.join(k.strip_prefix("/").unwrap_or(k)));
+                        }
+                    }
+                    None => {
+                        for h in &hide {
+                            a.extend(["-volume".into(), format!("{}:{}", void.display(), h.display()).into()]);
+                        }
+                    }
                 }
                 for k in &keep {
                     a.extend(["-volume".into(), format!("{}:{}", k.display(), k.display()).into()]);

@@ -33,6 +33,17 @@ RUN set -eu; arch=$(case "${TARGETARCH:-$(dpkg --print-architecture)}" in amd64)
     curl -fsSLo /tmp/gvisor.tar.bz2 "https://storage.googleapis.com/gvisor/releases/release/${GVISOR}/${arch}/gvisor.tar.bz2"; \
     echo "$sum  /tmp/gvisor.tar.bz2" | sha512sum -c -; \
     mkdir /gvisor && tar -xjf /tmp/gvisor.tar.bz2 -C /gvisor runsc gvisor-bin
+# crane: pulls the image a server declares (`upstream.image`) and flattens it into the root
+# filesystem gVisor runs it on. Pinned and checked against the release's checksums.
+ARG CRANE=v0.22.1
+RUN set -eu; arch=$(case "${TARGETARCH:-$(dpkg --print-architecture)}" in amd64) echo x86_64;; arm64) echo arm64;; esac); \
+    case "$arch" in \
+      x86_64) sum=0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0;; \
+      arm64) sum=898c0cff975f898a33e8c4580bdafb0e7c02c7faa33374e946762f97c4ab7110;; \
+    esac; \
+    curl -fsSLo /tmp/crane.tar.gz "https://github.com/google/go-containerregistry/releases/download/${CRANE}/go-containerregistry_Linux_${arch}.tar.gz"; \
+    echo "$sum  /tmp/crane.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/crane.tar.gz -C /gvisor crane
 
 FROM docker.io/library/debian:bookworm-slim
 # bubblewrap: the executor sandbox. git: `composer add <git url>`.

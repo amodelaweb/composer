@@ -251,8 +251,27 @@ pub struct UpstreamSpec {
     /// `host:8443`), `none`, or `learn`. Left out: learn mode, where any public host is allowed
     /// and recorded so the admin page can suggest the list.
     pub network: Option<crate::egress::NetworkSpec>,
+    /// A container image its processes run in (`node:24-bookworm-slim`,
+    /// `ghcr.io/vendor/server:1.2`), for a server that needs a runtime the Composer's own image
+    /// does not have. Without `command` (and `url`), the image's entrypoint runs.
+    pub image: Option<String>,
     #[serde(flatten)]
     pub config: driver::Config,
+}
+
+impl UpstreamSpec {
+    /// The driver's config, with the image's entrypoint as the command when it names none.
+    fn runnable(&self, image: Option<&crate::images::Image>) -> driver::Config {
+        let mut config = self.config.clone();
+        let named = config.contains_key("command") || config.contains_key("url");
+        if self.image.is_some() && !named {
+            let entry = image.map(|i| i.entrypoint.clone()).unwrap_or_default();
+            let (command, args) = entry.split_first().map_or(("", &[][..]), |(c, a)| (c.as_str(), a));
+            config.insert("command".into(), command.into());
+            config.insert("args".into(), args.into());
+        }
+        config
+    }
 }
 
 /// Who answers an upstream's questions while its calls run. Calls to one upstream overlap only
@@ -427,7 +446,8 @@ impl Entry {
 
     /// `mcp-http`, `mcp-sse`, `stdio`, `openapi` or `cli`, as the admin page names them.
     pub fn kind(&self) -> &'static str {
-        drivers::for_config(&self.spec.config).map_or("unknown", |d| d.kind(&self.spec.config))
+        let config = self.spec.runnable(None);
+        drivers::for_config(&config).map_or("unknown", |d| d.kind(&config))
     }
 
     pub fn oauth_spec(&self) -> Option<&oauth::OAuthSpec> {
@@ -535,6 +555,7 @@ impl Entry {
             timeout: None,
             files: BTreeMap::new(),
             network: None,
+            image: None,
             config: Default::default(),
         };
         Entry {
@@ -570,7 +591,15 @@ impl Entry {
     }
 
     async fn connect(&self) -> anyhow::Result<Conn> {
-        let driver = drivers::for_config(&self.spec.config)?;
+        let image = match &self.spec.image {
+            Some(reference) => Some(crate::images::ensure(reference).await?),
+            None => None,
+        };
+        let config = self.spec.runnable(image.as_ref());
+        if config.get("command").is_some_and(|c| c == "") {
+            anyhow::bail!("image {} has no entrypoint: give a command", self.spec.image.as_deref().unwrap_or_default());
+        }
+        let driver = drivers::for_config(&config)?;
         let (token, expires) = self.token().await?;
         // A home of its own: the server's is hidden from jailed processes, and tools that read
         // their session from a file get it written there.
@@ -587,12 +616,20 @@ impl Entry {
             Source::Git(dir) => Some(dir.as_path()),
             Source::Store(_) => None,
         };
-        let net = crate::egress::net_for(&self.name, self.spec.network.as_ref(), home.as_deref(), folder)
-            .context("setting up its network")?;
+        let net =
+            crate::egress::net_for(&self.name, self.spec.network.as_ref(), home.as_deref(), folder, image.as_ref())
+                .context("setting up its network")?;
+        // On its own image, the image's environment (PATH above all) replaces the Composer's.
+        let image_env: Vec<(String, std::ffi::OsString)> =
+            image.iter().flat_map(|i| i.env.iter().map(|(k, v)| (k.clone(), v.into()))).collect();
         let env = {
             let (names, base) = (self.spec.env.clone(), BASE_ENV);
             Arc::new(move || {
                 let mut env = child_env(&base, &names);
+                for (k, v) in &image_env {
+                    env.retain(|(name, _)| name != k);
+                    env.push((k.clone(), v.clone()));
+                }
                 if let Some(h) = &home {
                     env.retain(|(k, _)| k != "HOME");
                     env.push(("HOME".into(), h.clone().into_os_string()));
@@ -610,7 +647,7 @@ impl Entry {
             call_timeout,
             net,
         };
-        let connected = driver.connect(&self.spec.config, setup).await?;
+        let connected = driver.connect(&config, setup).await?;
         *self.tools.write().expect("tools lock") = Ok(connected.tools);
         *self.version.write().expect("version lock") = connected.version;
         Ok(Conn { session: Arc::from(connected.session), expires })
@@ -1175,6 +1212,28 @@ mod tests {
             (Arc::new(|_| Answer::unavailable()), Arc::new(|_| Answer::unavailable()));
         assert!(timed(vec![Some(a), Some(b)]).await >= 800);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_server_on_an_image_runs_its_entrypoint_unless_it_names_a_command() {
+        let spec = |yaml: &str| serde_norway::from_str::<super::UpstreamSpec>(yaml).unwrap();
+        let image = crate::images::Image {
+            reference: "ghcr.io/x/totem:2".into(),
+            rootfs: "/r".into(),
+            env: vec![],
+            entrypoint: vec!["node".into(), "dist/server.js".into()],
+            workdir: Some("/app".into()),
+        };
+        let bare = spec("image: ghcr.io/x/totem:2\n");
+        assert_eq!(
+            serde_json::Value::Object(bare.runnable(Some(&image))),
+            serde_json::json!({"command": "node", "args": ["dist/server.js"]})
+        );
+        assert!(super::drivers::for_config(&bare.runnable(None)).is_ok(), "known as stdio before it is pulled");
+        let named = spec("image: node:24-bookworm-slim\ncommand: npx\nargs: [-y, totem, start]\n");
+        assert_eq!(named.runnable(Some(&image))["command"], "npx", "a named command wins");
+        let plain = spec("command: npx\n");
+        assert_eq!(plain.runnable(None), plain.config, "no image, no change");
     }
 
     #[test]

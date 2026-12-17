@@ -318,11 +318,14 @@ fn message(title: &str, body: &str) -> Html<String> {
 
 #[derive(Deserialize)]
 struct DetectArgs {
+    #[serde(default)]
     input: String,
+    /// A container image the server runs in.
+    image: Option<String>,
 }
 
 async fn detect_kind(Json(a): Json<DetectArgs>) -> Json<composer_sdk::Detected> {
-    Json(registry::drivers::detect(&a.input).await)
+    Json(registry::drivers::detect(&a.input, a.image.as_deref()).await)
 }
 
 fn summary(e: &Entry) -> Value {

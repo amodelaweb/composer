@@ -45,6 +45,12 @@ jobs:
           sudo tar -xjf /tmp/gvisor.tar.bz2 -C /usr/local/bin runsc gvisor-bin
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           echo COMPOSER_TEST_GVISOR=1 >> "$GITHUB_ENV"
+      # crane pulls the images servers declare; the gVisor test runs a server from one.
+      - if: runner.os == 'Linux'
+        run: |
+          curl -fsSLo /tmp/crane.tar.gz "https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  /tmp/crane.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/crane.tar.gz -C /usr/local/bin crane
       # The extension API's acceptance test builds the Go example extension.
       - uses: actions/setup-go@v5
         with:

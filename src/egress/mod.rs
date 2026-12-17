@@ -180,15 +180,18 @@ pub fn current() -> Option<Arc<Egress>> {
 }
 
 /// How plugin `name` reaches the network: through the server's egress if it runs, else open.
-/// `home` and `folder` (its files in git) stay visible to its children.
+/// `home` and `folder` (its files in git) stay visible to its children; `image`, when the
+/// server has one, is the root they run on.
 pub fn net_for(
     name: &str,
     spec: Option<&NetworkSpec>,
     home: Option<&Path>,
     folder: Option<&Path>,
+    image: Option<&crate::images::Image>,
 ) -> std::io::Result<composer_sdk::Net> {
     match current() {
-        Some(e) => e.net(name, Policy::of(spec), home, folder),
+        Some(e) => e.net(name, Policy::of(spec), home, folder, image),
+        None if image.is_some() => Err(std::io::Error::other("a server with an image runs only on a Composer server")),
         None => Ok(composer_sdk::Net::open()),
     }
 }
@@ -236,7 +239,14 @@ impl Egress {
         policy: Policy,
         home: Option<&Path>,
         folder: Option<&Path>,
+        image: Option<&crate::images::Image>,
     ) -> std::io::Result<composer_sdk::Net> {
+        if image.is_some() && !self.jail.runs_images() {
+            return Err(std::io::Error::other(format!(
+                "{plugin} runs on its own image, which needs the gVisor jail (this server uses {})",
+                self.jail.name()
+            )));
+        }
         self.policies.write().expect("policies lock").insert(plugin.to_string(), policy);
         let token = self.token(plugin);
         let tcp = format!("http://{plugin}:{token}@127.0.0.1:{}", self.port);
@@ -262,6 +272,7 @@ impl Egress {
             hidden: &self.hidden,
             sockets: &self.sockets,
             port: self.port,
+            root: image.map(|i| (i.rootfs.as_path(), i.workdir.as_deref().map(Path::new))),
         });
         // Out of the Composer's folder, which the jail hides: the plugin's home, else /tmp.
         let cwd = Some(

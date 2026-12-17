@@ -251,8 +251,9 @@ pub(crate) async fn mcp_command(input: &str, net: &composer_sdk::Net) -> Detecte
     let upstream = json!({"command": cmd, "args": args});
     let mut command = net.command(cmd);
     command.args(args).stderr(std::process::Stdio::null());
+    // The host's, unless the jail set them (a server on its own image has its own PATH).
     for k in ["PATH", "HOME", "TMPDIR"] {
-        if let Some(v) = std::env::var_os(k) {
+        if let Some(v) = std::env::var_os(k).filter(|_| !net.env.iter().any(|(n, _)| n == k)) {
             command.env(k, v);
         }
     }

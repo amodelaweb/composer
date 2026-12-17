@@ -115,13 +115,13 @@ mod live {
         let port = origin().await;
 
         // Learning never reaches the Composer's own machine.
-        let learner = e.net("proxy-learner", Policy::Learn, None, None).unwrap();
+        let learner = e.net("proxy-learner", Policy::Learn, None, None, None).unwrap();
         let r = learner.http.get(format!("http://127.0.0.1:{port}/")).send().await.unwrap();
         assert_eq!(r.status(), 403);
         assert!(r.text().await.unwrap().contains("private address"));
 
         // A listed host goes through, by the name listed only.
-        let lister = e.net("proxy-lister", listed(&format!("localhost:{port}")), None, None).unwrap();
+        let lister = e.net("proxy-lister", listed(&format!("localhost:{port}")), None, None, None).unwrap();
         let r = lister.http.get(format!("http://localhost:{port}/x?y=1")).send().await.unwrap();
         assert_eq!((r.status().as_u16(), r.text().await.unwrap()), (200, "hello".to_string()));
         let r = lister.http.get(format!("http://127.0.0.1:{port}/")).send().await.unwrap();
@@ -190,7 +190,7 @@ mod live {
             std::fs::create_dir_all(&data).unwrap();
             std::fs::write(data.join("composer.db"), "secret").unwrap();
             let e = Egress::new(None, jail.clone(), vec![data.clone()], test_shim()).await.unwrap();
-            let mut net = e.net(&name, listed(&format!("localhost:{port}")), Some(&home), None).unwrap();
+            let mut net = e.net(&name, listed(&format!("localhost:{port}")), Some(&home), None, None).unwrap();
             net.env.push(("COMPOSER_EGRESS_SHIM".into(), "1".into()));
             let script = format!(
                 "curl -s -m 10 http://localhost:{port}/via-proxy; echo; \
@@ -222,5 +222,41 @@ mod live {
             assert_eq!(std::fs::read_to_string(data.join("composer.db")).unwrap(), "secret");
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    /// A server on its own image: busybox's userland, not the host's, with the network still
+    /// only through the proxy and its home still its own. Needs gVisor and crane (CI).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_runs_on_its_own_image() {
+        let Some(runsc) = jails().into_iter().find_map(|j| match j {
+            Jail::Gvisor(r) => Some(r),
+            _ => None,
+        }) else {
+            return;
+        };
+        let base = std::env::temp_dir().join(format!("composer-image-test-{}", std::process::id()));
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let image = crate::images::ensure_in(&base.join("images"), "docker.io/library/busybox:1.36").await.unwrap();
+        let port = origin().await;
+        let e = Egress::new(None, Jail::Gvisor(runsc), vec![], test_shim()).await.unwrap();
+        let mut net = e.net("imaged", listed(&format!("localhost:{port}")), Some(&home), None, Some(&image)).unwrap();
+        net.env.push(("COMPOSER_EGRESS_SHIM".into(), "1".into()));
+        let script = format!(
+            "busybox | head -1; wget -qO- http://localhost:{port}/via-proxy; echo; echo kept > {home}/note",
+            home = home.display()
+        );
+        let path = image.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).unwrap();
+        let out = net.command("/bin/sh").args(["-c", &script]).env("PATH", path).output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty() && !l.starts_with("running ")).collect();
+        assert!(
+            lines.first().is_some_and(|l| l.starts_with("BusyBox v1.36")),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(lines.get(1), Some(&"hello"), "{stdout}");
+        assert_eq!(std::fs::read_to_string(home.join("note")).unwrap(), "kept\n");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
