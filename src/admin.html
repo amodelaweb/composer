@@ -261,7 +261,7 @@
         <label class="field" style="flex:1 1 220px">New workspace<input id="ws-new" placeholder="research"></label>
         <button class="primary" id="ws-create">Create</button></div>
         <div class="err" id="ws-err"></div></section>
-      <div id="ws-list"></div>
+      <div id="ws-list" style="display:flex;flex-direction:column;gap:16px"></div>
     </div>
 
     <div class="page" data-view="people" hidden>
@@ -813,7 +813,7 @@ async function loadMine() {
     const signIn = (s.oauth || s.signinAdapter) && h("button", { class: s.signIn || (s.missing || []).length ? "primary" : "", onclick: () => signInAgain(s.name) }, "Sign in");
     const err = h("div", { class: "err" });
     const keys = s.secrets.map((name) => {
-      const value = h("input", { type: "password", autocomplete: "off", placeholder: (s.missing || []).includes(name) ? "not set" : "set · enter to replace", "aria-label": name });
+      const value = h("input", { type: "password", autocomplete: "off", placeholder: (s.missing || []).includes(name) ? "not set" : "set · enter to replace", "aria-label": name, style: "flex:1 1 260px" });
       const save = h("button", { onclick: () => busy(save, err, async () => { await api("PUT", "/secrets/" + encodeURIComponent(name), { value: value.value }); value.value = ""; await loadMine(); }) }, "Save");
       return h("div", { class: "row" }, h("span", { class: "name", style: "min-width:200px" }, name), value, save);
     });
