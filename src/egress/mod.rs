@@ -278,7 +278,11 @@ impl Egress {
         let cwd = Some(
             home.map_or_else(|| PathBuf::from("/tmp"), |h| std::path::absolute(h).unwrap_or_else(|_| h.to_path_buf())),
         );
-        Ok(composer_sdk::Net { prefix, env: proxy_env(&proxy_url), http, cwd })
+        let mut env = proxy_env(&proxy_url);
+        if let Some(workdir) = image.and_then(|i| i.workdir.as_deref()) {
+            env.push((jail::SHIM_CWD.into(), workdir.into()));
+        }
+        Ok(composer_sdk::Net { prefix, env, http, cwd })
     }
 
     fn token(&self, plugin: &str) -> String {
