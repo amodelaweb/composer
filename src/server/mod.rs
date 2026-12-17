@@ -1008,7 +1008,11 @@ fn failed(error: String) -> CallToolResponse {
 /// A run's `{result, error, logs}` as structured content (views and scripts read that), with
 /// text that reads well where a client shows it raw: the result alone, or `Error: …`, then
 /// logs only when there are any.
-fn run_result(body: Value) -> CallToolResult {
+fn run_result(mut body: Value) -> CallToolResult {
+    // A run has a result or an error: the empty one is left out, not sent as null.
+    if let Some(o) = body.as_object_mut() {
+        o.retain(|k, v| !(v.is_null() && (k == "result" || k == "error")));
+    }
     let text = readable(&body);
     let mut out = CallToolResult::structured(body);
     out.content = vec![rmcp::model::ContentBlock::text(text)];
@@ -2054,6 +2058,10 @@ mod wire {
         assert_eq!(super::readable(&json!({"result": {"a": 1}, "error": null, "logs": []})), r#"{"a":1}"#);
         assert_eq!(super::readable(&json!({"result": "done", "error": null, "logs": ["x"]})), "done\n\nLogs:\nx");
         assert_eq!(super::readable(&json!({"result": null, "error": "boom", "logs": []})), "Error: boom");
+        let ok = super::run_result(json!({"result": {"a": 1}, "error": null, "logs": []}));
+        assert_eq!(ok.structured_content, Some(json!({"result": {"a": 1}, "logs": []})));
+        let failed = super::run_result(json!({"result": null, "error": "boom", "logs": []}));
+        assert_eq!(failed.structured_content, Some(json!({"error": "boom", "logs": []})));
         let args = super::describe_args(&json!({"to": "a@x.com", "body": "line 1\nline 2", "n": 3}));
         assert_eq!(args, "  body: line 1 ⏎ line 2\n  n: 3\n  to: a@x.com");
         assert_eq!(super::describe_args(&json!({})), "  (no arguments)");
