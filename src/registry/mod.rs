@@ -1114,7 +1114,8 @@ impl Registry {
 
 /// Where upstreams with `files` get their homes: `COMPOSER_HOMES`, else `homes` beside the data.
 /// Runs `login` in the server's jail unless it already ran with this input: the input goes in
-/// on stdin, and a hash of it is kept in the home once it succeeds.
+/// on stdin, and a hash of it is kept in the home once it succeeds. Without its secrets it
+/// does not run.
 async fn run_login(
     name: &str,
     login: &LoginSpec,
@@ -1123,8 +1124,16 @@ async fn run_login(
     env: &driver::ChildEnv,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
+    // No value yet: nothing to log in with, so the server starts as it is (it may hold a
+    // login already), and the admin page asks for the value.
     let input = match &login.input {
-        Some(t) => crate::signin::render(t, crate::secrets::lookup).context("its login")?,
+        Some(t) => match crate::signin::render(t, crate::secrets::lookup) {
+            Ok(text) => text,
+            Err(e) => {
+                tracing::info!("upstream {name}: no login yet ({e})");
+                return Ok(());
+            }
+        },
         None => String::new(),
     };
     let what = serde_json::json!([login.command, login.args, input]).to_string();
@@ -1329,7 +1338,8 @@ mod tests {
             let (home, net, env) = (home.clone(), &net, env.clone());
             async move { super::run_login("t", &l, &home, net, &env).await }
         };
-        assert!(format!("{:#}", run(append.clone()).await.unwrap_err()).contains("sign in first"), "no value yet");
+        run(append.clone()).await.unwrap();
+        assert!(!home.join("got").exists(), "no value yet: nothing runs, and the server starts as it is");
         unsafe { std::env::set_var("LOGIN_TEST_COOKIE", "c1") };
         run(append.clone()).await.unwrap();
         run(append.clone()).await.unwrap();
