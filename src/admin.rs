@@ -93,6 +93,12 @@ impl Admin {
         }
     }
 
+    /// The sign-in adapters' URLs, by `COMPOSER_ADAPTER_<NAME>` (`signin.rs`).
+    pub fn with_adapters(mut self, adapters: BTreeMap<String, String>) -> Self {
+        self.signins = crate::signin::Sessions::new(adapters);
+        self
+    }
+
     /// Lets the page show runs, metrics and events.
     pub fn with_activity(mut self, run_log: Arc<crate::telemetry::RunLog>, bus: Arc<crate::events::Bus>) -> Self {
         self.run_log = Some(run_log);
@@ -2231,12 +2237,7 @@ mod tests {
                 ),
         )
         .await;
-        // SAFETY: test-only variables read by this process's sign-in code.
         let dir = std::env::temp_dir().join(format!("composer-adapter-{}", std::process::id()));
-        unsafe {
-            std::env::set_var("COMPOSER_ADAPTER_TESTSITE", &adapter);
-            std::env::set_var("COMPOSER_HOMES", dir.join("homes"));
-        }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("site")).unwrap();
         // The tool reads its session from a file the Composer writes from the captured secret.
@@ -2245,9 +2246,10 @@ mod tests {
             "name: site\nsignin: { adapter: testsite, start: https://site.test/login }\nupstream:\n  env: [SITE_TOKEN]\n  files: { .site/token: '{{ SITE_TOKEN }}' }\n  cli:\n    - name: whoami\n      argv: [/bin/sh, -c, 'printf \"{\\\"token\\\": \\\"%s\\\"}\" \"$(cat $HOME/.site/token)\"']\nrisk: { whoami: read }\n",
         )
         .unwrap();
-        let registry = Arc::new(Registry::read(&dir).unwrap());
+        let registry = Arc::new(Registry::read(&dir, dir.join("homes")).unwrap());
         let auth = Arc::new(Auth::from_config(AuthConfig::default(), None, Some(APPROVER.into())).unwrap());
-        let admin = Arc::new(Admin::new(registry.clone(), shared_secrets(), auth));
+        let adapters = std::collections::BTreeMap::from([("COMPOSER_ADAPTER_TESTSITE".to_string(), adapter)]);
+        let admin = Arc::new(Admin::new(registry.clone(), shared_secrets(), auth).with_adapters(adapters));
         let base = serve(api(admin.clone()).merge(public(admin.clone()))).await;
 
         let (status, started) =
@@ -2292,7 +2294,7 @@ mod tests {
         // Reconnected with the session in its home: the tool runs and reads it.
         let tools = registry.entries()[0].discover(None).await.unwrap();
         crate::registry::write_pins(&registry.entries()[0], &tools).unwrap();
-        let fresh = Registry::read(&dir).unwrap();
+        let fresh = Registry::read(&dir, dir.join("homes")).unwrap();
         fresh.entries()[0].discover(None).await.unwrap();
         let out = fresh.call("default", "site", "whoami", json!({}), None).await.unwrap();
         assert_eq!(out, json!({"token": "tok-42"}));
@@ -2708,8 +2710,7 @@ mod tests {
 
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
-        // SAFETY: test-only variable read by this test's login; no other test reads it.
-        unsafe { std::env::set_var("COMPOSER_TEST_IDP_SECRET", "idp-secret") };
+        shared_secrets().set_for(None, "COMPOSER_TEST_IDP_SECRET", "idp-secret", "test").unwrap();
         let config: AuthConfig = serde_norway::from_str(&format!(
             "resource: {base}\noidc:\n  - name: authentik\n    issuer: {idp}/application/o/composer/\n    audience: [composer]\n    scopes_claim: groups\n    grants: {{ infra-admin: [search, execute, approve], staff: [search] }}\nlogin:\n  provider: authentik\n  client_id: composer\n  client_secret_env: COMPOSER_TEST_IDP_SECRET\n"
         ))

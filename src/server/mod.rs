@@ -2125,7 +2125,7 @@ mod wire {
             "name: lab\nworkspaces: [research]\nupstream:\n  cli:\n    - name: add\n      argv: [/bin/echo, '{\"logged\": \"{text}\"}']\n      params: { text: {} }\nrisk: { add: write-soft }\nautonomy: { add: approve }\n",
         )
         .unwrap();
-        let unpinned = Registry::read(&dir).unwrap();
+        let unpinned = Registry::read(&dir, "homes".into()).unwrap();
         for entry in unpinned.entries() {
             let tools = entry.discover(None).await.unwrap();
             crate::registry::write_pins(&entry, &tools).unwrap();
@@ -2174,7 +2174,7 @@ mod wire {
             std::fs::write(dir.join("scripts").join(file), text).unwrap();
         }
 
-        let registry = Arc::new(Registry::load(&dir).await.unwrap());
+        let registry = Arc::new(Registry::read(&dir, "homes".into()).unwrap().connect_all().await);
         let store = crate::memory::open("memory").unwrap();
         let library = crate::scripts::Library::new(dir.join("scripts"), store.clone());
         let run_log = Arc::new(RunLog::new(store.clone()));
@@ -3306,10 +3306,10 @@ mod wire {
                 format!("name: vault\nupstream: {{ url: \"http://{up_addr}/mcp\" }}\nrisk: {{ guarded: read }}\n"),
             )
             .unwrap();
-            let unpinned = Registry::read(&dir).unwrap();
+            let unpinned = Registry::read(&dir, "homes".into()).unwrap();
             let tools = unpinned.entries()[0].discover(None).await.unwrap();
             crate::registry::write_pins(&unpinned.entries()[0], &tools).unwrap();
-            let registry = Arc::new(Registry::load(&dir).await.unwrap());
+            let registry = Arc::new(Registry::read(&dir, "homes".into()).unwrap().connect_all().await);
 
             let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen = asked.clone();
@@ -3338,7 +3338,7 @@ mod wire {
             format!("name: vault\nupstream: {{ url: \"http://127.0.0.1:{port}/mcp\" }}\nrisk: {{ guarded: read }}\n"),
         )
         .unwrap();
-        let registry = Registry::load(&dir).await.unwrap();
+        let registry = Registry::read(&dir, "homes".into()).unwrap().connect_all().await;
         assert!(registry.entries()[0].snapshot().is_err());
 
         let up = StreamableHttpService::new(

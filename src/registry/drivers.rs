@@ -97,11 +97,11 @@ mod tests {
         )
         .unwrap();
         // Reviewed like any plugin: its tools run only once pinned.
-        let first = Registry::load(&root.join("plugins")).await.unwrap();
+        let first = Registry::read(&root.join("plugins"), "homes".into()).unwrap().connect_all().await;
         let entry = first.entries()[0].clone();
         assert_eq!(entry.kind(), "echo");
         write_pins(&entry, &entry.discover(None).await.unwrap()).unwrap();
-        let registry = Registry::load(&root.join("plugins")).await.unwrap();
+        let registry = Registry::read(&root.join("plugins"), "homes".into()).unwrap().connect_all().await;
         let call = |tool: &'static str, args: serde_json::Value| registry.call("default", "greeter", tool, args, None);
 
         assert_eq!(call("echo", json!({"text": "world"})).await.unwrap(), json!({"text": "hello world"}));

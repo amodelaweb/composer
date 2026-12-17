@@ -99,7 +99,7 @@ pub fn list_official() {
     println!("Also: composer add <path> | <git url>[#subdir]");
 }
 
-pub async fn add(plugins: &Path, source: &str) -> anyhow::Result<()> {
+pub async fn add(plugins: &Path, source: &str, homes: PathBuf) -> anyhow::Result<()> {
     let source = parse_source(source);
     let (text, readme, files) = fetch(&source)?;
     let manifest: Manifest = serde_norway::from_str(&text).context("parsing manifest.yaml")?;
@@ -186,7 +186,7 @@ pub async fn add(plugins: &Path, source: &str) -> anyhow::Result<()> {
         println!("Finish the steps marked `need`, then run `composer pin {name}`.");
         return Ok(());
     }
-    let registry = Registry::read(plugins)?;
+    let registry = Registry::read(plugins, homes)?;
     let entries = registry.entries();
     let entry = entries.iter().find(|e| e.name == name).context("installed plugin not found")?;
     let tools = entry.discover_any().await.with_context(|| format!("connecting to {name}"))?;

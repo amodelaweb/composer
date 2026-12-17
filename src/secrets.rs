@@ -271,8 +271,10 @@ mod tests {
 
     #[test]
     fn the_master_key_never_reaches_an_upstream() {
-        // SAFETY: test-only variable, read back only through `lookup` here.
-        unsafe { std::env::set_var("COMPOSER_SECRET_KEY", KEY) };
+        // Stored, so only the refusal keeps them from an upstream.
+        let shared = super::test_store();
+        shared.set_for(None, "COMPOSER_SECRET_KEY", KEY, "test").unwrap();
+        shared.set_for(None, "COMPOSER_APPROVER_TOKEN", "approver", "test").unwrap();
         assert_eq!(super::lookup("COMPOSER_SECRET_KEY"), None);
         assert_eq!(super::lookup_for(None, "COMPOSER_APPROVER_TOKEN"), None);
     }

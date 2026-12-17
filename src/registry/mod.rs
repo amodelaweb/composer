@@ -69,14 +69,14 @@ pub struct Stored {
 }
 
 impl Stored {
-    pub fn entry(&self) -> anyhow::Result<Entry> {
+    pub fn entry(&self, homes: &Path) -> anyhow::Result<Entry> {
         let m: Manifest = serde_json::from_value(self.manifest.clone()).context("parsing the manifest")?;
-        entry_from(m, self.pins.clone(), Source::Store(self.files.clone()))
+        entry_from(m, self.pins.clone(), Source::Store(self.files.clone()), homes)
     }
 }
 
 /// One plugin folder: manifest, pins and adapters. `None` when it has no manifest.
-fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
+fn read_entry(plugin_dir: &Path, homes: &Path) -> anyhow::Result<Option<Entry>> {
     let path = plugin_dir.join("manifest.yaml");
     if !path.is_file() {
         return Ok(None);
@@ -88,10 +88,10 @@ fn read_entry(plugin_dir: &Path) -> anyhow::Result<Option<Entry>> {
         Ok(s) => serde_json::from_str(&s).with_context(|| format!("parsing {}", pins_path.display()))?,
         Err(_) => BTreeMap::new(),
     };
-    entry_from(m, pins, Source::Git(plugin_dir.to_path_buf())).map(Some)
+    entry_from(m, pins, Source::Git(plugin_dir.to_path_buf()), homes).map(Some)
 }
 
-fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source) -> anyhow::Result<Entry> {
+fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes: &Path) -> anyhow::Result<Entry> {
     if RESERVED.contains(&namespace(&m.name).as_str()) {
         anyhow::bail!("plugin {} would shadow the built-in `{}` namespace; rename it", m.name, namespace(&m.name));
     }
@@ -137,6 +137,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source) -> an
         provides_calls,
         namespace: namespace(&m.name),
         asker: Arc::default(),
+        homes: homes.to_path_buf(),
         name: m.name,
         source,
         risk: m.risk,
@@ -422,6 +423,8 @@ pub struct Entry {
     /// What its tools without an output schema returned so far, by tool (`crate::shapes`).
     pub shapes: RwLock<BTreeMap<String, Value>>,
     spec: UpstreamSpec,
+    /// The folder its home goes in, as `<homes>/<name>`.
+    homes: PathBuf,
     /// Last discovered definitions, or why discovery failed.
     pub tools: RwLock<Result<Vec<Tool>, String>>,
     /// Version the upstream reports (MCP serverInfo, OpenAPI info.version); scripts pin against it.
@@ -691,6 +694,7 @@ impl Entry {
             refused: Default::default(),
             personal: false,
             asker: Arc::default(),
+            homes: PathBuf::from("homes"),
         }
     }
 
@@ -735,8 +739,8 @@ impl Entry {
         // Absolute: children start in it, so a relative HOME would point inside itself.
         // Each person's own on a personal server: its files and login hold their session.
         let dir = match owner {
-            None => homes_dir().join(&self.name),
-            Some(o) => homes_dir().join(&self.name).join(format!("u-{}", &hex::encode(Sha256::digest(o))[..16])),
+            None => self.homes.join(&self.name),
+            Some(o) => self.homes.join(&self.name).join(format!("u-{}", &hex::encode(Sha256::digest(o))[..16])),
         };
         let home = (jailed || !self.spec.files.is_empty() || self.spec.login.is_some())
             .then(|| std::path::absolute(dir))
@@ -838,7 +842,6 @@ pub enum Pre<'a> {
     Planned,
 }
 
-#[derive(Default)]
 pub struct Registry {
     /// Changes at runtime when the admin page adds or removes a server; readers take a snapshot.
     entries: RwLock<Vec<Arc<Entry>>>,
@@ -852,6 +855,14 @@ pub struct Registry {
     pub tags: crate::tags::Tags,
     /// Where the plugins added at runtime are kept; none in a git-only registry (CLI, tests).
     store: Option<Arc<dyn crate::memory::MemoryStore>>,
+    /// Where upstreams with `files`, a `login` or a jail get their homes (`COMPOSER_HOMES`).
+    homes: PathBuf,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::from_entries(vec![])
+    }
 }
 
 impl Registry {
@@ -864,6 +875,7 @@ impl Registry {
             leases: Default::default(),
             tags: Default::default(),
             store: None,
+            homes: PathBuf::from("homes"),
         }
     }
 
@@ -876,7 +888,10 @@ impl Registry {
                 tracing::warn!("plugin {}: the stored copy is hidden by the folder in git", item.key);
                 continue;
             }
-            match serde_json::from_value::<Stored>(item.value).map_err(anyhow::Error::from).and_then(|s| s.entry()) {
+            match serde_json::from_value::<Stored>(item.value)
+                .map_err(anyhow::Error::from)
+                .and_then(|s| s.entry(&self.homes))
+            {
                 Ok(e) => entries.push(Arc::new(e)),
                 Err(err) => tracing::warn!("plugin {} in the store: {err:#}", item.key),
             }
@@ -931,7 +946,7 @@ impl Registry {
 
     /// Checks `plugin`, keeps it in the store and connects it. A plugin in git is not replaced.
     pub async fn save(&self, plugin: Stored) -> anyhow::Result<Arc<Entry>> {
-        let entry = plugin.entry()?;
+        let entry = plugin.entry(&self.homes)?;
         if self.entries().iter().any(|e| e.name == entry.name && e.source.in_git()) {
             bail!("{} is kept in git; change it there", entry.name);
         }
@@ -962,8 +977,8 @@ impl Registry {
     /// Reads `entry` again from where it came from and reconnects it.
     pub async fn refresh(&self, entry: &Entry) -> anyhow::Result<Arc<Entry>> {
         let fresh = match &entry.source {
-            Source::Git(dir) => read_entry(dir)?.context("no manifest.yaml")?,
-            Source::Store(_) => self.stored(&entry.name)?.context("no longer stored")?.entry()?,
+            Source::Git(dir) => read_entry(dir, &self.homes)?.context("no manifest.yaml")?,
+            Source::Store(_) => self.stored(&entry.name)?.context("no longer stored")?.entry(&self.homes)?,
         };
         Ok(self.put_entry(fresh).await)
     }
@@ -1023,18 +1038,18 @@ impl Registry {
         all.len() != before
     }
 
-    /// Reads manifests and pins without connecting.
-    pub fn read(dir: &Path) -> anyhow::Result<Self> {
+    /// Reads manifests and pins without connecting; its servers' homes go in `homes`.
+    pub fn read(dir: &Path, homes: PathBuf) -> anyhow::Result<Self> {
         let mut entries = Vec::new();
         if dir.exists() {
             for item in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-                if let Some(entry) = read_entry(&item?.path())? {
+                if let Some(entry) = read_entry(&item?.path(), &homes)? {
                     entries.push(entry);
                 }
             }
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Self::from_entries(entries))
+        Ok(Self { homes, ..Self::from_entries(entries) })
     }
 
     /// Reconnects every upstream that reads secret `name`, so a new value (a sign-in pasted on
@@ -1074,11 +1089,6 @@ impl Registry {
             }
         });
         futures::future::join_all(attempts).await;
-    }
-
-    /// Reads the manifests in git and connects to every upstream at once.
-    pub async fn load(dir: &Path) -> anyhow::Result<Self> {
-        Ok(Self::read(dir)?.connect_all().await)
     }
 
     /// Connects to every upstream at once. A failing upstream is recorded, never fatal.
@@ -1289,7 +1299,6 @@ impl Registry {
     }
 }
 
-/// Where upstreams with `files` get their homes: `COMPOSER_HOMES`, else `homes` beside the data.
 /// Runs `login` in the server's jail unless it already ran with this input: the input goes in
 /// on stdin, and a hash of it is kept in the home once it succeeds. Without its secrets it
 /// does not run.
@@ -1362,10 +1371,6 @@ fn shapes_in(store: &dyn crate::memory::MemoryStore, name: &str) -> BTreeMap<Str
 
 fn retag_in(store: &dyn crate::memory::MemoryStore, name: &str) -> Option<Retag> {
     store.get(RETAGS, name).ok().flatten().and_then(|i| serde_json::from_value(i.value).ok())
-}
-
-fn homes_dir() -> PathBuf {
-    std::env::var("COMPOSER_HOMES").map_or_else(|_| PathBuf::from("homes"), PathBuf::from)
 }
 
 /// PATH, HOME, TMPDIR and the variables the manifest names; nothing else reaches a child.
@@ -1474,10 +1479,10 @@ mod tests {
             "name: slow\nupstream:\n  cli:\n    - name: wait\n      argv: [/bin/sh, -c, 'sleep 0.4; echo {}']\nrisk: { wait: read }\n",
         )
         .unwrap();
-        for entry in Registry::read(&dir).unwrap().entries() {
+        for entry in Registry::read(&dir, "homes".into()).unwrap().entries() {
             write_pins(&entry, &entry.discover(None).await.unwrap()).unwrap();
         }
-        let registry = Arc::new(Registry::read(&dir).unwrap());
+        let registry = Arc::new(Registry::read(&dir, "homes".into()).unwrap());
         let timed = |asks: Vec<Option<Arc<AskFn>>>| {
             let registry = registry.clone();
             async move {
@@ -1606,7 +1611,7 @@ mod tests {
         put("notes", cli("notes"));
         put("weather", cli("weather"));
         put("broken", json!({"name": "broken"}));
-        let registry = Registry::read(&dir).unwrap().with_store(store.clone()).unwrap();
+        let registry = Registry::read(&dir, "homes".into()).unwrap().with_store(store.clone()).unwrap();
         let names: Vec<(String, bool)> =
             registry.entries().iter().map(|e| (e.name.clone(), e.source.in_git())).collect();
         assert_eq!(names, [("notes".to_string(), true), ("weather".to_string(), false)]);
@@ -1638,7 +1643,9 @@ mod tests {
         let bad = |tags: &str| {
             let m: super::Manifest =
                 serde_norway::from_str(&format!("name: x\nupstream: {{ command: x }}\n{tags}")).unwrap();
-            super::entry_from(m, BTreeMap::new(), super::Source::Store(BTreeMap::new())).err().map(|e| e.to_string())
+            super::entry_from(m, BTreeMap::new(), super::Source::Store(BTreeMap::new()), "homes".as_ref())
+                .err()
+                .map(|e| e.to_string())
         };
         assert!(bad("tags: [Finance]").unwrap().contains("lower-case"));
         assert!(bad("tool_tags: { a: [\"no spaces\"] }").unwrap().contains("lower-case"));

@@ -38,12 +38,9 @@ pub struct SigninSpec {
     pub settings: Map<String, Value>,
 }
 
-/// The adapter's base URL, from `COMPOSER_ADAPTER_<NAME>`.
-pub fn adapter_url(name: &str) -> anyhow::Result<String> {
-    let var = format!("COMPOSER_ADAPTER_{}", name.to_ascii_uppercase().replace('-', "_"));
-    std::env::var(&var)
-        .map(|u| u.trim_end_matches('/').to_string())
-        .with_context(|| format!("sign-in adapter {name:?} is not configured: set {var} to its URL"))
+/// The `COMPOSER_ADAPTER_<NAME>` variables of the environment, read once at start.
+pub fn adapters_from_env() -> BTreeMap<String, String> {
+    std::env::vars().filter(|(k, _)| k.starts_with("COMPOSER_ADAPTER_")).collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -78,12 +75,29 @@ pub struct Session {
 }
 
 #[derive(Default)]
-pub struct Sessions(Mutex<HashMap<String, Session>>);
+pub struct Sessions {
+    /// Adapter URLs by variable, `COMPOSER_ADAPTER_<NAME>`.
+    adapters: BTreeMap<String, String>,
+    live: Mutex<HashMap<String, Session>>,
+}
 
 impl Sessions {
+    pub fn new(adapters: BTreeMap<String, String>) -> Self {
+        Self { adapters, live: Mutex::default() }
+    }
+
+    /// The adapter's base URL, from `COMPOSER_ADAPTER_<NAME>`.
+    fn adapter_url(&self, name: &str) -> anyhow::Result<String> {
+        let var = format!("COMPOSER_ADAPTER_{}", name.to_ascii_uppercase().replace('-', "_"));
+        self.adapters
+            .get(&var)
+            .map(|u| u.trim_end_matches('/').to_string())
+            .with_context(|| format!("sign-in adapter {name:?} is not configured: set {var} to its URL"))
+    }
+
     /// Starts a sign-in for `plugin` at its adapter; returns the session id.
     pub async fn start(&self, plugin: &str, spec: &SigninSpec) -> anyhow::Result<String> {
-        let base = adapter_url(&spec.adapter)?;
+        let base = self.adapter_url(&spec.adapter)?;
         let res: Value = reqwest::Client::new()
             .post(format!("{base}/sessions"))
             .json(&json!({"plugin": plugin, "settings": spec.settings}))
@@ -106,17 +120,17 @@ impl Sessions {
             base,
             started: Instant::now(),
         };
-        self.0.lock().expect("sessions lock").insert(id.clone(), session);
+        self.live.lock().expect("sessions lock").insert(id.clone(), session);
         Ok(id)
     }
 
     pub fn get(&self, id: &str) -> Option<Session> {
-        self.0.lock().expect("sessions lock").get(id).cloned()
+        self.live.lock().expect("sessions lock").get(id).cloned()
     }
 
     /// The adapter URL behind `/admin/signin/{id}/{rest}`, for a session still waiting.
     pub fn view_url(&self, id: &str, rest: &str) -> Option<String> {
-        let all = self.0.lock().expect("sessions lock");
+        let all = self.live.lock().expect("sessions lock");
         let s = all.get(id).filter(|s| s.state == State::Waiting)?;
         Some(format!("{}/view/{id}/{}", s.base, rest.trim_start_matches('/')))
     }
@@ -160,7 +174,7 @@ impl Sessions {
             }
         };
         let _ = http.delete(format!("{base}/sessions/{id}")).send().await;
-        if let Some(s) = self.0.lock().expect("sessions lock").get_mut(id) {
+        if let Some(s) = self.live.lock().expect("sessions lock").get_mut(id) {
             match &outcome {
                 Ok(names) => (s.state, s.stored) = (State::Done, names.clone()),
                 Err(e) => (s.state, s.error) = (State::Failed, Some(e.clone())),
@@ -278,13 +292,11 @@ mod tests {
     #[tokio::test]
     async fn a_finished_sign_in_stores_only_the_secrets_the_manifest_names() {
         let base = adapter().await;
-        // SAFETY: test-only variable, read by adapter_url in this test.
-        unsafe { std::env::set_var("COMPOSER_ADAPTER_FAKEBROWSER", &base) };
         let spec: SigninSpec = serde_norway::from_str(
             "adapter: fakebrowser\nstart: https://site.test/login\ncapture: { SITE_COOKIE: { cookies: x } }\n",
         )
         .unwrap();
-        let sessions = Sessions::default();
+        let sessions = Sessions::new(BTreeMap::from([("COMPOSER_ADAPTER_FAKEBROWSER".to_string(), base.clone())]));
         let id = sessions.start("site", &spec).await.unwrap();
         assert_eq!(sessions.view_url(&id, "frame.jpg").unwrap(), format!("{base}/view/s1/frame.jpg"));
 

@@ -416,8 +416,7 @@ mod tests {
     }
 
     fn judge(url: &str) -> Judge {
-        // SAFETY: test-only variable, read only by this module's tests.
-        unsafe { std::env::set_var("JUDGE_TEST_KEY", "sk-test") };
+        crate::secrets::test_store().set_for(None, "JUDGE_TEST_KEY", "sk-test", "test").unwrap();
         let config: Config = serde_norway::from_str(&format!(
             "default: haiku\nmax_input_chars: 100\nmax_field_chars: 20\nmodels:\n  haiku: {{ provider: anthropic, model: claude-haiku-5-5, url: {url}, key_env: JUDGE_TEST_KEY }}\n"
         ))

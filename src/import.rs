@@ -137,7 +137,7 @@ fn plugin(dir: &Path) -> anyhow::Result<Stored> {
         }
     }
     let p = Stored { manifest, files, pins };
-    p.entry()?;
+    p.entry("homes".as_ref())?;
     Ok(p)
 }
 

@@ -1001,7 +1001,7 @@ mod end_to_end {
             "name: notes\nupstream:\n  cli:\n    - name: add_note\n      argv: [/bin/echo, '{\"added\": \"{text}\"}']\n      params: { text: {} }\nrisk: { add_note: write-soft }\nautonomy: { add_note: approve }\n",
         )
         .unwrap();
-        for entry in Registry::read(&dir).unwrap().entries() {
+        for entry in Registry::read(&dir, "homes".into()).unwrap().entries() {
             crate::registry::write_pins(&entry, &entry.discover(None).await.unwrap()).unwrap();
         }
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
@@ -1079,7 +1079,9 @@ mod end_to_end {
 
     async fn triggers_in(dir: &std::path::Path) -> (Arc<Triggers>, Arc<Bus>) {
         let store = crate::memory::open("memory").unwrap();
-        let registry = Arc::new(Registry::read(dir).unwrap().with_store(store.clone()).unwrap().connect_all().await);
+        let registry = Arc::new(
+            Registry::read(dir, "homes".into()).unwrap().with_store(store.clone()).unwrap().connect_all().await,
+        );
         let bus = Arc::new(Bus::new(store.clone()));
         let library = crate::scripts::Library::new(dir.join("scripts"), store.clone());
         let run_log = Arc::new(crate::telemetry::RunLog::new(store.clone()));
@@ -1153,8 +1155,7 @@ mod end_to_end {
         assert!(refused.contains("hook key of research's trigger hook"), "research's key is research's: {refused}");
 
         // A server of another workspace that starts reading the key closes the hook.
-        // SAFETY: test-only variable, read through secrets::lookup by this test.
-        unsafe { std::env::set_var("RESEARCH_HOOK", "research-secret") };
+        crate::secrets::test_store().set_for(None, "RESEARCH_HOOK", "research-secret", "test").unwrap();
         let hooks = super::router(triggers.clone());
         let base = serve(hooks.clone().nest("/w/{ws}", hooks)).await;
         let post = || {
@@ -1264,10 +1265,9 @@ mod end_to_end {
         .unwrap();
         // A broken trigger is reported, not fatal.
         std::fs::write(dir.join("triggers/bad.yaml"), "name: bad\nwhen: { every: 1s }\nrun: onItem\n").unwrap();
-        // SAFETY: test-only variable read through secrets::lookup by this test.
-        unsafe { std::env::set_var("COMPOSER_TEST_HOOK", "hook-secret") };
-        // SAFETY: as above.
-        unsafe { std::env::set_var("COMPOSER_TEST_LAB_HOOK", "lab-secret") };
+        let shared = crate::secrets::test_store();
+        shared.set_for(None, "COMPOSER_TEST_HOOK", "hook-secret", "test").unwrap();
+        shared.set_for(None, "COMPOSER_TEST_LAB_HOOK", "lab-secret", "test").unwrap();
 
         let (triggers, bus) = triggers_in(&dir).await;
         triggers.reload();

@@ -76,7 +76,7 @@ async fn main() -> anyhow::Result<()> {
             registry::install::list_official();
             Ok(())
         }
-        Some("add") if args.len() == 2 => registry::install::add(&plugins, &args[1]).await,
+        Some("add") if args.len() == 2 => registry::install::add(&plugins, &args[1], homes_dir()).await,
         Some("pin") => pin(&plugins, &args[1..]).await,
         Some("token") => match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
             ["token", "create", name, "--scopes", list] => {
@@ -159,7 +159,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         tracing::error!("extension {p}");
     }
     registry::drivers::add(drivers);
-    let mut registry = registry::Registry::read(plugins)?.with_store(store.clone())?.connect_all().await;
+    let mut registry = registry::Registry::read(plugins, homes_dir())?.with_store(store.clone())?.connect_all().await;
     // Pending proposals live in the store, so a restart does not lose them.
     registry.approvals = policy::approvals::Approvals::with_store(store.clone()).map_err(anyhow::Error::msg)?;
     // Autonomy given from approval prompts, per workspace.
@@ -264,6 +264,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let admin = Arc::new(
         admin::Admin::new(registry.clone(), secrets.clone(), auth.clone())
             .with_scripts(library.clone())
+            .with_adapters(signin::adapters_from_env())
             .with_activity(admin_runs, admin_bus),
     );
     let admin_api = admin::api(admin.clone());
@@ -334,6 +335,11 @@ fn scripts_dir(plugins: &std::path::Path) -> PathBuf {
     std::env::var("COMPOSER_SCRIPTS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("scripts"))
 }
 
+/// Where servers get their homes: `COMPOSER_HOMES`, else `homes`.
+fn homes_dir() -> PathBuf {
+    std::env::var("COMPOSER_HOMES").map_or_else(|_| PathBuf::from("homes"), PathBuf::from)
+}
+
 /// What plugin processes must not see: the store's folder (and the plugins and homes in it),
 /// the homes, the orchestrator's secrets folder and `COMPOSER_JAIL_HIDE` (paths, `:`-separated).
 fn hidden_from_plugins() -> Vec<PathBuf> {
@@ -342,12 +348,11 @@ fn hidden_from_plugins() -> Vec<PathBuf> {
         let dir = std::path::Path::new(p).parent().filter(|d| !d.as_os_str().is_empty());
         dir.map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
     });
-    let homes = std::env::var("COMPOSER_HOMES").unwrap_or_else(|_| "homes".into());
     let extra = std::env::var_os("COMPOSER_JAIL_HIDE").map(|v| std::env::split_paths(&v).collect::<Vec<_>>());
     let secrets = std::env::var("NOMAD_SECRETS_DIR").unwrap_or_else(|_| "/secrets".into());
     store_dir
         .into_iter()
-        .chain([PathBuf::from(homes), PathBuf::from(secrets)])
+        .chain([homes_dir(), PathBuf::from(secrets)])
         .chain(extra.into_iter().flatten())
         .filter_map(|p| std::path::absolute(p).ok())
         .collect()
@@ -371,7 +376,7 @@ fn workspace_scripts(plugins: &std::path::Path) -> anyhow::Result<scripts::Shelf
 async fn lint_scripts(plugins: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
     let typecheck = !args.iter().any(|a| a == "--no-typecheck");
     let only: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
-    let registry = registry::Registry::load(plugins).await?;
+    let registry = registry::Registry::read(plugins, homes_dir())?.connect_all().await;
     let ws = cli_workspace();
     let shelf = workspace_scripts(plugins)?;
     let mut report = lint::lint(&registry, &shelf, &only, typecheck);
@@ -477,7 +482,7 @@ fn set_enabled(dir: &std::path::Path, name: &str, on: bool) -> anyhow::Result<()
 
 /// Pinning is the review step: the diff of pins.json in git is what gets approved.
 async fn pin(plugins: &std::path::Path, only: &[String]) -> anyhow::Result<()> {
-    let registry = registry::Registry::load(plugins).await?;
+    let registry = registry::Registry::read(plugins, homes_dir())?.connect_all().await;
     for e in registry.entries().iter().filter(|e| only.is_empty() || only.contains(&e.name)) {
         let tools = match e.snapshot() {
             Ok(t) => t,
@@ -492,7 +497,7 @@ async fn pin(plugins: &std::path::Path, only: &[String]) -> anyhow::Result<()> {
 }
 
 async fn login(plugins: &std::path::Path, name: &str, client_file: &str) -> anyhow::Result<()> {
-    let manifests = registry::Registry::read(plugins)?;
+    let manifests = registry::Registry::read(plugins, homes_dir())?;
     let entries = manifests.entries();
     let entry = entries.iter().find(|e| e.name == name).with_context(|| format!("no plugin {name}"))?;
     let spec = entry.oauth_spec().with_context(|| format!("{name} has no oauth section"))?;
