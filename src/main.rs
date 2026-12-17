@@ -1,6 +1,7 @@
 mod admin;
 mod auth;
 mod capabilities;
+mod cron;
 mod dts;
 mod egress;
 mod events;

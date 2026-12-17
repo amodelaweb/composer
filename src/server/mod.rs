@@ -83,6 +83,10 @@ struct RunExtra {
     planned: Option<Planned>,
     /// The lease its writes go under: `execute({lease})`, or the one `autonomy.request` got.
     lease: Arc<std::sync::Mutex<Option<String>>>,
+    /// A scheduled run: the writes a human approved from its dry run, each usable once.
+    approved: Option<Planned>,
+    /// Writes left waiting for a human.
+    pending: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Runs paused on a question for a client that answers by retrying (protocol 2026-07-28).
@@ -329,11 +333,48 @@ impl Composer {
 
     /// Runs saved script `name` with no one to ask: a trigger's run. Writes it makes go through
     /// the gate as always; those that need a human stay pending for `composer approve`.
-    pub async fn run_headless(&self, workspace: &str, name: &str, args: Value, who: &str) -> Result<Value, String> {
+    /// A scheduled run: the writes in `approved` (from its dry run) run without asking, once
+    /// each; any other write waits as a proposal. Returns how many were left waiting.
+    pub async fn run_scheduled(
+        &self,
+        workspace: &str,
+        name: &str,
+        args: Value,
+        who: &str,
+        approved: Vec<Value>,
+    ) -> (Result<Value, String>, usize) {
+        let extra = RunExtra { approved: Some(Arc::new(std::sync::Mutex::new(approved))), ..Default::default() };
+        let pending = extra.pending.clone();
+        let out = self.run_headless_with(workspace, name, args, who, extra).await;
+        (out, pending.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Runs saved script `name` with its writes only planned: its result and those writes.
+    pub async fn dry_run_headless(
+        &self,
+        workspace: &str,
+        name: &str,
+        args: Value,
+        who: &str,
+    ) -> Result<(Value, Vec<Value>), String> {
+        let planned = Planned::default();
+        let extra = RunExtra { planned: Some(planned.clone()), ..Default::default() };
+        let out = self.run_headless_with(workspace, name, args, who, extra).await?;
+        let plan = planned.lock().expect("plan lock").clone();
+        Ok((out, plan))
+    }
+
+    async fn run_headless_with(
+        &self,
+        workspace: &str,
+        name: &str,
+        args: Value,
+        who: &str,
+        extra: RunExtra,
+    ) -> Result<Value, String> {
         let (code, allowed, timeout) = self.script_call(workspace, name, &args)?;
         let limits = self.limits.with_timeout(timeout).map_err(|e| format!("script {name}: {e}"))?;
-        let bridge =
-            self.bridge(workspace, None, Some(allowed), false, Some(who.to_string()), limits, RunExtra::default());
+        let bridge = self.bridge(workspace, None, Some(allowed), false, Some(who.to_string()), limits, extra);
         let (launcher, snippet, started) = (self.launcher.clone(), code.clone(), Instant::now());
         let out = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge))
             .await
@@ -395,7 +436,7 @@ impl Composer {
         limits: runtime::Limits,
         extra: RunExtra,
     ) -> runtime::Bridge {
-        let RunExtra { planned, lease } = extra;
+        let RunExtra { planned, lease, approved, pending } = extra;
         let admin_url = self.admin_url.clone();
         let mut namespaces: Vec<(String, Vec<(String, String)>)> = self
             .registry
@@ -435,6 +476,13 @@ impl Composer {
                         *lease.lock().expect("lease lock") = out["leaseId"].as_str().map(str::to_string);
                     }
                     return Ok(out);
+                }
+                // `schedule.*`: dry-run a saved script, have the human approve its writes, and
+                // leave it to the server to run later.
+                if ns == runtime::HOST_NS && tool == "schedule" {
+                    let triggers = crate::triggers::active().ok_or("scheduling is not running on this server")?;
+                    let who = client.as_deref().unwrap_or("agent");
+                    return handle.block_on(schedule(triggers, &ws, who, call_ask.as_ref(), args));
                 }
                 if ns == runtime::HOST_NS {
                     let ms = args["ms"].as_u64().unwrap_or(0);
@@ -487,7 +535,17 @@ impl Composer {
                     }
                     let held = lease.lock().expect("lease lock").clone();
                     let held = held.and_then(|id| registry.leases.usable(&ws, client.as_deref()?, &id));
-                    let pre = held.as_ref().map_or(registry::Pre::None, registry::Pre::Lease);
+                    let step = json!({"tool": format!("{ns}.{}", registry::js_name(tool)), "args": args});
+                    // Exactly a write the human approved from the dry run: used up as it runs.
+                    let planned_ok = approved.as_ref().is_some_and(|a| {
+                        let mut a = a.lock().expect("approved lock");
+                        a.iter().position(|w| *w == step).map(|i| a.remove(i)).is_some()
+                    });
+                    let pre = match &held {
+                        _ if planned_ok => registry::Pre::Planned,
+                        Some(l) => registry::Pre::Lease(l),
+                        None => registry::Pre::None,
+                    };
                     let out = handle.block_on(registry.call_pre(&ws, ns, tool, args.clone(), call_ask.clone(), pre))?;
                     match (&call_ask, out.get("status").and_then(Value::as_str)) {
                         (Some(ask), Some("pending")) if host_approvals => {
@@ -508,6 +566,9 @@ impl Composer {
                     Err(e) if e.starts_with("denied") || e.ends_with("rejected by the user") => "denied",
                     Err(_) => "error",
                 };
+                if outcome == "pending" {
+                    pending.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 let bytes = out.as_ref().map_or(0, |v| v.to_string().len());
                 match model_usage {
                     Some(u) => run_log.record_model(
@@ -611,6 +672,104 @@ impl Composer {
                 },
             }
         }
+    }
+}
+
+/// `schedule.at|cron({name, script, args, at|cron, tz, description})`, `schedule.cancel(name)`,
+/// `schedule.list()`. Scheduling dry-runs the script, shows the human the writes it would make
+/// and keeps them as approved; the server then runs it at its time and emits `task.done`.
+pub(crate) async fn schedule(
+    triggers: &Arc<crate::triggers::Triggers>,
+    ws: &str,
+    who: &str,
+    ask: Option<&Arc<AskFn>>,
+    a: Value,
+) -> Result<Value, String> {
+    let str_of = |k: &str| a[k].as_str().map(str::to_string);
+    match a["op"].as_str().unwrap_or_default() {
+        "list" => {
+            let mut all = triggers.summary(ws);
+            let list = all["triggers"].as_array_mut().map(std::mem::take).unwrap_or_default();
+            let scheduled: Vec<Value> =
+                list.into_iter().filter(|t| t["when"].get("at").or(t["when"].get("cron")).is_some()).collect();
+            Ok(json!({"tasks": scheduled, "errors": all["errors"]}))
+        }
+        "cancel" => {
+            let name = str_of("name").ok_or("schedule.cancel(name)")?;
+            triggers.remove(ws, &name)?;
+            Ok(json!({"cancelled": name}))
+        }
+        op @ ("at" | "cron") => {
+            let name = str_of("name").ok_or("give the task a `name` (letters, digits, - and _)")?;
+            let script = str_of("script").ok_or("give the saved `script` to run")?;
+            let args = if a["args"].is_object() { a["args"].clone() } else { json!({}) };
+            let tz = str_of("tz").unwrap_or_else(|| "UTC".into());
+            let mut when = json!({ "tz": tz });
+            when[op] = a[op].clone();
+            if !when[op].is_string() {
+                return Err(format!("give `{op}`"));
+            }
+            let next = serde_json::from_value::<crate::triggers::When>(when.clone())
+                .map_err(|e| e.to_string())?
+                .next()?
+                .ok_or("this schedule never fires")?;
+            if next <= jiff::Timestamp::now() {
+                return Err(format!("{next} has passed"));
+            }
+            // What it will do, found by running it with its writes only planned.
+            let (result, planned) =
+                triggers.dry_run(ws, &script, args.clone()).await.map_err(|e| format!("dry run failed: {e}"))?;
+            let local = next.to_zoned_datetime(jiff::tz::TimeZone::get(&tz).map_err(|e| e.to_string())?);
+            let at = local.strftime("%a %d %b %Y %H:%M %Z").to_string();
+            let approved = if planned.is_empty() {
+                true
+            } else if let Some(ask) = ask {
+                let writes: Vec<String> =
+                    planned.iter().map(|p| format!("- {}({})", p["tool"].as_str().unwrap_or("?"), p["args"])).collect();
+                let yes = if op == "at" { format!("Schedule it for {at}") } else { "Schedule it".to_string() };
+                let question = Question {
+                    message: format!(
+                        "Let the server run {script} on its own {}?\n\nIt will make these writes, and only these run without asking:\n{}",
+                        if op == "at" {
+                            format!("at {at}")
+                        } else {
+                            format!("on \"{}\" ({tz}), first at {at}", a["cron"].as_str().unwrap_or(""))
+                        },
+                        writes.join("\n")
+                    ),
+                    schema: json!({
+                        "type": "object",
+                        "properties": {"decision": {"type": "string", "title": "Schedule it?", "enum": [yes, "No"], "default": yes}},
+                        "required": ["decision"]
+                    }),
+                };
+                let answer = ask(question);
+                let ok = answer.action == "accept"
+                    && answer.content.as_ref().and_then(|c| c["decision"].as_str()) == Some(yes.as_str());
+                if !ok {
+                    return Err("the human declined; nothing was scheduled".into());
+                }
+                true
+            } else {
+                false
+            };
+            let spec = json!({
+                "name": name, "description": a["description"].as_str().unwrap_or(""), "when": when,
+                "run": script, "args": args,
+            });
+            let saved = triggers.save(ws, spec, a["replace"] == true)?;
+            if approved && !planned.is_empty() {
+                triggers.approve_plan(ws, &name, planned.clone(), who)?;
+            }
+            Ok(json!({
+                "scheduled": name, "next": next.to_string(), "local": at,
+                "approvedWrites": if approved { json!(planned) } else { json!([]) },
+                "waitForApproval": if approved { json!([]) } else { json!(planned) },
+                "dryRunResult": result, "trigger": saved.get("trigger"),
+                "next steps": "When it runs, a task.done event says how it went: wait_for_event({name: \"task.done\"}) or check schedule.list().",
+            }))
+        }
+        other => Err(format!("schedule.{other} does not exist")),
     }
 }
 
@@ -1407,7 +1566,7 @@ impl Composer {
     }
 
     #[tool(
-        description = "Schedule work in Composer that wakes agents: every few minutes (`{every: \"5m\"}`), on an upstream's MCP events, or on a webhook, the saved script `run` runs headless (writes still pass approval) and may `events.emit` one of the event types declared in `emits`. Agents then get those events by push (`events/stream`), poll (`events/poll`) or `wait_for_event` — no sleep loops. Save the script first with `save_script`. Returns {saved, trigger} or {saved: false, problems}."
+        description = "Schedule work in Composer that wakes agents: every few minutes (`{every: \"5m\"}`), once (`{at, tz}`), on a cron (`{cron, tz}`), on an upstream's MCP events, or on a webhook, the saved script `run` runs headless (writes still pass approval) and may `events.emit` one of the event types declared in `emits`. Agents then get those events by push (`events/stream`), poll (`events/poll`) or `wait_for_event` — no sleep loops. Save the script first with `save_script`. A scheduled job that writes is better made with `schedule.at`/`schedule.cron` in execute: there the human approves its writes up front; here they wait for approval when it runs. Returns {saved, trigger} or {saved: false, problems}."
     )]
     async fn save_trigger(
         &self,
@@ -1494,7 +1653,7 @@ impl Composer {
 
     #[tool(
         meta = ui_meta(false),
-        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything (put // @ts-nocheck in the code to skip that). Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`, and `verify({write, read})`, which makes a write, reads it back and returns {changed, ids, readBack, verified}: report a write as done only when verified is true. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. For a long task with many writes, ask once up front: `await autonomy.request({purpose, scope, minutes})` (the human approves it in the chat), then pass `lease: leaseId` to later execute calls so the writes it covers run without asking. To test without changing anything, pass `dryRun: true`: reads run, writes are checked and only planned (they return {dryRun, planned}). Returns {result, error, logs} (and `planned` in a dry run)."
+        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything (put // @ts-nocheck in the code to skip that). Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`, and `verify({write, read})`, which makes a write, reads it back and returns {changed, ids, readBack, verified}: report a write as done only when verified is true. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. For a long task with many writes, ask once up front: `await autonomy.request({purpose, scope, minutes})` (the human approves it in the chat), then pass `lease: leaseId` to later execute calls so the writes it covers run without asking. To leave work for later (a message at 10pm, a daily digest), save it as a script and call `schedule.at({name, script, args, at, tz})` or `schedule.cron({..., cron})`: it is dry-run, the human approves its writes once, the server runs it on its own and emits `task.done`. To test without changing anything, pass `dryRun: true`: reads run, writes are checked and only planned (they return {dryRun, planned}). Returns {result, error, logs} (and `planned` in a dry run)."
     )]
     async fn execute(
         &self,
@@ -1680,7 +1839,11 @@ impl Composer {
                 ));
             }
         }
-        let extra = RunExtra { planned: dry_run.then(Planned::default), lease: Arc::new(std::sync::Mutex::new(lease)) };
+        let extra = RunExtra {
+            planned: dry_run.then(Planned::default),
+            lease: Arc::new(std::sync::Mutex::new(lease)),
+            ..Default::default()
+        };
         self.run_code(ctx, code, script, timeout, state, responses, view, extra).await
     }
 }
