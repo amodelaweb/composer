@@ -162,6 +162,11 @@ impl Jail {
                 }
                 _ => argv.extend(i.shim.iter().cloned()),
             }
+            if let Some((_, Some(workdir))) = i.root {
+                let mut flag = OsString::from("--cwd=");
+                flag.push(workdir);
+                argv.push(flag);
+            }
             argv.extend([i.dir.join("s").into(), SHIM_PORT.to_string().into(), "--".into()]);
         }
         argv
@@ -177,10 +182,10 @@ impl Jail {
         let keep: Vec<PathBuf> = [Some(own), home, folder].into_iter().flatten().map(abs).collect();
         let hide: Vec<PathBuf> =
             hidden.iter().map(PathBuf::as_path).chain([sockets]).filter(|h| h.exists()).map(abs).collect();
-        let cwd = match root {
-            Some((_, Some(workdir))) => workdir.to_path_buf(),
-            _ => home.map(abs).unwrap_or_else(|| PathBuf::from("/tmp")),
-        };
+        // runsc checks the working folder on the host before it enters an image's root, so the
+        // jail starts in the home (the same path on both sides) and the forwarder moves to the
+        // image's own working folder (`--cwd`).
+        let cwd = home.map(abs).unwrap_or_else(|| PathBuf::from("/tmp"));
         let mut a: Vec<OsString> = Vec::new();
         match self {
             Self::Gvisor(runsc) => {
@@ -278,8 +283,9 @@ pub fn socket_root() -> std::io::Result<PathBuf> {
     Ok(dir.canonicalize().unwrap_or(dir))
 }
 
-/// `composer egress-shim <socket> <port> -- <program> <args…>`: inside a Linux jail, offers the
-/// proxy socket on 127.0.0.1:<port>, runs the program and exits with its status.
+/// `composer egress-shim [--cwd=<dir>] <socket> <port> -- <program> <args…>`: inside a Linux
+/// jail, offers the proxy socket on 127.0.0.1:<port>, runs the program (in `dir`, an image's
+/// working folder) and exits with its status.
 pub fn shim_main(args: &[String]) -> ! {
     let code = match shim(args) {
         Ok(code) => code,
@@ -294,8 +300,10 @@ pub fn shim_main(args: &[String]) -> ! {
 fn shim(args: &[String]) -> anyhow::Result<i32> {
     // `<socket> <port> -- <program> [args…]`; tests start it with test-runner flags in front.
     let sep = args.iter().position(|a| a == "--").context("expected -- before the program")?;
-    let ([.., socket, port], [program, rest @ ..]) = (&args[..sep], &args[sep + 1..]) else {
-        bail!("usage: composer egress-shim <socket> <port> -- <program> [args…]");
+    let cwd = args[..sep].iter().find_map(|a| a.strip_prefix("--cwd="));
+    let head: Vec<&String> = args[..sep].iter().filter(|a| !a.starts_with("--cwd=")).collect();
+    let ([.., socket, port], [program, rest @ ..]) = (&head[..], &args[sep + 1..]) else {
+        bail!("usage: composer egress-shim [--cwd=<dir>] <socket> <port> -- <program> [args…]");
     };
     let listener = std::net::TcpListener::bind(("127.0.0.1", port.parse::<u16>()?))?;
     let socket = PathBuf::from(socket);
@@ -309,7 +317,12 @@ fn shim(args: &[String]) -> anyhow::Result<i32> {
             });
         }
     });
-    let status = Command::new(program).args(rest).status().with_context(|| format!("cannot run {program}"))?;
+    let mut command = Command::new(program);
+    command.args(rest);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let status = command.status().with_context(|| format!("cannot run {program}"))?;
     Ok(status.code().unwrap_or(1))
 }
 
