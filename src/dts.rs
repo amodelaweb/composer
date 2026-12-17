@@ -58,6 +58,8 @@ declare const time: {
 declare function pick(value: unknown, fields: string[]): any;
 /** Calls `fn` until it succeeds, at most `tries` (3) times, waiting `delayMs` (500) times `factor` (2) more each retry. */
 declare function retry<T>(fn: (attempt: number) => Promise<T> | T, opts?: { tries?: number; delayMs?: number; factor?: number }): Promise<T>;
+/** Proof of a write: makes it, reads back what changed, and says whether the read-back confirms it (by default: it found something). A write waiting for approval, or planned in a dry run, is not verified. Scripts that write return this. */
+declare function verify<W, R>(step: { write: () => Promise<W>; read: (changed: W) => Promise<R> | R; check?: (readBack: R, changed: W) => boolean | Promise<boolean>; ids?: (changed: W) => unknown[] }): Promise<{ changed: W; ids: string[]; readBack?: R; verified: boolean }>;
 /** Follows a paged API: `page(cursor)` fetches one page (cursor undefined first), `items` picks its rows, `next` its next cursor (none ends). At most `max` (1000) rows, `pages` (100) pages. */
 declare function paginate<P, I>(page: (cursor: any) => Promise<P>, opts: { items: (page: P) => I[] | undefined; next: (page: P) => unknown; max?: number; pages?: number }): Promise<I[]>;
 declare const ui: {
