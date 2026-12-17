@@ -1,5 +1,7 @@
 //! Executor: runs one block of model-written JavaScript once and returns result, error and logs.
 
+mod time;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
@@ -444,8 +446,19 @@ fn install_host<'js>(
         },
     )?;
 
+    // `time.*`: time zones, which QuickJS (no Intl) cannot do.
+    let host_time = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, op: String, args: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+            match time::op(&op, &to_json(&ctx, args.0)?) {
+                Ok(v) => ctx.json_parse(v.to_string()),
+                Err(msg) => Err(Exception::throw_message(&ctx, &msg)),
+            }
+        },
+    )?;
+
     let q = |s: &str| serde_json::Value::String(s.to_string()).to_string();
-    let mut prelude = String::from("((call, ask, conforms) => {\n");
+    let mut prelude = String::from("((call, ask, conforms, clock) => {\n");
     for (ns, tools) in &bridge.namespaces {
         let props: Vec<String> = tools
             .iter()
@@ -487,7 +500,7 @@ fn install_host<'js>(
         scripts.join(", ")
     ));
     prelude.push_str("})");
-    ctx.eval::<Function, _>(prelude)?.call::<_, ()>((host_call, host_ask, host_conforms))?;
+    ctx.eval::<Function, _>(prelude)?.call::<_, ()>((host_call, host_ask, host_conforms, host_time))?;
     if !bridge.prelude.is_empty() {
         ctx.eval::<(), _>(bridge.prelude.clone())?;
     }
@@ -510,6 +523,48 @@ globalThis.setTimeout = (fn, ms, ...args) => {
   return id;
 };
 globalThis.clearTimeout = (id) => { cancelled.add(id); };
+// A small standard library: time zones, trimming results, retries and paging.
+const at = (v) => (v instanceof Date ? v.getTime() : v);
+globalThis.time = Object.freeze({
+  zoned: (when, tz) => clock("zoned", { at: at(when), tz }),
+  at: (local, tz) => clock("at", { local, tz }),
+  add: (when, span, tz) => clock("add", { at: at(when), span, tz }),
+  startOf: (when, unit, tz) => clock("startOf", { at: at(when), unit, tz }),
+  format: (when, tz, format) => clock("format", { at: at(when), tz, format }),
+});
+const path = (v, p) => p.split(".").reduce((o, k) => (o == null ? undefined : o[k]), v);
+globalThis.pick = (v, fields) => {
+  if (Array.isArray(v)) return v.map((x) => pick(x, fields));
+  if (v === null || typeof v !== "object") return v;
+  const out = {};
+  for (const f of fields) {
+    const x = path(v, f);
+    if (x === undefined) continue;
+    const keys = f.split(".");
+    let into = out;
+    for (const k of keys.slice(0, -1)) into = into[k] = into[k] && typeof into[k] === "object" ? into[k] : {};
+    into[keys[keys.length - 1]] = x;
+  }
+  return out;
+};
+globalThis.retry = async (fn, opts = {}) => {
+  const { tries = 3, delayMs = 500, factor = 2 } = opts;
+  for (let i = 1, wait = delayMs; ; i++, wait *= factor) {
+    try { return await fn(i); } catch (e) { if (i >= tries) throw e; await pause(wait); }
+  }
+};
+globalThis.paginate = async (page, opts) => {
+  const { items, next, max = 1000, pages = 100 } = opts;
+  const out = [];
+  let cursor;
+  for (let n = 0; n < pages && out.length < max; n++) {
+    const r = await page(cursor);
+    out.push(...(items(r) || []));
+    cursor = next(r);
+    if (cursor === undefined || cursor === null || cursor === "") break;
+  }
+  return out.slice(0, max);
+};
 const answer = (message, properties, required) => {
   const r = ask(String(message), { type: "object", properties, required });
   return r.action === "accept" ? (r.content || {}) : null;
@@ -612,6 +667,56 @@ mod tests {
             prelude: String::new(),
             limits: Limits::default(),
         }
+    }
+
+    #[test]
+    fn snippets_have_time_zones_pick_retry_and_paging() {
+        let bridge = Bridge {
+            namespaces: vec![("crm".into(), vec![("list".into(), "list".into())])],
+            call: Arc::new(|_, tool, args| match tool {
+                "sleep" => Ok(json!(null)),
+                "list" => {
+                    let page = args["cursor"].as_u64().unwrap_or(0);
+                    let next = if page < 2 { json!(page + 1) } else { json!(null) };
+                    Ok(json!({"rows": [{"id": page * 2}, {"id": page * 2 + 1}], "next": next}))
+                }
+                _ => Err(format!("no {tool}")),
+            }),
+            ..fake()
+        };
+        let code = r#"async () => {
+            const local = time.zoned("2026-12-18T14:00:00Z", "America/Bogota");
+            const meeting = time.at("2026-12-18 09:00", "America/Bogota");
+            const tomorrow = time.add(new Date(Date.UTC(2026, 11, 18, 14)), { days: 1 }, "America/Bogota");
+            let tries = 0;
+            const flaky = await retry(async () => { if (++tries < 3) throw new Error("busy"); return tries; });
+            let failed;
+            try { await retry(async () => { throw new Error("down"); }, { tries: 2 }); } catch (e) { failed = e.message; }
+            const rows = await paginate((cursor) => crm.list({ cursor }), { items: (p) => p.rows, next: (p) => p.next, max: 5 });
+            let bad;
+            try { time.zoned(undefined, "Nowhere/Land"); } catch (e) { bad = e.message; }
+            return {
+              local: pick(local, ["iso", "weekday"]), meeting, tomorrow, flaky, failed,
+              ids: pick(rows, ["id"]).map((r) => r.id),
+              nested: pick({ a: { b: 1, c: 2 }, d: 3 }, ["a.b", "missing.x"]),
+              bad,
+            };
+        }"#;
+        let out = run(code, &bridge);
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.result.unwrap(),
+            json!({
+                "local": {"iso": "2026-12-18T09:00:00-05:00", "weekday": "Friday"},
+                "meeting": "2026-12-18T14:00:00Z",
+                "tomorrow": "2026-12-19T14:00:00Z",
+                "flaky": 3,
+                "failed": "down",
+                "ids": [0, 1, 2, 3, 4],
+                "nested": {"a": {"b": 1}},
+                "bad": "unknown time zone \"Nowhere/Land\"",
+            })
+        );
     }
 
     #[test]
