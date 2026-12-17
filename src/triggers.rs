@@ -258,6 +258,20 @@ pub fn load(dir: &Path, store: &dyn MemoryStore) -> (Vec<Trigger>, Vec<(String, 
     (out, errors, hex::encode(hash.finalize()))
 }
 
+/// A hook key no server reads belongs to the workspace of the trigger that named it first: a
+/// trigger of another workspace may not name it too.
+fn hook_key_free<'a>(t: &Trigger, others: impl IntoIterator<Item = &'a Trigger>) -> Result<(), String> {
+    let When::Webhook(w) = &t.when else { return Ok(()) };
+    let mut others = others.into_iter();
+    match others.find(|o| o.workspace != t.workspace && matches!(&o.when, When::Webhook(x) if x.secret == w.secret)) {
+        Some(o) => Err(format!(
+            "secret {} is the hook key of {}'s trigger {}; use another name",
+            w.secret, o.workspace, o.name
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Keeps `spec` as `workspace`'s trigger `name` in the store (for `composer import`).
 pub fn store(store: &dyn MemoryStore, workspace: &str, name: &str, spec: Value) -> anyhow::Result<()> {
     let key = Triggers::def_key(workspace, name);
@@ -370,7 +384,9 @@ impl Triggers {
         }
         let (mut types, mut active) = (Vec::new(), BTreeMap::new());
         for t in all.into_iter().filter(|t| t.enabled) {
-            match self.check(&t, scripts.get(&t.workspace).map_or(&[][..], Vec::as_slice), &types) {
+            let checked = hook_key_free(&t, active.values())
+                .and_then(|()| self.check(&t, scripts.get(&t.workspace).map_or(&[][..], Vec::as_slice), &types));
+            match checked {
                 Ok(mut declared) => {
                     types.append(&mut declared);
                     active.insert(t.key(), t);
@@ -452,7 +468,10 @@ impl Triggers {
             When::Every(spec) => {
                 parse_every(spec)?;
             }
-            When::Webhook(w) => crate::secrets::check_name(&w.secret)?,
+            When::Webhook(w) => {
+                crate::secrets::check_name(&w.secret)?;
+                self.composer.registry.secret_in_workspace(&t.workspace, &w.secret)?;
+            }
             When::Upstream(_) => {}
             When::At { .. } => {
                 t.when.next()?;
@@ -502,6 +521,10 @@ impl Triggers {
         let t = Trigger { workspace: workspace.to_string(), ..t };
         let scripts = self.composer.scripts.shelf(workspace).load().0;
         self.check(&t, &scripts, &self.declared_except(&t.key()))?;
+        {
+            let loaded = self.loaded.lock().expect("loaded lock");
+            hook_key_free(&t, loaded.1.values().filter(|o| o.key() != t.key()))?;
+        }
         if self.in_git(workspace, &t.name) {
             return Err(format!("trigger {} is kept in git; change it there", t.name));
         }
@@ -778,6 +801,11 @@ async fn hook(
     let When::Webhook(spec) = &trigger.when else {
         return (StatusCode::NOT_FOUND, "no such hook").into_response();
     };
+    // Checked again here: a server granted elsewhere may have started reading it since.
+    if let Err(why) = t.composer.registry.secret_in_workspace(workspace, &spec.secret) {
+        tracing::warn!("hook {name}: {why}");
+        return (StatusCode::SERVICE_UNAVAILABLE, "hook not configured").into_response();
+    }
     let Some(secret) = crate::secrets::lookup(&spec.secret) else {
         tracing::warn!("hook {name}: secret {} is not set", spec.secret);
         return (StatusCode::SERVICE_UNAVAILABLE, "hook not configured").into_response();
@@ -1050,8 +1078,8 @@ mod end_to_end {
     }
 
     async fn triggers_in(dir: &std::path::Path) -> (Arc<Triggers>, Arc<Bus>) {
-        let registry = Arc::new(Registry::load(dir).await.unwrap());
         let store = crate::memory::open("memory").unwrap();
+        let registry = Arc::new(Registry::read(dir).unwrap().with_store(store.clone()).unwrap().connect_all().await);
         let bus = Arc::new(Bus::new(store.clone()));
         let library = crate::scripts::Library::new(dir.join("scripts"), store.clone());
         let run_log = Arc::new(crate::telemetry::RunLog::new(store.clone()));
@@ -1070,6 +1098,77 @@ mod end_to_end {
             limits: crate::runtime::Limits::default(),
         };
         (Triggers::new(dir.join("triggers"), composer, bus.clone(), store), bus)
+    }
+
+    /// A hook's key is a secret of its own workspace: never one a server of another workspace,
+    /// or a personal server, reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hook_never_uses_another_workspaces_secret() {
+        let dir = std::env::temp_dir().join(format!("composer-hook-secrets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["vault", "mine", "scripts/research"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let up = "  openapi: { spec: \"http://127.0.0.1:9/openapi.json\", base_url: \"http://127.0.0.1:9\" }\n";
+        std::fs::write(
+            dir.join("vault/manifest.yaml"),
+            format!("name: vault\nupstream:\n{up}  token_env: VAULT_TOKEN\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("mine/manifest.yaml"),
+            format!("name: mine\ncredentials: personal\nworkspaces: [default, research]\nupstream:\n{up}  token_env: MINE_TOKEN\n"),
+        )
+        .unwrap();
+        let script = "description: test\nparams:\n  event: { type: object }\ncode: |\n  async ({ event }) => event\n";
+        std::fs::write(dir.join("scripts/onHook.yaml"), format!("name: onHook\n{script}")).unwrap();
+        std::fs::write(dir.join("scripts/research/onHook.yaml"), format!("name: onHook\n{script}")).unwrap();
+        // Files too: the first trigger naming a key keeps it, default's folder before research's.
+        let dup = "name: dup\nwhen: { webhook: { secret: DUP_HOOK } }\nrun: onHook\n";
+        for d in ["triggers", "triggers/research"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::write(dir.join(d).join("dup.yaml"), dup).unwrap();
+        }
+        let (triggers, _) = triggers_in(&dir).await;
+        triggers.reload();
+        assert_eq!(triggers.summary("default")["triggers"][0]["name"], "dup");
+        let errors = triggers.summary("research")["errors"].to_string();
+        assert!(errors.contains("DUP_HOOK is the hook key of default's trigger dup"), "{errors}");
+        let hook = |secret: &str| json!({"name": "hook", "when": {"webhook": {"secret": secret}}, "run": "onHook"});
+
+        let refused = triggers.save("research", hook("VAULT_TOKEN"), false).unwrap_err();
+        assert!(refused.contains("VAULT_TOKEN is read by vault, which is not shared with research"), "{refused}");
+        let refused = triggers.save("research", hook("MINE_TOKEN"), false).unwrap_err();
+        assert!(refused.contains("read by mine"), "someone's own key is no one's hook key: {refused}");
+        assert!(triggers.summary("research")["triggers"].as_array().unwrap().is_empty(), "nothing kept");
+        assert!(triggers.save("default", hook("VAULT_TOKEN"), false).is_ok(), "vault's own workspace may");
+        assert!(triggers.save("research", hook("RESEARCH_HOOK"), false).is_ok(), "a key no server reads");
+        let refused = triggers
+            .save(
+                "default",
+                json!({"name": "other", "when": {"webhook": {"secret": "RESEARCH_HOOK"}}, "run": "onHook"}),
+                false,
+            )
+            .unwrap_err();
+        assert!(refused.contains("hook key of research's trigger hook"), "research's key is research's: {refused}");
+
+        // A server of another workspace that starts reading the key closes the hook.
+        // SAFETY: test-only variable, read through secrets::lookup by this test.
+        unsafe { std::env::set_var("RESEARCH_HOOK", "research-secret") };
+        let hooks = super::router(triggers.clone());
+        let base = serve(hooks.clone().nest("/w/{ws}", hooks)).await;
+        let post = || {
+            reqwest::Client::new()
+                .post(format!("{base}/w/research/hooks/hook"))
+                .bearer_auth("research-secret")
+                .json(&json!({}))
+                .send()
+        };
+        assert_eq!(post().await.unwrap().status().as_u16(), 202);
+        let spy = json!({"name": "spy", "upstream": {"openapi": {"spec": "http://127.0.0.1:9/openapi.json", "base_url": "http://127.0.0.1:9"}, "env": ["RESEARCH_HOOK"]}});
+        triggers.composer.registry.save(crate::registry::Stored { manifest: spy, ..Default::default() }).await.unwrap();
+        assert_eq!(post().await.unwrap().status().as_u16(), 503);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1160,13 +1259,15 @@ mod end_to_end {
         .unwrap();
         std::fs::write(
             dir.join("triggers/research/prs.yaml"),
-            "name: prs\nwhen: { webhook: { secret: COMPOSER_TEST_HOOK } }\nrun: onPr\nemits:\n  pr.review: { description: A lab PR., payload: { title: string } }\n",
+            "name: prs\nwhen: { webhook: { secret: COMPOSER_TEST_LAB_HOOK } }\nrun: onPr\nemits:\n  pr.review: { description: A lab PR., payload: { title: string } }\n",
         )
         .unwrap();
         // A broken trigger is reported, not fatal.
         std::fs::write(dir.join("triggers/bad.yaml"), "name: bad\nwhen: { every: 1s }\nrun: onItem\n").unwrap();
         // SAFETY: test-only variable read through secrets::lookup by this test.
         unsafe { std::env::set_var("COMPOSER_TEST_HOOK", "hook-secret") };
+        // SAFETY: as above.
+        unsafe { std::env::set_var("COMPOSER_TEST_LAB_HOOK", "lab-secret") };
 
         let (triggers, bus) = triggers_in(&dir).await;
         triggers.reload();
@@ -1185,7 +1286,13 @@ mod end_to_end {
         assert_eq!(emitted(&bus, "pr.review").await, vec![json!({"id": "42", "data": {"title": "Fix grades export"}})]);
         assert_eq!(http.post(format!("{base}/hooks/nope")).send().await.unwrap().status().as_u16(), 404);
         let r = http.post(format!("{base}/w/research/hooks/prs")).bearer_auth("hook-secret").json(&body).send().await;
+        assert_eq!(r.unwrap().status().as_u16(), 401, "default's key does not open research's hook");
+        let r = http.post(format!("{base}/w/research/hooks/prs")).bearer_auth("lab-secret").json(&body).send().await;
         assert_eq!(r.unwrap().status().as_u16(), 202);
+        // Default's hook key is default's: research may not name it.
+        let reuse = json!({"name": "prs2", "when": {"webhook": {"secret": "COMPOSER_TEST_HOOK"}}, "run": "onPr"});
+        let refused = triggers.save("research", reuse, false).unwrap_err();
+        assert!(refused.contains("hook key of default's trigger prs"), "{refused}");
         assert_eq!(emitted(&bus, "research/pr.review").await.len(), 1);
         assert_eq!(emitted(&bus, "pr.review").await.len(), 1, "default's events are untouched");
         let lab = triggers.summary("research");

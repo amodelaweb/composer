@@ -208,6 +208,16 @@ pub fn render(template: &str, lookup: impl Fn(&str) -> Option<String>) -> anyhow
     Ok(text)
 }
 
+/// The secret names `template` reads.
+pub fn template_names(template: &str) -> Vec<String> {
+    let names = std::cell::RefCell::new(vec![]);
+    let _ = render(template, |k| {
+        names.borrow_mut().push(k.to_string());
+        Some(String::new())
+    });
+    names.into_inner()
+}
+
 pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();

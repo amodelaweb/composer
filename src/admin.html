@@ -212,7 +212,8 @@
               <p class="muted">Redirect URI: <code id="redirect"></code></p>
             </details>
           </div>
-          <div class="row"><button class="primary" id="add">Add server</button><label class="muted"><input type="checkbox" id="replace" style="min-height:0"> replace existing</label><label class="muted" title="Each member signs in with their own account; the key or sign-in you give now is yours"><input type="checkbox" id="personal" style="min-height:0"> personal credentials</label></div>
+          <div id="add-access"></div>
+          <div class="row"><button class="primary" id="add">Add server</button><label class="muted"><input type="checkbox" id="replace" style="min-height:0"> replace existing</label></div>
         </div>
       </section>
 
@@ -257,7 +258,7 @@
     <!-- Secrets -->
     <!-- Organization: workspaces and their members (org admins only) -->
     <div class="page" data-view="workspaces" hidden>
-      <div class="head"><div><h1>Workspaces</h1><p class="lead">Who acts where. Members from auth.yaml change only there; the ones added here apply at once.</p></div></div>
+      <div class="head"><div><h1>Workspaces</h1><p class="lead">Who acts where. People sign in through the identity provider; add them here by name, verified email or subject before their first sign-in. Members from auth.yaml change only there; the ones added here apply at once.</p></div></div>
       <section class="panel"><div class="row" style="align-items:flex-end">
         <label class="field" style="flex:1 1 220px">New workspace<input id="ws-new" placeholder="research"></label>
         <button class="primary" id="ws-create">Create</button></div>
@@ -331,6 +332,29 @@ const ms = (n) => n == null ? "—" : n < 1000 ? `${n} ms` : `${(n / 1000).toFix
 const avatar = (p) => p.avatar ? h("img", { class: "avatar", src: p.avatar, alt: "", referrerpolicy: "no-referrer" })
   : h("span", { class: "avatar", "aria-hidden": "true" }, (p.name.split(":").pop().match(/[a-z0-9]/gi) || ["?"]).slice(0, 2).join("").toUpperCase());
 const empty = (cols, text) => h("tr", {}, h("td", { colspan: cols, class: "muted" }, text));
+// Who a server is for: shared or personal credentials (no default: the admin chooses), and
+// the workspaces that see it. `value()` throws until both are chosen.
+function accessPicker(current) {
+  const group = "access-" + Math.random().toString(36).slice(2);
+  const radio = (personal, label, hint) => h("label", { class: "muted", title: hint },
+    h("input", { type: "radio", name: group, value: String(personal), style: "min-height:0", checked: current && current.personal === personal }), " " + label);
+  const names = (me && me.workspaces) || [];
+  const chosen = current ? current.workspaces : [decodeURIComponent(ws())];
+  const boxes = names.map((w) => h("label", { class: "muted" }, h("input", { type: "checkbox", value: w, style: "min-height:0", checked: chosen.includes(w) }), " " + w));
+  const el = h("div", { style: "display:flex;flex-direction:column;gap:6px" },
+    h("div", { class: "row" }, h("span", { class: "muted" }, "Credentials"),
+      radio(false, "shared with its workspaces", "One key or sign-in, used by every member of the workspaces below"),
+      radio(true, "personal", "Each member signs in with their own account; the key or sign-in you give now is yours")),
+    h("div", { class: "row" }, h("span", { class: "muted" }, "Workspaces"), boxes));
+  return { el, value: () => {
+    const picked = el.querySelector(`input[name="${group}"]:checked`);
+    if (!picked) throw new Error("Choose shared or personal credentials.");
+    const workspaces = [...el.querySelectorAll("input[type=checkbox]:checked")].map((b) => b.value);
+    if (!workspaces.length) throw new Error("Choose at least one workspace.");
+    return { personal: picked.value === "true", workspaces };
+  } };
+}
+let addAccess = null;
 
 // ---- routing --------------------------------------------------------------------------
 const views = { overview: loadOverview, executions: loadExecutions, pipelines: loadPipelines, events: loadEvents, clients: loadClients,
@@ -527,7 +551,7 @@ function renderServers() {
     const line = h("button", { class: "line", style: `grid-template-columns:${cols}`, "aria-expanded": String(open), onclick: () => toggleServer(s.name) },
       h("span", { class: "chev", "aria-hidden": "true" }, open ? "v" : ">"),
       h("span", {}, h("span", { class: "name" }, h("span", { class: "dot" + (problems.length ? " bad" : "") }), s.name),
-        h("span", { class: "muted", style: `display:block;color:${problems.length ? "var(--ciruela)" : ""}` }, [s.kind, s.inGit ? "kept in git" : "added here", s.personal ? "personal" : "", problems.length ? problems.join(", ") : "connected"].filter(Boolean).join(" · "))),
+        h("span", { class: "muted", style: `display:block;color:${problems.length ? "var(--ciruela)" : ""}` }, [s.kind, s.inGit ? "kept in git" : "added here", (s.personal ? "personal" : "shared") + " in " + (s.workspaces || []).join(", "), problems.length ? problems.join(", ") : "connected"].filter(Boolean).join(" · "))),
       h("span", {}, h("div", {}, `${s.tools || 0} tools`), h("div", { class: "muted" }, mix(s))),
       chips(s.tags),
       h("span", { class: "tag " + net[1], style: "justify-self:start" }, net[0]));
@@ -579,7 +603,23 @@ function serverDetail(s) {
     await loadServers();
   });
   if (reset) reset.onclick = () => busy(reset, err, async () => { detail[s.name] = await api("DELETE", `/servers/${encodeURIComponent(s.name)}/tags`); await loadServers(); });
-  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, networkBlock(s));
+  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, accessBlock(s), networkBlock(s));
+}
+// Who the server is for. Switching credentials deletes the values of the old kind.
+function accessBlock(s) {
+  if (s.inGit) return h("div", { class: "card muted", style: "padding:12px 14px" }, `${s.personal ? "Personal" : "Shared"} in ${(s.workspaces || []).join(", ")} · kept in git: set workspaces: and credentials: in its manifest`);
+  const err = h("div", { class: "err" }), pick = accessPicker(s);
+  const save = h("button", {}, "Save access");
+  save.onclick = () => busy(save, err, async () => {
+    const access = pick.value();
+    if (access.personal !== s.personal && !confirm(access.personal
+      ? "Make it personal? Its shared key or sign-in is deleted; each member signs in with their own."
+      : "Make it shared? Everyone's own keys and sign-ins for it are deleted; set one shared key.")) return;
+    detail[s.name] = await api("PUT", `/servers/${encodeURIComponent(s.name)}/access`, access);
+    await loadServers();
+  });
+  return h("div", { class: "card", style: "padding:12px 14px;display:flex;flex-direction:column;gap:8px" },
+    h("div", { class: "row" }, h("b", { style: "font-weight:500" }, "Access"), h("span", { class: "grow" }), save), pick.el, err);
 }
 // The value a server signs in with, pasted here when there is no browser sign-in (or to
 // replace one): saving it reconnects the server, and its login step runs with it.
@@ -776,10 +816,13 @@ async function loadWorkspaces() {
       const [kind, value] = memberKind(m);
       const remove = m.fromConfig ? h("span", { class: "muted" }, "auth.yaml")
         : h("button", { class: "danger", onclick: () => busy(null, err, async () => { await api("DELETE", path + "/members", { [kind]: value, role: m.role }); await loadWorkspaces(); }) }, "Remove");
-      return h("tr", {}, h("td", { class: "name" }, value), h("td", { class: "muted" }, kind), h("td", {}, m.role), h("td", { style: "text-align:right" }, remove));
+      // Adding the same person again with another role changes it.
+      const roleSel = m.fromConfig ? m.role : h("select", { "aria-label": "Role of " + value, onchange: (ev) => busy(null, err, async () => { await api("POST", path + "/members", { [kind]: value, role: ev.target.value }); await loadWorkspaces(); }) },
+        ["viewer", "runner", "approver"].map((r) => h("option", { value: r, selected: r === m.role }, r)));
+      return h("tr", {}, h("td", { class: "name" }, value), h("td", { class: "muted" }, kind), h("td", {}, roleSel), h("td", { style: "text-align:right" }, remove));
     }) : [empty(4, "No members yet.")];
     const kind = h("select", { "aria-label": "Member kind" }, ["user", "group", "token"].map((k) => h("option", { value: k }, k)));
-    const who = h("input", { placeholder: "authentik:ana, a group, or a token name", "aria-label": "Member", style: "flex:1 1 260px" });
+    const who = h("input", { placeholder: "authentik:ana, authentik:ana@example.com or authentik:<subject>; a group; a token name", "aria-label": "Member", style: "flex:1 1 260px" });
     const role = h("select", { "aria-label": "Role" }, ["viewer", "runner", "approver"].map((r) => h("option", { value: r }, r)));
     const add = h("button", { class: "primary", onclick: () => busy(add, err, async () => {
       await api("POST", path + "/members", { [kind.value]: who.value.trim(), role: role.value }); await loadWorkspaces();
@@ -896,6 +939,8 @@ $("detect").onclick = () => busy($("detect"), $("add-err"), async () => {
   $("found-kind").textContent = detected.kind + (detected.auth !== "none" ? " · " + detected.auth : "");
   $("found-detail").textContent = detected.detail;
   $("name").value = suggestName(input, detected);
+  addAccess = accessPicker(null);
+  $("add-access").replaceChildren(addAccess.el);
   const stdio = detected.kind === "stdio";
   $("token-box").hidden = stdio || detected.auth !== "token";
   $("oauth-box").hidden = detected.auth !== "oauth";
@@ -914,7 +959,7 @@ $("detect").onclick = () => busy($("detect"), $("add-err"), async () => {
 });
 
 $("add").onclick = () => busy($("add"), $("add-err"), async () => {
-  const body = { name: $("name").value.trim(), upstream: detected.upstream, replace: $("replace").checked, personal: $("personal").checked };
+  const body = { name: $("name").value.trim(), upstream: detected.upstream, replace: $("replace").checked, ...addAccess.value() };
   if (!$("token-box").hidden && $("key").value) body.token = $("key").value;
   if (!$("env-box").hidden) {
     body.env = {};

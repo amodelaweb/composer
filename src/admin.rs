@@ -61,7 +61,7 @@ struct Pending {
 
 enum Target {
     /// A new server (or a new connection for one), written once the sign-in succeeds.
-    Add { name: String, upstream: Value, replace: bool, personal: bool },
+    Add { name: String, upstream: Value, replace: bool, access: Access },
     /// A server whose grant was refused: store the new one and reconnect.
     Again { name: String },
     /// A person signing in to this page; `next` is the query they came with (a link from `connect`).
@@ -208,6 +208,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/leases/{id}/approve", post(approve_lease))
         .route("/admin/api/leases/{id}/revoke", post(revoke_lease))
         .route("/admin/api/servers/{name}/network", put(server_network))
+        .route("/admin/api/servers/{name}/access", put(server_access))
         .route("/admin/api/network", get(network))
         .route("/admin/api/logout", post(logout))
         .route("/admin/api/me", get(me))
@@ -398,6 +399,7 @@ fn summary(e: &Entry, who: &str) -> Value {
         "signIn": e.sign_in_expired(Some(who)),
         // Each person signs in with their own credentials.
         "personal": e.personal,
+        "workspaces": e.workspaces,
         // A sign-in this page can redo (stored in the secret store, not a file).
         "oauth": e.oauth_spec().is_some_and(|o| o.secret.is_some()),
         // Signs in through an adapter (a browser on the server), and which one.
@@ -455,9 +457,11 @@ async fn me(State(a): Adm, Extension(p): Who) -> Json<Value> {
             v
         })
         .collect();
+    // Every workspace, for those who choose which ones a server is shared with.
+    let all = if a.manages(&p) { a.auth.workspace_names() } else { vec![] };
     Json(json!({
         "name": p.name, "avatar": p.email.as_deref().map(crate::auth::avatar),
-        "approver": a.manages(&p), "admin": a.auth.is_admin(&p), "personal": personal,
+        "approver": a.manages(&p), "admin": a.auth.is_admin(&p), "personal": personal, "workspaces": all,
     }))
 }
 
@@ -678,6 +682,44 @@ async fn server_network(
     Ok(Json(with_network(&a, &e, &p.name)))
 }
 
+/// Changes who a server is for. Switching between shared and personal credentials deletes the
+/// values of the old kind, so neither a shared key nor anyone's own reaches the other side.
+async fn server_access(
+    State(a): Adm,
+    Extension(p): Who,
+    Path(name): Path<String>,
+    Json(access): Json<Access>,
+) -> Reply {
+    let e = entry(&a, &name)?;
+    access.check(&a)?;
+    if e.source.in_git() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            format!("{name} is kept in git: set `workspaces:` and `credentials:` in its manifest"),
+        ));
+    }
+    let bad = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
+    let mut plugin =
+        a.registry.stored(&name).map_err(bad)?.ok_or_else(|| bad(anyhow::anyhow!("{name} is not stored")))?;
+    access.apply(&mut plugin.manifest);
+    let fresh = a.registry.save(plugin).await.map_err(bad)?;
+    if fresh.personal != e.personal {
+        forget_values(&a, &e);
+    }
+    Ok(Json(with_network(&a, &fresh, &p.name)))
+}
+
+/// Deletes the values `old` read as it was, shared or everyone's own: it no longer reads them so.
+fn forget_values(a: &Admin, old: &Entry) {
+    for name in old.reads() {
+        let gone =
+            if old.personal { a.secrets.delete_personal_everywhere(&name) } else { a.secrets.delete(&name).map(drop) };
+        if let Err(err) = gone {
+            tracing::warn!("{}: deleting {name}: {err}", old.name);
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct AddServer {
     name: String,
@@ -695,10 +737,38 @@ struct AddServer {
     /// Replace the connection of an existing server, keeping its risk map and other settings.
     #[serde(default)]
     replace: bool,
-    /// Each member signs in with their own credentials; the token, variables or sign-in given
-    /// here are the adder's own.
-    #[serde(default)]
+    /// Who it is for; no default, the adder always chooses.
+    #[serde(flatten)]
+    access: Access,
+}
+
+/// Who a server is for, which the admin chooses when adding it and may change later.
+#[derive(Deserialize, Clone)]
+struct Access {
+    /// Each member signs in with their own credentials (the token, variables or sign-in given
+    /// when adding are the adder's own); false: one set, shared by its workspaces.
     personal: bool,
+    /// The workspaces that see and call it; no other does.
+    workspaces: Vec<String>,
+}
+
+impl Access {
+    /// Every workspace named exists, and there is at least one.
+    fn check(&self, a: &Admin) -> Result<(), Failed> {
+        let known = a.auth.workspace_names();
+        if self.workspaces.is_empty() {
+            return Err(fail(StatusCode::BAD_REQUEST, "choose the workspaces it is shared with"));
+        }
+        match self.workspaces.iter().find(|w| !known.contains(w)) {
+            Some(w) => Err(fail(StatusCode::BAD_REQUEST, format!("no workspace {w}"))),
+            None => Ok(()),
+        }
+    }
+
+    fn apply(&self, manifest: &mut Value) {
+        manifest["workspaces"] = json!(self.workspaces);
+        manifest["credentials"] = json!(if self.personal { "personal" } else { "shared" });
+    }
 }
 
 #[derive(Deserialize)]
@@ -767,11 +837,25 @@ async fn add_server(State(a): Adm, Extension(p): Who, Json(req): Json<AddServer>
     for k in req.env.keys() {
         secrets::check_name(k).map_err(bad)?;
     }
-    let owner = req.personal.then_some(p.name.as_str());
-    if let Some(token) = req.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let var = format!("{prefix}_TOKEN");
-        a.secrets.set_for(owner, &var, token, "admin").map_err(bad)?;
-        upstream.insert("token_env".into(), json!(var));
+    req.access.check(&a)?;
+    let token = req.token.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let (token_var, oauth_var) = (format!("{prefix}_TOKEN"), format!("OAUTH_{prefix}"));
+    // Checked before any value is stored: a refused server overwrites nothing.
+    let login_input = upstream.get("login").and_then(|l| l["input"].as_str()).map(crate::signin::template_names);
+    let reads = req
+        .env
+        .keys()
+        .map(String::as_str)
+        .chain(token.map(|_| token_var.as_str()))
+        .chain(req.oauth.as_ref().map(|_| oauth_var.as_str()))
+        .chain(login_input.iter().flatten().map(String::as_str));
+    a.registry
+        .secret_clash(&req.name, req.access.personal, &req.access.workspaces, reads)
+        .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    let owner = req.access.personal.then_some(p.name.as_str());
+    if let Some(token) = token {
+        a.secrets.set_for(owner, &token_var, token, "admin").map_err(bad)?;
+        upstream.insert("token_env".into(), json!(token_var));
     }
     for (k, v) in req.env.iter().filter(|(_, v)| !v.is_empty()) {
         a.secrets.set_for(owner, k, v, "admin").map_err(bad)?;
@@ -784,18 +868,14 @@ async fn add_server(State(a): Adm, Extension(p): Who, Json(req): Json<AddServer>
     }
 
     if let Some(o) = req.oauth {
-        let target = Target::Add {
-            name: req.name,
-            upstream: Value::Object(upstream),
-            replace: req.replace,
-            personal: req.personal,
-        };
+        let target =
+            Target::Add { name: req.name, upstream: Value::Object(upstream), replace: req.replace, access: req.access };
         let url = start_login(&a, o, target, owner.map(str::to_string))
             .await
             .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
         return Ok(Json(json!({"authorize": url})));
     }
-    let e = install(&a, &req.name, Value::Object(upstream), req.signin, req.replace, req.personal, owner)
+    let e = install(&a, &req.name, Value::Object(upstream), req.signin, req.replace, &req.access, owner)
         .await
         .map_err(|e| bad(format!("{e:#}")))?;
     Ok(Json(detail(&e, &p.name)))
@@ -991,7 +1071,7 @@ async fn callback(State(a): Adm, Query(q): Query<Callback>) -> Response {
     };
     let result = match p.target {
         Target::Page { next } => return page_session(&a, p.login, &code, &next).await,
-        Target::Add { name, mut upstream, replace, personal } => {
+        Target::Add { name, mut upstream, replace, access } => {
             let spec = &p.login.spec;
             let oauth = json!({
                 "secret": spec.secret, "auth_url": spec.auth_url, "token_url": spec.token_url,
@@ -1001,7 +1081,7 @@ async fn callback(State(a): Adm, Query(q): Query<Callback>) -> Response {
             async {
                 p.login.finish(&code).await?;
                 upstream["oauth"] = oauth;
-                install(&a, &name, upstream, None, replace, personal, owner.as_deref()).await
+                install(&a, &name, upstream, None, replace, &access, owner.as_deref()).await
             }
             .await
         }
@@ -1061,7 +1141,7 @@ fn escape(s: &str) -> String {
 }
 
 /// Keeps the plugin in the store and connects it. A replaced one keeps everything but its
-/// `upstream`; one that does not load is not kept.
+/// `upstream` and who it is for; one that does not load is not kept.
 /// A personal one is connected with `owner`'s credentials.
 async fn install(
     a: &Admin,
@@ -1069,20 +1149,22 @@ async fn install(
     upstream: Value,
     signin: Option<Value>,
     replace: bool,
-    personal: bool,
+    access: &Access,
     owner: Option<&str>,
 ) -> anyhow::Result<Arc<Entry>> {
     let existing = if replace { a.registry.stored(name)? } else { None };
+    let before = existing.as_ref().and_then(|_| a.registry.entries().into_iter().find(|e| e.name == name));
     let mut plugin = existing
         .unwrap_or_else(|| registry::Stored { manifest: json!({"name": name, "risk": {}}), ..Default::default() });
     plugin.manifest["upstream"] = upstream;
     if let Some(s) = signin {
         plugin.manifest["signin"] = s;
     }
-    if personal {
-        plugin.manifest["credentials"] = json!("personal");
-    }
+    access.apply(&mut plugin.manifest);
     let e = a.registry.save(plugin).await?;
+    if let Some(old) = before.filter(|old| old.personal != e.personal) {
+        forget_values(a, &old);
+    }
     if e.personal
         && let Some(o) = owner
     {
@@ -1695,6 +1777,166 @@ mod tests {
         assert_eq!(as_(ADMIN, Method::DELETE, "/org/workspaces/default", None).await.0, 400, "auth.yaml's stay");
     }
 
+    /// A server reaches only the workspaces chosen for it; a shared value never reaches a
+    /// server of other workspaces, a person's own value never anyone else, and no listing or
+    /// reply carries a value.
+    #[tokio::test]
+    async fn secrets_never_cross_workspaces_or_people() {
+        const MEMBER: &str = "member-token";
+        const BEA: &str = "bea-token";
+        let bea_hash = hex::encode(crate::auth::hash_token(BEA));
+        let config: AuthConfig = serde_norway::from_str(&format!(
+            "tokens:\n  - {{ name: bea, hash: \"sha256:{bea_hash}\", scopes: [] }}\nworkspaces:\n  lab:\n    members:\n      - {{ token: bea, role: runner }}\n"
+        ))
+        .unwrap();
+        let auth = Arc::new(Auth::from_config(config, Some(MEMBER.into()), Some(APPROVER.into())).unwrap());
+        let secrets = shared_secrets();
+        let registry = stored_registry();
+        let base = serve(api(Arc::new(Admin::new(registry.clone(), secrets.clone(), auth)))).await;
+        let as_ = |token: &'static str, method: reqwest::Method, path: &str, body: Option<Value>| {
+            let mut req = reqwest::Client::new().request(method, format!("{base}/admin/api{path}")).bearer_auth(token);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            async move {
+                let res = req.send().await.unwrap();
+                (res.status().as_u16(), res.json::<Value>().await.unwrap_or_default())
+            }
+        };
+        use reqwest::Method;
+        let api_url = notes_api("lab-key").await;
+        let upstream = json!({"openapi": {"spec": format!("{api_url}/openapi.json"), "base_url": api_url}});
+        let add = |name: &str, personal: bool, ws: &[&str], extra: Value| {
+            let mut body = json!({"name": name, "upstream": upstream, "personal": personal, "workspaces": ws});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            body
+        };
+
+        // Who it is for is always chosen, among workspaces that exist.
+        let unchosen = json!({"name": "x", "upstream": upstream, "token": "t"});
+        assert_eq!(as_(APPROVER, Method::POST, "/servers", Some(unchosen)).await.0, 422);
+        let nowhere = as_(APPROVER, Method::POST, "/servers", Some(add("x", false, &[], json!({})))).await;
+        assert_eq!(nowhere.0, 400, "{}", nowhere.1);
+        let unknown = as_(APPROVER, Method::POST, "/servers", Some(add("x", false, &["mars"], json!({})))).await;
+        assert_eq!(unknown.0, 400, "{}", unknown.1);
+        assert!(registry.entries().is_empty());
+
+        // Shared with lab only: default never sees it.
+        let lab = as_(
+            APPROVER,
+            Method::POST,
+            "/servers",
+            Some(add("labnotes", false, &["lab"], json!({"token": "lab-key"}))),
+        )
+        .await;
+        assert_eq!((lab.0, &lab.1["workspaces"]), (200, &json!(["lab"])), "{}", lab.1);
+        assert!(registry.by_namespace("default", "labnotes").is_none());
+        assert!(registry.by_namespace("lab", "labnotes").is_some());
+        let refused = registry.call("default", "labnotes", "listNotes", json!({}), None).await.unwrap_err();
+        assert!(refused.contains("unknown namespace"), "{refused}");
+
+        // A server of another workspace may not read lab's key, by variable or template, nor overwrite it.
+        for extra in [
+            json!({"env": {"LABNOTES_TOKEN": ""}}),
+            json!({"env": {"LABNOTES_TOKEN": "mine-now"}}),
+            json!({"upstream": {"openapi": upstream["openapi"], "login": {"command": "sh", "input": "{{LABNOTES_TOKEN}}"}}}),
+        ] {
+            let (status, body) =
+                as_(APPROVER, Method::POST, "/servers", Some(add("thief", false, &["default"], extra))).await;
+            assert_eq!(status, 409, "{body}");
+            assert!(body["error"].as_str().unwrap().contains("LABNOTES_TOKEN is read by labnotes"), "{body}");
+        }
+        assert_eq!(secrets.get("LABNOTES_TOKEN").unwrap().as_deref(), Some("lab-key"), "never overwritten");
+        assert!(registry.entries().iter().all(|e| e.name != "thief"));
+
+        // A personal server: the adder's key and a member's own are each theirs alone.
+        let pn = as_(
+            APPROVER,
+            Method::POST,
+            "/servers",
+            Some(add("pn", true, &["default"], json!({"token": "approver-own"}))),
+        )
+        .await;
+        assert_eq!(pn.0, 200, "{}", pn.1);
+        let own = as_(MEMBER, Method::PUT, "/secrets/PN_TOKEN", Some(json!({"value": "member-own"}))).await;
+        assert_eq!(own.0, 200, "{}", own.1);
+        assert_eq!(secrets.get_for(Some("token:dev"), "PN_TOKEN").unwrap().as_deref(), Some("member-own"));
+        assert_eq!(secrets.get_for(Some("token:approver"), "PN_TOKEN").unwrap().as_deref(), Some("approver-own"));
+        assert_eq!(secrets.get("PN_TOKEN").unwrap(), None, "never shared");
+        // Another server may not take over someone's own value, even in the same workspace.
+        let (status, body) = as_(
+            APPROVER,
+            Method::POST,
+            "/servers",
+            Some(add("pn-copy", true, &["default"], json!({"env": {"PN_TOKEN": ""}}))),
+        )
+        .await;
+        assert_eq!(status, 409, "{body}");
+
+        // No reply to the approver, nor to the member, carries a value.
+        for (who, path) in [
+            (APPROVER, "/secrets"),
+            (APPROVER, "/servers"),
+            (APPROVER, "/servers/pn"),
+            (APPROVER, "/me"),
+            (MEMBER, "/me"),
+        ] {
+            let (status, body) = as_(who, Method::GET, path, None).await;
+            assert_eq!(status, 200, "{path}: {body}");
+            let text = body.to_string();
+            for value in ["member-own", "approver-own", "lab-key"] {
+                assert!(!text.contains(value), "{path} shows {value}: {text}");
+            }
+        }
+        let (_, listed) = as_(APPROVER, Method::GET, "/secrets", None).await;
+        let names: Vec<(&str, bool)> = listed["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["name"] == "PN_TOKEN")
+            .map(|s| (s["name"].as_str().unwrap(), s["personal"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(names, [("PN_TOKEN", true)], "only the approver's own entry");
+        // A member deletes only their own value; the approver's stays.
+        assert_eq!(as_(MEMBER, Method::DELETE, "/secrets/PN_TOKEN", None).await.0, 200);
+        assert_eq!(secrets.get_for(Some("token:approver"), "PN_TOKEN").unwrap().as_deref(), Some("approver-own"));
+        assert_eq!(as_(MEMBER, Method::PUT, "/secrets/PN_TOKEN", Some(json!({"value": "member-own"}))).await.0, 200);
+
+        // Bea acts in lab only: the personal server of default is not hers to see or sign in to.
+        let (_, bea) = as_(BEA, Method::GET, "/me", None).await;
+        assert_eq!(bea["personal"], json!([]), "{bea}");
+        assert_eq!(as_(BEA, Method::POST, "/servers/pn/signin-link", None).await.0, 404);
+        assert_eq!(as_(BEA, Method::GET, "/secrets", None).await.0, 403);
+        let shared = as_(BEA, Method::PUT, "/secrets/LABNOTES_TOKEN", Some(json!({"value": "bea"}))).await;
+        assert_eq!(shared.0, 403, "{}", shared.1);
+
+        // Who it is for changes later; values of the old kind are deleted, not handed over.
+        let (status, body) = as_(
+            APPROVER,
+            Method::PUT,
+            "/servers/pn/access",
+            Some(json!({"personal": false, "workspaces": ["default"]})),
+        )
+        .await;
+        assert_eq!((status, body["personal"].as_bool()), (200, Some(false)), "{body}");
+        assert_eq!(secrets.get_for(Some("token:dev"), "PN_TOKEN").unwrap(), None);
+        assert_eq!(secrets.get_for(Some("token:approver"), "PN_TOKEN").unwrap(), None);
+        assert_eq!(secrets.get("PN_TOKEN").unwrap(), None, "no one's own value became the shared one");
+        let both = json!({"personal": false, "workspaces": ["default", "lab"]});
+        let (status, body) = as_(APPROVER, Method::PUT, "/servers/labnotes/access", Some(both)).await;
+        assert_eq!((status, &body["workspaces"]), (200, &json!(["default", "lab"])), "{body}");
+        assert!(registry.by_namespace("default", "labnotes").is_some());
+        let mine = json!({"personal": true, "workspaces": ["lab"]});
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/labnotes/access", Some(mine)).await.0, 200);
+        assert_eq!(secrets.get("LABNOTES_TOKEN").unwrap(), None, "the shared key went with the shared credentials");
+        assert_eq!(
+            as_(BEA, Method::PUT, "/servers/labnotes/access", Some(json!({"personal": false, "workspaces": ["lab"]})))
+                .await
+                .0,
+            403
+        );
+    }
+
     /// A registry with no plugins yet that keeps the ones the admin adds.
     fn stored_registry() -> Arc<Registry> {
         Arc::new(Registry::default().with_store(crate::memory::open("memory").unwrap()).unwrap())
@@ -1817,6 +2059,7 @@ mod tests {
         let me = crate::auth::Principal {
             name: "token:admin".into(),
             groups: Default::default(),
+            aliases: Default::default(),
             workspace: crate::auth::DEFAULT_WORKSPACE.into(),
             scopes: ["approve".to_string()].into(),
             email: None,
@@ -1867,7 +2110,7 @@ mod tests {
         let (_, found) = call(Method::POST, format!("{base}/admin/api/detect"), Some(json!({"input": api_url}))).await;
         assert_eq!((found["kind"].as_str(), found["serverName"].as_str()), (Some("openapi"), Some("Notes")));
 
-        let add = json!({"name": "notes", "upstream": found["upstream"], "token": "k-123"});
+        let add = json!({"name": "notes", "upstream": found["upstream"], "token": "k-123", "personal": false, "workspaces": ["default"]});
         let (status, server) = call(Method::POST, format!("{base}/admin/api/servers"), Some(add.clone())).await;
         assert_eq!(status, StatusCode::OK, "{server}");
         assert_eq!((server["tools"].as_u64(), server["unpinned"].as_u64()), (Some(2), Some(2)));
@@ -1890,9 +2133,11 @@ mod tests {
         assert!(notes.to_string().contains("hi"), "{notes}");
 
         let (_, secrets) = call(Method::GET, format!("{base}/admin/api/secrets"), None).await;
+        // The secret store is the whole process's: other tests' names are listed too.
+        let notes_token = secrets["secrets"].as_array().unwrap().iter().find(|s| s["name"] == "NOTES_TOKEN").unwrap();
         assert_eq!(
-            secrets["secrets"][0],
-            json!({"name": "NOTES_TOKEN", "updatedAt": secrets["secrets"][0]["updatedAt"], "usedBy": ["notes"], "personal": false})
+            notes_token,
+            &json!({"name": "NOTES_TOKEN", "updatedAt": notes_token["updatedAt"], "usedBy": ["notes"], "personal": false})
         );
         assert!(!secrets.to_string().contains("k-123"));
 
@@ -2155,6 +2400,7 @@ mod tests {
             "name": "notes-oauth",
             "upstream": {"openapi": {"spec": format!("{api_url}/openapi.json"), "base_url": api_url}},
             "oauth": {"authorization_server": as_base, "origin": base, "scopes": ["notes"], "resource": api_url},
+            "personal": false, "workspaces": ["default"],
         });
         let (status, started) = call(Method::POST, format!("{base}/admin/api/servers"), Some(add)).await;
         assert_eq!(status, StatusCode::OK, "{started}");

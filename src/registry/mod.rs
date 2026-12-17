@@ -465,6 +465,15 @@ impl Entry {
         self.workspaces.iter().any(|w| w == workspace)
     }
 
+    /// Every secret name it reads: `secret_names`, and those its files and login input name.
+    pub fn reads(&self) -> BTreeSet<String> {
+        let templates = self.spec.files.values().chain(self.spec.login.as_ref().and_then(|l| l.input.as_ref()));
+        self.secret_names()
+            .map(str::to_string)
+            .chain(templates.flat_map(|t| crate::signin::template_names(t)))
+            .collect()
+    }
+
     /// What groups `tool` for discovery, besides custom tags: the manifest's tags for the
     /// server and for the tool, its risk class, and the capabilities it serves.
     pub fn tags_of(&self, tool: &str) -> Vec<String> {
@@ -923,6 +932,9 @@ impl Registry {
         if self.entries().iter().any(|e| e.name == entry.name && e.source.in_git()) {
             bail!("{} is kept in git; change it there", entry.name);
         }
+        let reads = entry.reads();
+        self.secret_clash(&entry.name, entry.personal, &entry.workspaces, reads.iter().map(String::as_str))
+            .map_err(anyhow::Error::msg)?;
         let item = crate::memory::Item {
             ns: PLUGINS.into(),
             key: entry.name.clone(),
@@ -1081,6 +1093,47 @@ impl Registry {
         });
         futures::future::join_all(attempts).await;
         registry
+    }
+
+    /// Refuses server `name` reading `reads` when another server already reads one of them and
+    /// is not granted the same workspaces with shared credentials: a shared value stays with the
+    /// workspaces it was given for, and a person's own value with the one server they gave it to.
+    pub fn secret_clash<'a>(
+        &self,
+        name: &str,
+        personal: bool,
+        workspaces: &[String],
+        reads: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), String> {
+        let reads: BTreeSet<&str> = reads.into_iter().collect();
+        let mine: BTreeSet<&String> = workspaces.iter().collect();
+        for e in self.entries().iter().filter(|e| e.name != name) {
+            let same = !personal && !e.personal && e.workspaces.iter().collect::<BTreeSet<_>>() == mine;
+            if let Some(s) = e.reads().into_iter().find(|s| !same && reads.contains(s.as_str())) {
+                let creds = if e.personal { "personal" } else { "shared" };
+                return Err(format!(
+                    "secret {s} is read by {} ({creds} credentials, workspaces {}): a value goes only to servers with the same shared credentials and workspaces; use another name",
+                    e.name,
+                    e.workspaces.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses shared secret `name` for use in `workspace` (a webhook trigger's key) when a
+    /// server reads it that is not granted `workspace` with shared credentials: another
+    /// workspace's key, or someone's own, would become this workspace's signature oracle.
+    pub fn secret_in_workspace(&self, workspace: &str, name: &str) -> Result<(), String> {
+        let other =
+            self.entries().into_iter().find(|e| (e.personal || !e.granted(workspace)) && e.reads().contains(name));
+        match other {
+            Some(e) => Err(format!(
+                "secret {name} is read by {}, which is not shared with {workspace}; use another name",
+                e.name
+            )),
+            None => Ok(()),
+        }
     }
 
     /// The connections granted to `workspace`.

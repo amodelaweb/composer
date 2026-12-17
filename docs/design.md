@@ -103,7 +103,17 @@ workspaces:
 
 **Connections are shared by grant.** A connection belongs to the organization and lists the
 workspaces that may use it (`workspaces: [default, research]` in its manifest; absent means
-`default` only). A workspace sees and calls only the connections granted to it.
+`default` only). A workspace sees and calls only the connections granted to it. Adding a
+server in the admin page always asks for both: shared or personal credentials, and the
+workspaces granted it; the server's Access panel changes them later.
+
+**A secret stays with what it was given for.** A shared value reaches only servers granted
+exactly the same workspaces with shared credentials, and a person's own value only the one
+server they gave it for: a server that would read a name already read otherwise (as a
+variable, token, OAuth grant or `{{NAME}}` in its files or login input) is refused before
+any value is stored. Switching a server between shared and personal deletes the values of
+the old kind rather than handing them over. The Composer's own `COMPOSER_SECRET_KEY`,
+`COMPOSER_DEV_TOKEN` and `COMPOSER_APPROVER_TOKEN` never reach an upstream that names them.
 
 **Credentials are shared or personal.** `credentials: shared` (the default) keeps one set
 with the connection, used by every member's calls. `credentials: personal` gives each
@@ -125,7 +135,9 @@ person their own (GitHub, mail, anything tied to one account):
   and sign-in buttons. Every shared server and secret stays approver-only.
 
 **Organization admins.** `admins:` in `auth.yaml` names who runs the organization. They
-create workspaces and add, change or remove members from the admin page; those memberships
+create workspaces and add, change or remove members from the admin page (a person can be
+added before their first sign-in, as `<provider>:<username>`, `<provider>:<subject>` or
+`<provider>:<email>` once the provider marks the email verified); those memberships
 are kept in the store and apply on top of `auth.yaml`, whose own workspaces and members
 change only in the file. A workspace made in the page can be deleted there; its stored
 data stays. Any workspace can get a display name there; its name, which URLs, scripts,

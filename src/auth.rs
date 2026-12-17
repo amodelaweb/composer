@@ -37,6 +37,9 @@ pub struct Principal {
     pub name: String,
     /// Values of the provider's scopes claim; memberships match on them.
     pub groups: BTreeSet<String>,
+    /// Other names a `user` membership may give: `<provider>:<sub>`, and `<provider>:<email>`
+    /// when the provider verified it, so a person is added before they first sign in.
+    pub aliases: BTreeSet<String>,
     /// The workspace this request acts in.
     pub workspace: String,
     /// What it may do there.
@@ -86,7 +89,7 @@ pub struct Member {
 /// `user`, `group` or `token`: exactly one names who an entry covers.
 fn names_principal(user: &Option<String>, group: &Option<String>, token: &Option<String>, p: &Principal) -> bool {
     match (user, group, token) {
-        (Some(u), None, None) => &p.name == u,
+        (Some(u), None, None) => &p.name == u || p.aliases.contains(u),
         (None, Some(g), None) => p.groups.contains(g),
         (None, None, Some(t)) => p.name.strip_prefix("token:") == Some(t.as_str()),
         _ => false,
@@ -401,6 +404,7 @@ impl Auth {
                 found = Some(Principal {
                     name: format!("token:{name}"),
                     groups: BTreeSet::new(),
+                    aliases: BTreeSet::new(),
                     workspace: DEFAULT_WORKSPACE.into(),
                     scopes: scopes.clone(),
                     email: None,
@@ -605,7 +609,10 @@ impl Auth {
             key: who.name.clone(),
             // Scopes as identified: the token's or the provider's grants, which apply in `default`.
             // The avatar, not the email: the page needs nothing more.
-            value: json!({"groups": who.groups, "scopes": who.scopes, "avatar": who.email.as_deref().map(avatar)}),
+            value: json!({
+                "groups": who.groups, "aliases": who.aliases, "scopes": who.scopes,
+                "avatar": who.email.as_deref().map(avatar),
+            }),
             by: "composer".into(),
             updated_at: crate::memory::now_ms(),
         };
@@ -623,9 +630,16 @@ impl Auth {
             .into_iter()
             .map(|i| {
                 let field = |k: &str| serde_json::from_value(i.value[k].clone()).unwrap_or_default();
-                let (groups, scopes) = (field("groups"), field("scopes"));
+                let (groups, aliases, scopes) = (field("groups"), field("aliases"), field("scopes"));
                 let avatar = i.value["avatar"].as_str().map(str::to_string);
-                let p = Principal { name: i.key, groups, workspace: DEFAULT_WORKSPACE.into(), scopes, email: None };
+                let p = Principal {
+                    name: i.key,
+                    groups,
+                    aliases,
+                    workspace: DEFAULT_WORKSPACE.into(),
+                    scopes,
+                    email: None,
+                };
                 (p, i.updated_at, avatar)
             })
             .collect()
@@ -765,12 +779,18 @@ impl Provider {
             .iter()
             .find_map(|c| claims.get(*c).and_then(Value::as_str))
             .unwrap_or("unknown");
+        let claim = |c: &str| claims.get(c).and_then(Value::as_str);
+        // An email the person could set themselves names no one: only a verified one counts.
+        let email = claim("email").filter(|_| claims.get("email_verified") == Some(&Value::Bool(true)));
+        let aliases = [claim("sub"), email].into_iter().flatten().map(|v| format!("{}:{v}", self.cfg.name)).collect();
         Ok(Principal {
             name: format!("{}:{who}", self.cfg.name),
             groups: values.into_iter().collect(),
+            aliases,
             workspace: DEFAULT_WORKSPACE.into(),
             scopes: granted,
-            email: claims.get("email").and_then(Value::as_str).map(str::to_string),
+            // Verified only: an avatar must not let anyone wear someone else's face.
+            email: email.map(str::to_string),
         })
     }
 
@@ -881,6 +901,9 @@ pub(crate) mod tests {
 
         let mut mailed = base.clone();
         mailed["email"] = json!(" Ana@Example.com ");
+        let p = a.authenticate(&sign(mailed.clone(), "k1")).await.unwrap();
+        assert_eq!(p.email, None, "an unverified address shows no one's avatar");
+        mailed["email_verified"] = json!(true);
         let p = a.authenticate(&sign(mailed, "k1")).await.unwrap();
         // Gravatar hashes the trimmed, lowercased address: sha256("ana@example.com").
         assert_eq!(
@@ -929,7 +952,7 @@ pub(crate) mod tests {
     async fn workspace_roles_come_from_memberships() {
         let issuer = idp().await;
         let cfg: AuthConfig = serde_norway::from_str(&format!(
-            "resource: https://composer.test\noidc:\n  - name: keycloak\n    issuer: {issuer}\n    scopes_claim: groups\n    grants:\n      composer-admins: [search, execute, approve]\nworkspaces:\n  research:\n    members:\n      - {{ group: lab, role: runner }}\n      - {{ user: \"keycloak:ana\", role: approver }}\n      - {{ token: dev, role: viewer }}\n"
+            "resource: https://composer.test\noidc:\n  - name: keycloak\n    issuer: {issuer}\n    scopes_claim: groups\n    grants:\n      composer-admins: [search, execute, approve]\nworkspaces:\n  research:\n    members:\n      - {{ group: lab, role: runner }}\n      - {{ user: \"keycloak:ana\", role: approver }}\n      - {{ token: dev, role: viewer }}\n      - {{ user: \"keycloak:sub-carl\", role: runner }}\n      - {{ user: \"keycloak:dora@lab.org\", role: runner }}\n"
         ))
         .unwrap();
         let a = Auth::from_config(cfg, Some("devtok".into()), None).unwrap();
@@ -949,6 +972,21 @@ pub(crate) mod tests {
         assert!(a.authenticate_in(&ana, "research").await.unwrap().can("approve"));
         let dev = a.authenticate_in("devtok", "research").await.unwrap();
         assert!(dev.can("search") && !dev.can("execute"));
+
+        // Added before they ever signed in: by subject, or by an email the provider verified.
+        let carl = json!({"iss": issuer, "aud": "https://composer.test/mcp", "exp": now() + 300, "preferred_username": "carl", "sub": "sub-carl"});
+        assert!(a.authenticate_in(&sign(carl, "k1"), "research").await.unwrap().can("execute"));
+        let dora = |verified: bool| {
+            sign(
+                json!({"iss": issuer, "aud": "https://composer.test/mcp", "exp": now() + 300, "preferred_username": "dora", "email": "dora@lab.org", "email_verified": verified}),
+                "k1",
+            )
+        };
+        assert!(a.authenticate_in(&dora(true), "research").await.unwrap().can("execute"));
+        assert!(
+            a.authenticate_in(&dora(false), "research").await.unwrap().scopes.is_empty(),
+            "an unverified email names no one"
+        );
 
         // Default-workspace grants do not carry over to another workspace.
         let admin = sign(claims("root", &["composer-admins"]), "k1");
