@@ -177,6 +177,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/clients", get(clients))
         .route("/admin/api/clients/{id}", axum::routing::delete(revoke_client))
         .route("/admin/api/servers/{name}/network", put(server_network))
+        .route("/admin/api/network", get(network))
         .route("/admin/api/logout", post(logout))
         .layer(middleware::from_fn_with_state(admin.clone(), guard))
         // The adapter's view: what the human signs in through, behind this page's sign-in.
@@ -325,7 +326,9 @@ async fn detect_kind(Json(a): Json<DetectArgs>) -> Json<composer_sdk::Detected> 
 fn summary(e: &Entry) -> Value {
     let tools = e.snapshot();
     let list = tools.as_deref().unwrap_or_default();
-    let count = |pin: policy::Pin| list.iter().filter(|t| e.pin_of(t) == pin).count();
+    // Each pin check hashes the tool's schema: once per tool.
+    let pins: Vec<policy::Pin> = list.iter().map(|t| e.pin_of(t)).collect();
+    let count = |pin: policy::Pin| pins.iter().filter(|p| **p == pin).count();
     let mut risk_mix = BTreeMap::<&str, usize>::new();
     for t in list {
         *risk_mix.entry(e.risk_of(&t.name)).or_default() += 1;
@@ -409,6 +412,18 @@ fn with_network(a: &Admin, e: &Entry) -> Value {
         v["network"] = crate::egress::report(store.as_ref(), &e.name, e.network());
     }
     v
+}
+
+/// Every server's network report, for the page's Network view in one request.
+async fn network(State(a): Adm) -> Reply {
+    let store = a.registry.store().map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let reports: Vec<Value> = a
+        .registry
+        .entries()
+        .iter()
+        .map(|e| json!({"name": e.name, "network": crate::egress::report(store.as_ref(), &e.name, e.network())}))
+        .collect();
+    Ok(Json(json!(reports)))
 }
 
 #[derive(Deserialize)]
@@ -1371,6 +1386,9 @@ mod tests {
             admin.registry.stored("notes").unwrap().unwrap().manifest["upstream"]["network"],
             json!(["notes.example.com", "*.example.org:8443"])
         );
+        let (_, all) = call(Method::GET, format!("{base}/admin/api/network"), None).await;
+        let notes = all.as_array().unwrap().iter().find(|s| s["name"] == "notes").expect("notes listed");
+        assert_eq!(notes["network"]["mode"], "list", "{all}");
         let (status, err) = call(
             Method::PUT,
             format!("{base}/admin/api/servers/notes/network"),
