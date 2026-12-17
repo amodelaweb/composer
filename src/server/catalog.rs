@@ -22,7 +22,7 @@ const MAX_LIMIT: usize = 100;
 
 /// The `search` tool description: compact SDL so the agent never needs introspection.
 pub const SEARCH_DESCRIPTION: &str = "Find what to call. Plain words (`{query: \"add a task\"}`) or a callable's name (`{query: \"todoist.addTasks\"}`) return the best matches with their TypeScript, in one call. For more, query the catalog of upstream MCP servers, their tools and saved scripts with GraphQL. Start with { find(query: \"what you want to do\") { kind name summary typescript } }: it ranks saved scripts, capability verbs (mail, calendar, tasks) and upstream tools by your words and their tags and returns each one's TypeScript interface, ready to call in execute. To narrow down step by step: { tags { name count description } }, then { tools(tag: \"…\") { name summary } } or find(query, tag), then the typescript of the few you need. A saved script costs less than new code. Select only the fields you need; { declarations(upstream: \"todoist\") } gives a whole upstream. Tools with risk unclassified are denied.
-type Query { find(query: String!, tag: String, limit: Int = 5): [Hit!]!  tags: [Tag!]!  triggers: JSON!  grants: JSON!  capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, tag: String, limit: Int = 20): [Tool!]! }
+type Query { find(query: String!, tag: String, limit: Int = 5): [Hit!]!  tags: [Tag!]!  triggers: JSON!  grants: JSON!  capabilities: JSON!  stats(days: Int = 7, scope: String): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, tag: String, limit: Int = 20): [Tool!]! }
 type Tag { name: String!  count: Int!  description: String!  source: String! }
 type Upstream { name: String!  namespace: String!  connected: Boolean!  error: String  toolCount: Int!  tags: [String!]!  tools(match: String, tag: String, limit: Int = 20): [Tool!]! }
 type Script { name: String!  description: String!  signature: String!  enabled: Boolean!  tool: Boolean!  tags: [String!]!  uses: JSON!  inputSchema: JSON!  outputSchema: JSON }
@@ -35,6 +35,12 @@ pub struct ScriptsDir(pub scripts::Shelf);
 
 /// The workspace a catalog request reads: its connections and its scripts.
 pub struct Workspace(pub String);
+
+/// Who asks, and whether they approve in the workspace: whose usage `stats` shows them.
+pub struct Caller {
+    pub name: String,
+    pub approver: bool,
+}
 
 /// `query` as `workspace` sees it: per-request data replaces the schema's defaults. Plain words
 /// (anything not shaped like GraphQL) run as `find`, with each hit's TypeScript.
@@ -210,9 +216,24 @@ impl Query {
     }
 
     /// Usage over the last `days`: runs, script share, per-tool calls and outcomes, latency,
-    /// estimated tokens, and raw snippets worth saving as scripts.
-    async fn stats(&self, ctx: &Context<'_>, #[graphql(default = 7)] days: u32) -> Json<Value> {
-        Json(ctx.data_unchecked::<Arc<RunLog>>().stats(days, Some(workspace(ctx))))
+    /// estimated tokens, and raw snippets worth saving as scripts. `scope`: `mine` (your runs)
+    /// or `workspace` (everyone's; approvers, or members where the workspace shares its totals).
+    /// By default an approver gets the workspace, anyone else their own.
+    async fn stats(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(default = 7)] days: u32,
+        scope: Option<String>,
+    ) -> async_graphql::Result<Json<Value>> {
+        let (log, ws) = (ctx.data_unchecked::<Arc<RunLog>>(), workspace(ctx));
+        let who = ctx.data::<Caller>()?;
+        let user = log.view(ws, &who.name, who.approver, scope.as_deref())?;
+        let mut stats = log.stats(days, Some(ws), user.as_deref());
+        if user.is_none() && !who.approver {
+            // Shared totals, not who ran what.
+            stats.as_object_mut().map(|o| o.remove("clients"));
+        }
+        Ok(Json(stats))
     }
 
     /// TypeScript declarations of every callable namespace (or one upstream), from live schemas.

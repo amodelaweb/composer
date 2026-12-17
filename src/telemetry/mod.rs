@@ -18,8 +18,10 @@ use crate::memory::{Item, MemoryStore};
 /// Rough tokens per byte of JSON or code, for estimates only.
 const BYTES_PER_TOKEN: f64 = 4.0;
 
-/// Store namespace; keys are `<ms, 20 digits>-<n>`, so they sort by time.
+/// Store namespace; keys are `<ms, 20 digits>-<n, 20 digits>`, so they sort by time.
 pub const NS: &str = "_runs";
+/// Store namespace of each workspace's metrics setting, by workspace name.
+const SHARING_NS: &str = "_metrics";
 
 pub struct RunLog {
     store: Arc<dyn MemoryStore>,
@@ -38,26 +40,62 @@ impl RunLog {
 
     pub fn append(&self, line: Value) {
         let ts = line["ts"].as_u64().unwrap_or_else(now_ms);
-        let key = format!("{ts:020}-{}", self.n.fetch_add(1, Ordering::Relaxed));
+        // Both parts fixed-width, so records of one millisecond sort in the order written.
+        let key = format!("{ts:020}-{:020}", self.n.fetch_add(1, Ordering::Relaxed));
         let item = Item { ns: NS.into(), key, value: line, by: "composer".into(), updated_at: ts };
         if let Err(e) = self.store.put(&item) {
             tracing::error!("run log write failed: {e}");
         }
     }
 
-    /// Usage over the last `days`, for one workspace or all.
-    pub fn stats(&self, days: u32, workspace: Option<&str>) -> Value {
+    /// Usage over the last `days`, for one workspace or all, and one caller or everyone.
+    pub fn stats(&self, days: u32, workspace: Option<&str>, user: Option<&str>) -> Value {
         let lines = self.store.list(NS, "", usize::MAX).unwrap_or_default().into_iter().map(|i| i.value);
-        stats(lines, days, workspace)
+        stats(lines.filter(|v| by_user(v, user)), days, workspace)
+    }
+
+    /// Whether members of `workspace` see its totals (shared) or only their own runs (private, the default).
+    pub fn shared(&self, workspace: &str) -> bool {
+        self.store.get(SHARING_NS, workspace).ok().flatten().is_some_and(|i| i.value["shared"] == true)
+    }
+
+    pub fn set_shared(&self, workspace: &str, shared: bool, by: &str) -> Result<(), String> {
+        let value = json!({"shared": shared});
+        self.store.put(&Item {
+            ns: SHARING_NS.into(),
+            key: workspace.into(),
+            value,
+            by: by.into(),
+            updated_at: now_ms(),
+        })
+    }
+
+    /// Whose runs `who` reads in `workspace`, asking for `want` (`mine` or `workspace`; by
+    /// default an approver's is the workspace, anyone else's their own): `Some(who)` for their
+    /// own, None for everyone's. Approvers see everyone's, with each caller's share; members
+    /// see the totals only where the workspace shares them.
+    pub fn view(
+        &self,
+        workspace: &str,
+        who: &str,
+        approver: bool,
+        want: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        match want.unwrap_or(if approver { "workspace" } else { "mine" }) {
+            "mine" => Ok(Some(who.to_string())),
+            "workspace" if approver || self.shared(workspace) => Ok(None),
+            "workspace" => Err(format!("metrics in {workspace} are private: you see your own")),
+            other => Err(format!("scope {other:?}: use mine or workspace")),
+        }
     }
 
     /// Runs per hour over the last `hours`, oldest first: `{hour, ok, failed}`, `hour` in ms.
-    pub fn hourly(&self, hours: u64, workspace: Option<&str>) -> Vec<Value> {
+    pub fn hourly(&self, hours: u64, workspace: Option<&str>, user: Option<&str>) -> Vec<Value> {
         let now = now_ms();
         let start = (now / 3_600_000).saturating_sub(hours.saturating_sub(1)) * 3_600_000;
         let mut buckets: Vec<(u64, u64)> = vec![(0, 0); hours as usize];
         for v in self.since(start) {
-            if v["type"] == "call" || !in_workspace(&v, workspace) {
+            if v["type"] == "call" || !in_workspace(&v, workspace) || !by_user(&v, user) {
                 continue;
             }
             let i = ((v["ts"].as_u64().unwrap_or(0).saturating_sub(start)) / 3_600_000) as usize;
@@ -73,12 +111,12 @@ impl RunLog {
     }
 
     /// The latest `limit` runs, newest first.
-    pub fn recent(&self, limit: usize, workspace: Option<&str>) -> Vec<Value> {
+    pub fn recent(&self, limit: usize, workspace: Option<&str>, user: Option<&str>) -> Vec<Value> {
         let all = self.store.list(NS, "", usize::MAX).unwrap_or_default();
         all.into_iter()
             .rev()
             .map(|i| i.value)
-            .filter(|v| v["type"] != "call" && in_workspace(v, workspace))
+            .filter(|v| v["type"] != "call" && in_workspace(v, workspace) && by_user(v, user))
             .take(limit)
             .collect()
     }
@@ -222,6 +260,11 @@ fn in_workspace(v: &Value, workspace: Option<&str>) -> bool {
     workspace.is_none_or(|w| v["workspace"].as_str().unwrap_or(crate::auth::DEFAULT_WORKSPACE) == w)
 }
 
+/// `client` is the caller's principal name; records without one (no caller) are no one's own.
+fn by_user(v: &Value, user: Option<&str>) -> bool {
+    user.is_none_or(|u| v["client"].as_str() == Some(u))
+}
+
 /// Usage over the last `days`: runs, scripts versus raw code, per-tool calls, estimated tokens,
 /// and raw snippets that keep coming back (candidates to save as scripts). With `workspace`,
 /// only that workspace's records (those written before workspaces count as `default`).
@@ -304,6 +347,16 @@ mod tests {
     use super::RunLog;
 
     #[test]
+    fn runs_of_one_millisecond_keep_their_order() {
+        let log = RunLog::new(crate::memory::open("memory").unwrap());
+        for seq in 0..12 {
+            log.append(serde_json::json!({"ts": 1_000u64, "seq": seq}));
+        }
+        let order: Vec<u64> = log.recent(12, None, None).iter().map(|v| v["seq"].as_u64().unwrap()).collect();
+        assert_eq!(order, (0..12).rev().collect::<Vec<_>>(), "newest first, past the tenth");
+    }
+
+    #[test]
     fn stats_split_scripts_raw_code_and_tools() {
         let log = RunLog::new(crate::memory::open("memory").unwrap());
         let snippet = "async () => (await todoist.findTasks({ searchText: 'grades' })).tasks.map(t => t.content)";
@@ -339,7 +392,7 @@ mod tests {
         log.record_model("default", "judge.local.classify", None, "ok", Duration::from_millis(400), 20, 900, 12);
         log.record_model("default", "judge.local.classify", None, "ok", Duration::from_millis(300), 20, 700, 10);
 
-        let s = log.stats(7, None);
+        let s = log.stats(7, None, None);
         assert_eq!(s["runs"]["count"], 5);
         assert_eq!(s["runs"]["okRate"], 0.8);
         assert_eq!(s["namedShare"], 0.2);

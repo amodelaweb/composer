@@ -146,6 +146,13 @@ roles they hold in each workspace, and which personal servers they signed in to,
 their Gravatar from the provider's `email` claim (only its hash is kept). Being an
 org admin opens the whole admin page; it grants no scopes in any workspace.
 
+**Metrics.** Each run-log record carries its workspace and its caller's principal name
+(`client`; none for a run nobody started). Members see their own runs, in the admin page
+(Usage, Runs) and in `search`'s `stats(scope: "mine")`. Approvers of a workspace, and org
+admins, see the whole workspace with each caller's share. An approver may share a workspace's
+totals (`PUT /admin/api/metrics`, kept in the store's `_metrics`): its members then see them,
+but not who ran what or others' runs. Nobody sees another workspace's metrics.
+
 **Approvals.** Any `approver` of the workspace a write was proposed in may decide it,
 including writes proposed by that workspace's triggers.
 
@@ -157,7 +164,7 @@ including writes proposed by that workspace's triggers.
 | Memory (`memory.*`) | Workspace prefix on the namespace; `default` keeps bare namespaces |
 | Proposals | A `workspace` field; listing and deciding filter on it |
 | Events | Event types and streams per workspace |
-| Run log | A `workspace` field on every record; stats per workspace |
+| Run log | `workspace` and `client` fields on every record; stats per workspace and caller |
 
 ### Connections and drivers
 

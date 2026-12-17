@@ -174,6 +174,9 @@ fn self_service(method: &axum::http::Method, path: &str) -> bool {
         (method.as_str(), parts.as_slice()),
         ("GET", ["me"])
             | ("POST", ["logout"])
+            // Metrics: the handlers show each caller what their role in the workspace allows.
+            | ("GET", ["overview" | "executions"])
+            | ("PUT", ["metrics"])
             | ("GET", ["signin", _])
             | ("PUT" | "DELETE", ["secrets", _])
             | ("POST", ["servers", _, "sign-in" | "signin-link"])
@@ -200,6 +203,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/scripts/{name}/description", put(script_description))
         .route("/admin/api/overview", get(overview))
         .route("/admin/api/executions", get(executions))
+        .route("/admin/api/metrics", put(metrics_sharing))
         .route("/admin/api/pipelines", get(pipelines))
         .route("/admin/api/pipelines/{name}/run", post(run_pipeline))
         .route("/admin/api/events", get(events))
@@ -1447,6 +1451,8 @@ struct Period {
     workspace: Option<String>,
     days: Option<u32>,
     limit: Option<usize>,
+    /// Whose runs: `mine` or `workspace`.
+    scope: Option<String>,
 }
 
 impl Period {
@@ -1459,30 +1465,86 @@ fn run_log(a: &Admin) -> Result<&Arc<crate::telemetry::RunLog>, (StatusCode, Jso
     a.run_log.as_ref().ok_or_else(|| fail(StatusCode::NOT_FOUND, "this server keeps no run log"))
 }
 
+/// Approves in `ws`: an approver there, or an organization admin (who runs the whole page).
+/// None for someone with no role there, who sees none of its metrics.
+fn approves_in(a: &Admin, who: &Principal, ws: &str) -> Option<bool> {
+    let there = a.auth.resolve(who, ws).filter(|p| !p.scopes.is_empty());
+    let admin = a.auth.is_admin(who);
+    (there.is_some() || admin).then(|| admin || there.is_some_and(|p| p.can("approve")))
+}
+
+/// The workspace, whose runs `who` reads there (None: everyone's) and whether they approve there.
+fn metrics_view(a: &Admin, who: &Principal, p: &Period) -> Result<(String, Option<String>, bool), Failed> {
+    let ws = p.workspace()?;
+    let approver = approves_in(a, who, &ws)
+        .ok_or_else(|| fail(StatusCode::FORBIDDEN, format!("{} is not a member of {ws}", who.name)))?;
+    let user =
+        run_log(a)?.view(&ws, &who.name, approver, p.scope.as_deref()).map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+    Ok((ws, user, approver))
+}
+
 /// Totals for the period, runs per hour over the last day, and what waits on a human.
 async fn overview(State(a): Adm, Extension(who): Who, Query(p): Query<Period>) -> Reply {
-    let ws = p.workspace()?;
+    let (ws, user, approver) = metrics_view(&a, &who, &p)?;
     let log = run_log(&a)?;
-    let stats = log.stats(p.days.unwrap_or(1).clamp(1, 90), Some(&ws));
+    let mut stats = log.stats(p.days.unwrap_or(1).clamp(1, 90), Some(&ws), user.as_deref());
+    if user.is_none() && !approver {
+        // Shared totals, not who ran what.
+        stats.as_object_mut().map(|o| o.remove("clients"));
+    }
+    let mut out = json!({
+        "workspace": ws,
+        "scope": if user.is_some() { "mine" } else { "workspace" },
+        "shared": log.shared(&ws),
+        "approver": approver,
+        "stats": stats,
+        "hourly": log.hourly(24, Some(&ws), user.as_deref()),
+    });
+    if !approver {
+        // What waits in the workspace (others' pending writes among it) is for its approvers.
+        return Ok(Json(out));
+    }
     let entries = a.registry.entries_in(&ws);
     let scripts = a.scripts.as_ref().map(|l| l.shelf(&ws).load().0).unwrap_or_default();
-    Ok(Json(json!({
-        "workspace": ws,
-        "stats": stats,
-        "hourly": log.hourly(24, Some(&ws)),
+    let more = json!({
         "pending": a.registry.approvals.list(&ws, Some("pending")).len(),
         "learning": entries.iter().filter(|e| matches!(crate::egress::Policy::of(e.network()), crate::egress::Policy::Learn)).count(),
         "signIn": entries.iter().filter(|e| e.needs_sign_in(Some(&who.name))).count(),
         "untypedScripts": scripts.iter().filter(|s| s.output.is_none()).count(),
         "servers": entries.len(),
-    })))
+    });
+    out.as_object_mut().expect("an object").extend(more.as_object().expect("an object").clone());
+    Ok(Json(out))
 }
 
-/// The latest runs, newest first, with the upstream calls each made.
-async fn executions(State(a): Adm, Query(p): Query<Period>) -> Reply {
-    let ws = p.workspace()?;
-    let runs = run_log(&a)?.recent(p.limit.unwrap_or(100).clamp(1, 500), Some(&ws));
-    Ok(Json(json!({"workspace": ws, "runs": runs})))
+/// The latest runs, newest first, with the upstream calls each made. Others' runs are for approvers.
+async fn executions(State(a): Adm, Extension(who): Who, Query(p): Query<Period>) -> Reply {
+    let (ws, user, approver) = metrics_view(&a, &who, &p)?;
+    if user.is_none() && !approver {
+        return Err(fail(StatusCode::FORBIDDEN, "others' runs are for approvers: a shared workspace shows its totals"));
+    }
+    let runs = run_log(&a)?.recent(p.limit.unwrap_or(100).clamp(1, 500), Some(&ws), user.as_deref());
+    Ok(Json(json!({"workspace": ws, "scope": if user.is_some() { "mine" } else { "workspace" }, "runs": runs})))
+}
+
+#[derive(Deserialize)]
+struct Sharing {
+    shared: bool,
+}
+
+/// Whether members of the workspace see its totals or only their own; its approvers decide.
+async fn metrics_sharing(
+    State(a): Adm,
+    Extension(who): Who,
+    Query(q): Query<InWorkspace>,
+    Json(b): Json<Sharing>,
+) -> Reply {
+    let ws = q.name()?;
+    if approves_in(&a, &who, &ws) != Some(true) {
+        return Err(fail(StatusCode::FORBIDDEN, format!("only approvers of {ws} change who sees its metrics")));
+    }
+    run_log(&a)?.set_shared(&ws, b.shared, &who.name).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({"workspace": ws, "shared": b.shared})))
 }
 
 /// Triggers of the workspace: schedule, script, what they emit and how their runs went.
@@ -1522,9 +1584,9 @@ async fn events(State(a): Adm, Query(p): Query<Period>) -> Reply {
 }
 
 /// Callers active in the period (from the run log) and the apps registered to sign in.
-async fn clients(State(a): Adm, Query(p): Query<Period>) -> Reply {
-    let ws = p.workspace()?;
-    let active = run_log(&a)?.stats(p.days.unwrap_or(7).clamp(1, 90), Some(&ws))["clients"].clone();
+async fn clients(State(a): Adm, Extension(who): Who, Query(p): Query<Period>) -> Reply {
+    let (ws, user, _) = metrics_view(&a, &who, &p)?;
+    let active = run_log(&a)?.stats(p.days.unwrap_or(7).clamp(1, 90), Some(&ws), user.as_deref())["clients"].clone();
     let store = a.registry.store().map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
     let leases = a.registry.leases.list(&ws);
     Ok(Json(json!({
@@ -1937,6 +1999,123 @@ mod tests {
         );
     }
 
+    /// Metrics follow the role in the workspace: a member reads their own, the workspace's
+    /// totals once it shares them, and never another workspace's; approvers and org admins
+    /// read each caller's share.
+    #[tokio::test]
+    async fn metrics_are_scoped_by_person_and_workspace() {
+        let token = |name: &str| {
+            format!(
+                "  - {{ name: {name}, hash: \"sha256:{}\", scopes: [search] }}\n",
+                hex::encode(crate::auth::hash_token(name))
+            )
+        };
+        let yaml = format!(
+            "tokens:\n{}{}{}{}{}admins:\n  - {{ token: boss }}\nworkspaces:\n  lab:\n    members:\n      - {{ token: ana, role: runner }}\n      - {{ token: bob, role: runner }}\n      - {{ token: lead, role: approver }}\n  other:\n    members:\n      - {{ token: out, role: runner }}\n",
+            token("ana"),
+            token("bob"),
+            token("lead"),
+            token("out"),
+            token("boss"),
+        );
+        let auth = Arc::new(Auth::from_config(serde_norway::from_str(&yaml).unwrap(), None, None).unwrap());
+        let store = crate::memory::open("memory").unwrap();
+        let log = Arc::new(crate::telemetry::RunLog::new(store.clone()));
+        let admin = Admin::new(stored_registry(), shared_secrets(), auth)
+            .with_activity(log.clone(), Arc::new(crate::events::Bus::new(store)));
+        let base = serve(api(Arc::new(admin))).await;
+        let run = |ws: &str, who: Option<&str>| {
+            log.record(ws, "async () => 1", None, who, std::time::Duration::from_millis(3), true, 1, 0, &[])
+        };
+        run("lab", Some("token:ana"));
+        run("lab", Some("token:ana"));
+        run("lab", Some("token:bob"));
+        run("lab", None);
+        run("other", Some("token:out"));
+        let as_ = |token: &'static str, method: reqwest::Method, path: &str, body: Option<Value>| {
+            let mut req = reqwest::Client::new().request(method, format!("{base}/admin/api{path}")).bearer_auth(token);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            async move {
+                let res = req.send().await.unwrap();
+                (res.status().as_u16(), res.json::<Value>().await.unwrap_or_default())
+            }
+        };
+        use reqwest::Method;
+        let get = |token: &'static str, path: &'static str| as_(token, Method::GET, path, None);
+
+        // A member: their own runs only, by default and when asked.
+        let (status, o) = get("ana", "/overview?workspace=lab").await;
+        assert_eq!(
+            (status, o["scope"].as_str(), o["stats"]["runs"]["count"].as_u64()),
+            (200, Some("mine"), Some(2)),
+            "{o}"
+        );
+        assert_eq!(o["stats"]["clients"].as_object().unwrap().keys().collect::<Vec<_>>(), ["token:ana"]);
+        for waiting in ["pending", "learning", "signIn", "untypedScripts", "servers"] {
+            assert!(o.get(waiting).is_none(), "{waiting} is for approvers: {o}");
+        }
+        let (_, ex) = get("ana", "/executions?workspace=lab").await;
+        assert!(
+            ex["runs"].as_array().unwrap().iter().all(|r| r["client"] == "token:ana")
+                && ex["runs"].as_array().unwrap().len() == 2
+        );
+        assert_eq!(get("ana", "/overview?workspace=lab&scope=workspace").await.0, 403, "private by default");
+        assert_eq!(get("ana", "/executions?workspace=lab&scope=workspace").await.0, 403);
+        // Never another workspace's, whatever the scope.
+        assert_eq!(get("ana", "/overview?workspace=other").await.0, 403);
+        assert_eq!(get("ana", "/executions?workspace=other&scope=mine").await.0, 403);
+        assert_eq!(get("out", "/overview?workspace=lab").await.0, 403);
+        assert_eq!(get("lead", "/overview?workspace=other").await.0, 403, "an approver of lab only");
+
+        // An approver: the workspace, with each caller's share.
+        let (_, o) = get("lead", "/overview?workspace=lab").await;
+        assert_eq!((o["scope"].as_str(), o["stats"]["runs"]["count"].as_u64()), (Some("workspace"), Some(4)), "{o}");
+        assert_eq!((o["pending"].as_u64(), o["servers"].as_u64()), (Some(0), Some(0)), "{o}");
+        assert_eq!(
+            (
+                o["stats"]["clients"]["token:ana"]["count"].as_u64(),
+                o["stats"]["clients"]["token:bob"]["count"].as_u64()
+            ),
+            (Some(2), Some(1))
+        );
+        assert_eq!(get("lead", "/executions?workspace=lab").await.1["runs"].as_array().unwrap().len(), 4);
+        assert_eq!(get("lead", "/overview?workspace=lab&scope=mine").await.1["stats"]["runs"]["count"], 0);
+
+        // Only an approver shares the workspace's totals; members then see them, not who ran what.
+        let shared = || Some(json!({"shared": true}));
+        assert_eq!(as_("ana", Method::PUT, "/metrics?workspace=lab", shared()).await.0, 403);
+        assert_eq!(as_("lead", Method::PUT, "/metrics?workspace=other", shared()).await.0, 403);
+        assert_eq!(as_("lead", Method::PUT, "/metrics?workspace=lab", shared()).await.0, 200);
+        let (status, o) = get("bob", "/overview?workspace=lab&scope=workspace").await;
+        assert_eq!(
+            (status, o["stats"]["runs"]["count"].as_u64(), o["shared"].as_bool()),
+            (200, Some(4), Some(true)),
+            "{o}"
+        );
+        assert!(o["stats"].get("clients").is_none(), "totals only: {o}");
+        assert_eq!(
+            get("bob", "/overview?workspace=lab").await.1["stats"]["runs"]["count"],
+            1,
+            "still their own by default"
+        );
+        assert_eq!(get("bob", "/executions?workspace=lab&scope=workspace").await.0, 403, "not others' runs");
+        assert_eq!(
+            get("out", "/overview?workspace=lab&scope=workspace").await.0,
+            403,
+            "shared within the workspace only"
+        );
+
+        // An org admin runs the whole page: every workspace, with the breakdown.
+        let (_, o) = get("boss", "/overview?workspace=other").await;
+        assert_eq!(
+            (o["stats"]["runs"]["count"].as_u64(), o["stats"]["clients"]["token:out"]["count"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(get("boss", "/clients?workspace=lab").await.1["active"]["token:bob"]["count"], 1);
+    }
+
     /// A registry with no plugins yet that keeps the ones the admin adds.
     fn stored_registry() -> Arc<Registry> {
         Arc::new(Registry::default().with_store(crate::memory::open("memory").unwrap()).unwrap())
@@ -2207,11 +2386,15 @@ mod tests {
         assert_eq!(o["stats"]["runs"]["count"], 2, "this workspace only: {o}");
         let hourly = o["hourly"].as_array().unwrap();
         assert_eq!(hourly.len(), 24);
-        assert_eq!(
-            (hourly[23]["ok"].clone(), hourly[23]["failed"].clone()),
-            (json!(1), json!(1)),
-            "the current hour is last"
-        );
+        // Each run in the bucket of its own hour: the hour may turn between recording and reading.
+        let total = |k: &str| hourly.iter().map(|b| b[k].as_u64().unwrap()).sum::<u64>();
+        assert_eq!((total("ok"), total("failed")), (1, 1), "{o}");
+        for r in log.recent(10, Some("default"), None) {
+            let hour = r["ts"].as_u64().unwrap() / 3_600_000 * 3_600_000;
+            let b = hourly.iter().find(|b| b["hour"] == hour).expect("its hour is among the last 24");
+            assert_eq!(b[if r["ok"] == true { "ok" } else { "failed" }], 1, "{b}");
+        }
+        assert!(hourly.windows(2).all(|w| w[0]["hour"].as_u64() < w[1]["hour"].as_u64()), "oldest first");
         let (_, ex) = call(Method::GET, format!("{base}/admin/api/executions"), None).await;
         let runs = ex["runs"].as_array().unwrap();
         assert_eq!(runs.len(), 2);
