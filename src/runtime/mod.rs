@@ -516,6 +516,12 @@ const UI_PRELUDE: &str = r#"
 const pause = (ms) => call("__composer", "sleep", { ms: Math.max(0, Number(ms) || 0) });
 globalThis.sleep = async (ms) => { await pause(ms); };
 globalThis.autonomy = Object.freeze({ request: (o) => call("__composer", "lease", o || {}) });
+globalThis.schedule = Object.freeze({
+  at: (o) => call("__composer", "schedule", { ...o, op: "at" }),
+  cron: (o) => call("__composer", "schedule", { ...o, op: "cron" }),
+  cancel: (name) => call("__composer", "schedule", { op: "cancel", name }),
+  list: () => call("__composer", "schedule", { op: "list" }),
+});
 let timers = 0;
 const cancelled = new Set();
 globalThis.setTimeout = (fn, ms, ...args) => {

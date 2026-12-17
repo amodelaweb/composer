@@ -6,6 +6,8 @@
 //! name: github-prs
 //! description: Pull requests that need my review.
 //! when: { webhook: { secret: HOOK_GITHUB } }   # or { every: 10m } or { upstream: { server: x, event: y } }
+//!                                             # or { at: "2026-12-18 22:00", tz: America/Bogota } (once)
+//!                                             # or { cron: "0 22 * * *", tz: America/Bogota }
 //! run: triagePr                               # a saved script; webhook and upstream runs get { event }
 //! emits:
 //!   pr.review:
@@ -17,6 +19,11 @@
 //! wait as proposals), or `events.emit` one of the declared event types so subscribed agents
 //! start working. Webhook bodies and upstream events are untrusted data handed to the script,
 //! which can quarantine them further with `judge`.
+//!
+//! Scheduled triggers (`at`, `cron`) are what `schedule.at` / `schedule.cron` save from a
+//! snippet: the script was dry-run first and a human approved the writes it planned, which then
+//! run unattended (exactly those, once each per run); any other write waits as a proposal. Each
+//! run emits `task.done` so an agent can tell the human how it went.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -65,6 +72,9 @@ pub struct Trigger {
     pub when: When,
     /// Saved script to run.
     pub run: String,
+    /// Arguments for the script (scheduled triggers).
+    #[serde(default)]
+    pub args: Value,
     #[serde(default)]
     pub emits: BTreeMap<String, Emit>,
     #[serde(default = "yes")]
@@ -86,8 +96,8 @@ fn yes() -> bool {
     true
 }
 
-/// Written as a map with exactly one key: `{ every: 10m }`, `{ webhook: {...} }` or
-/// `{ upstream: {...} }`.
+/// Written as a map with one schedule: `{ every: 10m }`, `{ webhook: {...} }`,
+/// `{ upstream: {...} }`, `{ at: ..., tz? }` or `{ cron: ..., tz? }`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "WhenMap")]
 pub enum When {
@@ -95,6 +105,16 @@ pub enum When {
     Every(String),
     Webhook(WebhookSpec),
     Upstream(UpstreamEvent),
+    /// Once: an instant (`2026-12-19T03:00:00Z`) or a local time (`2026-12-18 22:00`) in `tz`.
+    At {
+        at: String,
+        tz: String,
+    },
+    /// Five-field cron on `tz`'s clock.
+    Cron {
+        cron: String,
+        tz: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -103,19 +123,56 @@ struct WhenMap {
     every: Option<String>,
     webhook: Option<WebhookSpec>,
     upstream: Option<UpstreamEvent>,
+    at: Option<String>,
+    cron: Option<String>,
+    tz: Option<String>,
 }
 
 impl TryFrom<WhenMap> for When {
     type Error = String;
     fn try_from(m: WhenMap) -> Result<Self, String> {
-        match (m.every, m.webhook, m.upstream) {
-            (Some(e), None, None) => Ok(When::Every(e)),
-            (None, Some(w), None) => Ok(When::Webhook(w)),
-            (None, None, Some(u)) => Ok(When::Upstream(u)),
-            _ => Err("`when` needs exactly one of every, webhook or upstream".into()),
+        let tz = m.tz.unwrap_or_else(|| "UTC".into());
+        match (m.every, m.webhook, m.upstream, m.at, m.cron) {
+            (Some(e), None, None, None, None) => Ok(When::Every(e)),
+            (None, Some(w), None, None, None) => Ok(When::Webhook(w)),
+            (None, None, Some(u), None, None) => Ok(When::Upstream(u)),
+            (None, None, None, Some(at), None) => Ok(When::At { at, tz }),
+            (None, None, None, None, Some(cron)) => Ok(When::Cron { cron, tz }),
+            _ => Err("`when` needs exactly one of every, webhook, upstream, at or cron".into()),
         }
     }
 }
+
+impl When {
+    fn scheduled(&self) -> bool {
+        matches!(self, When::At { .. } | When::Cron { .. })
+    }
+
+    /// The next time it runs after now (at and cron).
+    pub fn next(&self) -> Result<Option<jiff::Timestamp>, String> {
+        let zone = |tz: &str| jiff::tz::TimeZone::get(tz).map_err(|_| format!("unknown time zone {tz:?}"));
+        match self {
+            When::At { at, tz } => {
+                let when = at.parse::<jiff::Timestamp>().or_else(|_| {
+                    let local = at.replace(' ', "T").parse::<jiff::civil::DateTime>().map_err(|_| {
+                        format!(
+                            "at {at:?}: give an instant with Z or an offset, or a local \"2026-12-18 22:00\" with tz"
+                        )
+                    })?;
+                    local.to_zoned_datetime(zone(tz)?).map(|z| z.timestamp()).map_err(|e| e.to_string())
+                })?;
+                Ok(Some(when))
+            }
+            When::Cron { cron, tz } => Ok(crate::cron::Cron::parse(cron)?.next(jiff::Timestamp::now(), &zone(tz)?)),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// A run that starts this late (the server was down at its time) is skipped, not run late.
+const MAX_LATE: Duration = Duration::from_secs(15 * 60);
+/// What scheduled runs emit, for the agent that set them up.
+pub const TASK_DONE: &str = "task.done";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WebhookSpec {
@@ -145,6 +202,8 @@ struct Status {
     failures: u64,
     last_run_ms: Option<u64>,
     last_error: Option<String>,
+    /// What the last scheduled run returned, cut short.
+    last_result: Option<Value>,
 }
 
 pub struct Triggers {
@@ -319,6 +378,22 @@ impl Triggers {
                 Err(e) => errors.push((t.workspace.clone(), format!("{}: {e}", t.name))),
             }
         }
+        // `task.done`, unless a trigger declared it: in the default workspace and any with
+        // triggers, so it stays readable after the last one-shot is gone.
+        let mut spaces: std::collections::BTreeSet<&str> = active.values().map(|t| t.workspace.as_str()).collect();
+        spaces.insert(crate::auth::DEFAULT_WORKSPACE);
+        for ws in spaces {
+            let done = EventType::new(
+                TASK_DONE,
+                "A scheduled task ran: its trigger, whether it worked, what it returned or why it failed, and how many writes wait for approval.",
+                &json!({"task": "string", "ok": "boolean", "summary": "string", "pending": "integer"}),
+            )
+            .expect("valid event type")
+            .in_workspace(ws);
+            if !types.iter().any(|t| t.key() == done.key()) {
+                types.push(done);
+            }
+        }
         self.bus.set_types(types);
         for (_, e) in &errors {
             tracing::warn!("trigger {e}");
@@ -345,6 +420,10 @@ impl Triggers {
                     tasks.push(tokio::spawn(async move { me.follow(&name, &ws, &spec).await }));
                 }
                 When::Webhook(_) => {}
+                When::At { .. } | When::Cron { .. } => {
+                    let (me, name, when) = (self.clone(), t.key(), t.when.clone());
+                    tasks.push(tokio::spawn(async move { me.on_schedule(&name, &when).await }));
+                }
             }
         }
         tracing::info!("triggers: {} active", active.len());
@@ -363,7 +442,7 @@ impl Triggers {
         if !script.enabled {
             return Err(format!("script {} is disabled", t.run));
         }
-        let gets_event = !matches!(t.when, When::Every(_));
+        let gets_event = matches!(t.when, When::Webhook(_) | When::Upstream(_));
         if gets_event && !script.params.contains_key("event") {
             return Err(format!("script {} must take an `event` param (type object)", t.run));
         }
@@ -373,6 +452,12 @@ impl Triggers {
             }
             When::Webhook(w) => crate::secrets::check_name(&w.secret)?,
             When::Upstream(_) => {}
+            When::At { .. } => {
+                t.when.next()?;
+            }
+            When::Cron { .. } => {
+                t.when.next()?.ok_or("this cron never fires")?;
+            }
         }
         let mut out = Vec::new();
         for (name, emit) in &t.emits {
@@ -422,6 +507,9 @@ impl Triggers {
         if self.store.get(NS, &key)?.is_some() && !replace {
             return Err(format!("trigger {} exists; pass replace: true to overwrite it", t.name));
         }
+        // A replaced trigger's approved writes were for the old one.
+        self.store.delete(NS, &Self::plan_key(workspace, &t.name))?;
+        self.store.delete(NS, &Self::done_key(workspace, &t.name))?;
         self.store.put(&Item { ns: NS.into(), key, value: spec, by: "agent".into(), updated_at: now_ms() })?;
         self.reload();
         let mut summary = self.summary(workspace);
@@ -441,8 +529,81 @@ impl Triggers {
         if !self.store.delete(NS, &Self::def_key(workspace, name))? {
             return Err(format!("no trigger {name}"));
         }
+        self.store.delete(NS, &Self::plan_key(workspace, name))?;
         self.reload();
         Ok(())
+    }
+
+    fn plan_key(workspace: &str, name: &str) -> String {
+        format!("plan:{workspace}/{name}")
+    }
+
+    fn done_key(workspace: &str, name: &str) -> String {
+        format!("done:{workspace}/{name}")
+    }
+
+    /// Keeps the writes a human approved from the dry run of scheduled trigger `name`. Only the
+    /// host does this, after asking: a trigger's spec cannot carry an approval.
+    pub fn approve_plan(&self, workspace: &str, name: &str, plan: Vec<Value>, by: &str) -> Result<(), String> {
+        let key = Self::plan_key(workspace, name);
+        self.store.put(&Item { ns: NS.into(), key, value: json!(plan), by: by.into(), updated_at: now_ms() })
+    }
+
+    /// Runs saved script `run` with its writes only planned: what it returned and those writes.
+    pub async fn dry_run(&self, workspace: &str, run: &str, args: Value) -> Result<(Value, Vec<Value>), String> {
+        self.composer.dry_run_headless(workspace, run, args, "schedule:dry-run").await
+    }
+
+    fn plan(&self, t: &Trigger) -> Vec<Value> {
+        let key = Self::plan_key(&t.workspace, &t.name);
+        let item = self.store.get(NS, &key).ok().flatten();
+        item.and_then(|i| serde_json::from_value(i.value).ok()).unwrap_or_default()
+    }
+
+    /// Runs a scheduled trigger at its times: once for `at` (then it is done), every time for
+    /// `cron`. A time missed by more than `MAX_LATE` is skipped and reported.
+    async fn on_schedule(self: Arc<Self>, name: &str, when: &When) {
+        let Some(t) = self.trigger(name) else { return };
+        let done = Self::done_key(&t.workspace, &t.name);
+        if matches!(when, When::At { .. }) && self.store.get(NS, &done).ok().flatten().is_some() {
+            return;
+        }
+        loop {
+            let Ok(Some(at)) = when.next() else { return };
+            let wait = at.duration_since(jiff::Timestamp::now());
+            if wait.is_positive() {
+                tokio::time::sleep(Duration::try_from(wait).unwrap_or(Duration::ZERO)).await;
+            }
+            let late = jiff::Timestamp::now().duration_since(at);
+            if Duration::try_from(late).unwrap_or(Duration::ZERO) > MAX_LATE {
+                let why = format!("missed: the server was not running at {at}");
+                self.status.lock().expect("status lock").entry(name.to_string()).or_default().last_error =
+                    Some(why.clone());
+                self.tell(&t, false, &why, 0);
+            } else {
+                let _ = self.fire(name, None).await;
+            }
+            if let When::At { .. } = when {
+                // A saved one-shot goes; one in git stays, marked done.
+                if self.in_git(&t.workspace, &t.name) {
+                    let value = json!(now_ms());
+                    let item = Item { ns: NS.into(), key: done, value, by: "composer".into(), updated_at: now_ms() };
+                    let _ = self.store.put(&item);
+                } else {
+                    let _ = self.remove(&t.workspace, &t.name);
+                }
+                return;
+            }
+        }
+    }
+
+    /// `task.done` for the agent that scheduled `t`.
+    fn tell(&self, t: &Trigger, ok: bool, summary: &str, pending: usize) {
+        let summary: String = summary.chars().take(500).collect();
+        let data = json!({"task": t.name, "ok": ok, "summary": summary, "pending": pending});
+        if let Err(e) = self.bus.emit(&crate::auth::scoped(&t.workspace, TASK_DONE), data, None) {
+            tracing::warn!("trigger {}: {e}", t.name);
+        }
     }
 
     fn trigger(&self, name: &str) -> Option<Trigger> {
@@ -454,15 +615,27 @@ impl Triggers {
         let t = self.trigger(name).ok_or_else(|| format!("no active trigger {name}"))?;
         let gate = self.running.lock().expect("running lock").entry(name.to_string()).or_default().clone();
         let _one = gate.lock().await;
-        let args = match event {
-            Some(e) => json!({"event": e}),
-            None => json!({}),
-        };
-        let result = self.composer.run_headless(&t.workspace, &t.run, args, &format!("trigger:{name}")).await;
+        let mut args = if t.args.is_object() { t.args.clone() } else { json!({}) };
+        if let Some(e) = event {
+            args["event"] = e;
+        }
+        let who = format!("trigger:{name}");
+        let (result, pending) = self.composer.run_scheduled(&t.workspace, &t.run, args, &who, self.plan(&t)).await;
+        if t.when.scheduled() {
+            let summary = match &result {
+                Ok(v) => v.to_string(),
+                Err(e) => e.clone(),
+            };
+            self.tell(&t, result.is_ok(), &summary, pending);
+        }
         let mut status = self.status.lock().expect("status lock");
         let s = status.entry(name.to_string()).or_default();
         s.runs += 1;
         s.last_run_ms = Some(now_ms());
+        s.last_result = result.as_ref().ok().map(|v| {
+            let text = v.to_string();
+            if text.len() > 2000 { json!(text.chars().take(2000).collect::<String>()) } else { v.clone() }
+        });
         match &result {
             Ok(_) => s.last_error = None,
             Err(e) => {
@@ -557,7 +730,13 @@ impl Triggers {
                             json!({"webhook": format!("{}/hooks/{}", crate::auth::prefix(&t.workspace), t.name)})
                         }
                         When::Upstream(u) => json!({"upstream": {"server": u.server, "event": u.event}}),
+                        When::At { at, tz } => json!({"at": at, "tz": tz}),
+                        When::Cron { cron, tz } => json!({"cron": cron, "tz": tz}),
                     },
+                    "next": t.when.next().ok().flatten().map(|n| n.to_string()),
+                    "args": t.args,
+                    "approvedWrites": self.plan(t),
+                    "lastResult": s.last_result,
                     "emits": t.emits.keys().collect::<Vec<_>>(),
                     "runs": s.runs, "failures": s.failures, "lastRunMs": s.last_run_ms, "lastError": s.last_error,
                 })
@@ -778,6 +957,82 @@ mod end_to_end {
         let a = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         format!("http://{a}")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scheduled_tasks_run_their_approved_writes_unattended_and_report_back() {
+        use crate::runtime::{Answer, AskFn, Question};
+        let dir = std::env::temp_dir().join(format!("composer-scheduled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::write(
+            dir.join("notes/manifest.yaml"),
+            "name: notes\nupstream:\n  cli:\n    - name: add_note\n      argv: [/bin/echo, '{\"added\": \"{text}\"}']\n      params: { text: {} }\nrisk: { add_note: write-soft }\nautonomy: { add_note: approve }\n",
+        )
+        .unwrap();
+        for entry in Registry::read(&dir).unwrap().entries() {
+            crate::registry::write_pins(&entry, &entry.discover().await.unwrap()).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(
+            dir.join("scripts/jot.yaml"),
+            "name: jot\ndescription: Adds a note.\nuses:\n  notes: { tools: [add_note] }\nparams:\n  text: {}\ncode: |\n  async ({ text }) => (await notes.add_note({ text }))\n",
+        )
+        .unwrap();
+        let (triggers, bus) = triggers_in(&dir).await;
+        triggers.reload();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let human = |yes: bool| -> Arc<AskFn> {
+            let asked = asked.clone();
+            Arc::new(move |q: Question| {
+                asked.lock().unwrap().push(q.message.clone());
+                let pick = if yes { q.schema["properties"]["decision"]["default"].clone() } else { json!("No") };
+                Answer { action: "accept".into(), content: Some(json!({"decision": pick})) }
+            })
+        };
+        let soon = |secs: i64| (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(secs)).to_string();
+        let at = |name: &str, text: &str, secs: i64| json!({"op": "at", "name": name, "script": "jot", "args": {"text": text}, "at": soon(secs), "tz": "America/Bogota"});
+
+        // Declined: nothing is scheduled.
+        let no = crate::server::schedule(&triggers, "default", "me", Some(&human(false)), at("nope", "x", 60)).await;
+        assert!(no.unwrap_err().contains("declined"));
+        assert!(triggers.summary("default")["triggers"].as_array().unwrap().is_empty());
+
+        // Approved: the dry run's write is shown, kept, and made at its time without asking.
+        let yes =
+            crate::server::schedule(&triggers, "default", "me", Some(&human(true)), at("mom", "hi", 2)).await.unwrap();
+        assert_eq!(yes["approvedWrites"], json!([{"tool": "notes.add_note", "args": {"text": "hi"}}]), "{yes}");
+        assert!(asked.lock().unwrap().last().unwrap().contains("- notes.add_note({\"text\":\"hi\"})"));
+        let listed = crate::server::schedule(&triggers, "default", "me", None, json!({"op": "list"})).await.unwrap();
+        assert_eq!(listed["tasks"][0]["approvedWrites"].as_array().unwrap().len(), 1, "{listed}");
+        let done = emitted(&bus, super::TASK_DONE).await;
+        assert_eq!(done[0]["data"]["task"], "mom");
+        assert_eq!(
+            (done[0]["data"]["ok"].clone(), done[0]["data"]["pending"].clone()),
+            (json!(true), json!(0)),
+            "{done:?}"
+        );
+        assert!(done[0]["data"]["summary"].as_str().unwrap().contains("\"added\":\"hi\""), "{done:?}");
+        for _ in 0..50 {
+            if triggers.summary("default")["triggers"].as_array().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(triggers.summary("default")["triggers"].as_array().unwrap().is_empty(), "a one-shot goes when done");
+
+        // A spec cannot carry its own approval, and a past time or a bad cron is refused.
+        let write = json!([{"tool": "notes.add_note", "args": {"text": "x"}}]);
+        let forged =
+            json!({"name": "sly", "when": {"at": soon(60)}, "run": "jot", "args": {"text": "x"}, "plan": write});
+        let saved = triggers.save("default", forged, false).unwrap();
+        assert_eq!(saved["trigger"]["approvedWrites"], json!([]), "only the host keeps approvals: {saved}");
+        triggers.remove("default", "sly").unwrap();
+        let past = crate::server::schedule(&triggers, "default", "me", None, at("late", "x", -60)).await;
+        assert!(past.unwrap_err().contains("has passed"));
+        let cron = json!({"op": "cron", "name": "c", "script": "jot", "args": {"text": "x"}, "cron": "61 * * * *"});
+        assert!(crate::server::schedule(&triggers, "default", "me", None, cron).await.unwrap_err().contains("minute"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     async fn emitted(bus: &Bus, name: &str) -> Vec<Value> {

@@ -651,6 +651,8 @@ pub enum Pre<'a> {
     None,
     /// A lease the caller holds: the writes it covers run.
     Lease(&'a crate::policy::leases::Lease),
+    /// The call is one a human approved from the dry run of a scheduled script.
+    Planned,
 }
 
 #[derive(Default)]
@@ -932,6 +934,8 @@ impl Registry {
             Pre::Lease(l) if l.covers(&entry.name, &entry.namespace, tool, &js_name(tool), &risk) => {
                 Some(l.max_per_hour)
             }
+            // Exactly a write the human approved; the plan counts its uses.
+            Pre::Planned => Some(usize::MAX),
             _ => None,
         };
         let denied = entry.autonomy.get(tool).is_some_and(|r| r.mode() == policy::Mode::Deny);

@@ -37,6 +37,17 @@ declare const events: {
 };
 /** Waits `ms` milliseconds (at most 60 s at a time, 120 s per run), e.g. for a message to arrive. `setTimeout` works too. */
 declare function sleep(ms: number): Promise<void>;
+type ScheduleArgs = { name: string; script: string; args?: Record<string, unknown>; tz?: string; description?: string; replace?: boolean };
+/** Leaves a saved script for the server to run later, unattended. It is dry-run first; the human approves the writes it plans (in the chat), and only exactly those run without asking. Each run emits a `task.done` event (task, ok, summary, pending): wait_for_event({ name: "task.done" }) to follow up. */
+declare const schedule: {
+  /** Once: an instant ("2026-12-19T03:00:00Z") or a local time ("2026-12-18 22:00") in `tz`. */
+  at(args: ScheduleArgs & { at: string }): Promise<{ scheduled: string; next: string; local: string; approvedWrites: unknown[]; waitForApproval: unknown[]; dryRunResult: unknown }>;
+  /** Repeating: five-field cron ("0 22 * * *") on `tz`'s clock. */
+  cron(args: ScheduleArgs & { cron: string }): Promise<{ scheduled: string; next: string; local: string; approvedWrites: unknown[]; waitForApproval: unknown[]; dryRunResult: unknown }>;
+  cancel(name: string): Promise<{ cancelled: string }>;
+  /** Scheduled tasks: when, next run, approved writes, last result or error. */
+  list(): Promise<{ tasks: any[]; errors: string[] }>;
+};
 /** Asks the human once, in the chat, to let this task's writes run without asking (until `minutes`, default 120, max 1440, are up). `scope` is "all" or which servers, tools or risk classes. Pass the leaseId to later execute calls (`lease`); this run uses it already. A server's deny, and unpinned or unclassified tools, still refuse. */
 declare const autonomy: {
   request(args: { purpose: string; scope?: "all" | { server: string; tools?: string[]; risk?: "write-soft" | "write-hard" }[]; minutes?: number; maxPerHour?: number }): Promise<{ status: "active" | "pending"; leaseId: string; expires?: number; covers?: string; approve?: string; next: string }>;
