@@ -237,25 +237,25 @@ mod live {
         let base = std::env::temp_dir().join(format!("composer-image-test-{}", std::process::id()));
         let home = base.join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let image = crate::images::ensure_in(&base.join("images"), "docker.io/library/busybox:1.36").await.unwrap();
+        let mut image = crate::images::ensure_in(&base.join("images"), "docker.io/library/busybox:1.36").await.unwrap();
+        // A working folder that exists only in the image (as rustfs/mcp's /app does).
+        image.workdir = Some("/etc".into());
         let port = origin().await;
         let e = Egress::new(None, Jail::Gvisor(runsc), vec![], test_shim()).await.unwrap();
         let mut net = e.net("imaged", listed(&format!("localhost:{port}")), Some(&home), None, Some(&image)).unwrap();
         net.env.push(("COMPOSER_EGRESS_SHIM".into(), "1".into()));
         let script = format!(
-            "busybox | head -1; wget -qO- http://localhost:{port}/via-proxy; echo; echo kept > {home}/note",
+            "pwd; busybox | head -1; wget -qO- http://localhost:{port}/via-proxy; echo; echo kept > {home}/note",
             home = home.display()
         );
         let path = image.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).unwrap();
         let out = net.command("/bin/sh").args(["-c", &script]).env("PATH", path).output().await.unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty() && !l.starts_with("running ")).collect();
-        assert!(
-            lines.first().is_some_and(|l| l.starts_with("BusyBox v1.36")),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(lines.get(1), Some(&"hello"), "{stdout}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(lines.first(), Some(&"/etc"), "starts in the image's working folder: {stdout}\n{stderr}");
+        assert!(lines.get(1).is_some_and(|l| l.starts_with("BusyBox v1.36")), "{stdout}");
+        assert_eq!(lines.get(2), Some(&"hello"), "{stdout}");
         assert_eq!(std::fs::read_to_string(home.join("note")).unwrap(), "kept\n");
         let _ = std::fs::remove_dir_all(&base);
     }

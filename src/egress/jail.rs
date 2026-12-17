@@ -19,6 +19,8 @@ use anyhow::{Context, bail};
 
 /// The forwarder's port inside a Linux jail, which has a loopback of its own.
 pub const SHIM_PORT: u16 = 3128;
+/// Where the forwarder starts the program inside an image (its `WorkingDir`); not passed on.
+pub const SHIM_CWD: &str = "COMPOSER_SHIM_CWD";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Jail {
@@ -177,10 +179,10 @@ impl Jail {
         let keep: Vec<PathBuf> = [Some(own), home, folder].into_iter().flatten().map(abs).collect();
         let hide: Vec<PathBuf> =
             hidden.iter().map(PathBuf::as_path).chain([sockets]).filter(|h| h.exists()).map(abs).collect();
-        let cwd = match root {
-            Some((_, Some(workdir))) => workdir.to_path_buf(),
-            _ => home.map(abs).unwrap_or_else(|| PathBuf::from("/tmp")),
-        };
+        // runsc checks the working folder on the host before it enters an image's root, so the
+        // jail starts in the home (the same path on both sides) and the forwarder moves to the
+        // image's own working folder (`SHIM_CWD`).
+        let cwd = home.map(abs).unwrap_or_else(|| PathBuf::from("/tmp"));
         let mut a: Vec<OsString> = Vec::new();
         match self {
             Self::Gvisor(runsc) => {
@@ -279,7 +281,8 @@ pub fn socket_root() -> std::io::Result<PathBuf> {
 }
 
 /// `composer egress-shim <socket> <port> -- <program> <args…>`: inside a Linux jail, offers the
-/// proxy socket on 127.0.0.1:<port>, runs the program and exits with its status.
+/// proxy socket on 127.0.0.1:<port>, runs the program (in `SHIM_CWD` when set: an image's
+/// working folder) and exits with its status.
 pub fn shim_main(args: &[String]) -> ! {
     let code = match shim(args) {
         Ok(code) => code,
@@ -297,6 +300,7 @@ fn shim(args: &[String]) -> anyhow::Result<i32> {
     let ([.., socket, port], [program, rest @ ..]) = (&args[..sep], &args[sep + 1..]) else {
         bail!("usage: composer egress-shim <socket> <port> -- <program> [args…]");
     };
+    let cwd = std::env::var_os(SHIM_CWD);
     let listener = std::net::TcpListener::bind(("127.0.0.1", port.parse::<u16>()?))?;
     let socket = PathBuf::from(socket);
     std::thread::spawn(move || {
@@ -309,7 +313,12 @@ fn shim(args: &[String]) -> anyhow::Result<i32> {
             });
         }
     });
-    let status = Command::new(program).args(rest).status().with_context(|| format!("cannot run {program}"))?;
+    let mut command = Command::new(program);
+    command.args(rest).env_remove(SHIM_CWD);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let status = command.status().with_context(|| format!("cannot run {program}"))?;
     Ok(status.code().unwrap_or(1))
 }
 
