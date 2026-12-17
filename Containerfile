@@ -41,6 +41,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap ca-c
 COPY --from=docker.io/library/node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 COPY --from=docker.io/library/node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+# TypeScript checks snippets before they run and scripts before they are saved; the same version
+# as TYPESCRIPT in src/lint.rs.
+RUN npm install -g typescript@7.0.2 && tsc --version
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 # Bun, for tools shipped as Bun scripts (e.g. `bunx @crafter/rappi-cli mcp`).
 COPY --from=docker.io/oven/bun:1-debian /usr/local/bin/bun /usr/local/bin/bun

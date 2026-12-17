@@ -21,7 +21,7 @@ const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
 
 /// The `search` tool description: compact SDL so the agent never needs introspection.
-pub const SEARCH_DESCRIPTION: &str = "Query the catalog of upstream MCP servers, their tools and saved scripts with GraphQL. Start with { find(query: \"what you want to do\") { kind name summary typescript } }: it ranks saved scripts, capability verbs (mail, calendar, tasks) and upstream tools by your words and their tags and returns each one's TypeScript interface, ready to call in execute. To narrow down step by step: { tags { name count description } }, then { tools(tag: \"…\") { name summary } } or find(query, tag), then the typescript of the few you need. A saved script costs less than new code. Select only the fields you need; { declarations(upstream: \"todoist\") } gives a whole upstream. Tools with risk unclassified are denied.
+pub const SEARCH_DESCRIPTION: &str = "Find what to call. Plain words (`{query: \"add a task\"}`) or a callable's name (`{query: \"todoist.addTasks\"}`) return the best matches with their TypeScript, in one call. For more, query the catalog of upstream MCP servers, their tools and saved scripts with GraphQL. Start with { find(query: \"what you want to do\") { kind name summary typescript } }: it ranks saved scripts, capability verbs (mail, calendar, tasks) and upstream tools by your words and their tags and returns each one's TypeScript interface, ready to call in execute. To narrow down step by step: { tags { name count description } }, then { tools(tag: \"…\") { name summary } } or find(query, tag), then the typescript of the few you need. A saved script costs less than new code. Select only the fields you need; { declarations(upstream: \"todoist\") } gives a whole upstream. Tools with risk unclassified are denied.
 type Query { find(query: String!, tag: String, limit: Int = 5): [Hit!]!  tags: [Tag!]!  triggers: JSON!  grants: JSON!  capabilities: JSON!  stats(days: Int = 7): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, tag: String, limit: Int = 20): [Tool!]! }
 type Tag { name: String!  count: Int!  description: String!  source: String! }
 type Upstream { name: String!  namespace: String!  connected: Boolean!  error: String  toolCount: Int!  tags: [String!]!  tools(match: String, tag: String, limit: Int = 20): [Tool!]! }
@@ -36,9 +36,23 @@ pub struct ScriptsDir(pub scripts::Shelf);
 /// The workspace a catalog request reads: its connections and its scripts.
 pub struct Workspace(pub String);
 
-/// `query` as `workspace` sees it: per-request data replaces the schema's defaults.
+/// `query` as `workspace` sees it: per-request data replaces the schema's defaults. Plain words
+/// (anything not shaped like GraphQL) run as `find`, with each hit's TypeScript.
 pub fn scoped(query: impl Into<String>, scripts: &scripts::Library, workspace: &str) -> async_graphql::Request {
-    async_graphql::Request::new(query).data(ScriptsDir(scripts.shelf(workspace))).data(Workspace(workspace.to_string()))
+    let query = query.into();
+    let text = query.trim();
+    let graphql = text.starts_with('{')
+        || ["query", "fragment"].iter().any(|k| {
+            text.strip_prefix(k)
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace() || c == '{' || c == '('))
+        });
+    let request = if graphql {
+        async_graphql::Request::new(query)
+    } else {
+        async_graphql::Request::new("query($q: String!) { find(query: $q, limit: 8) { kind name summary typescript } }")
+            .variables(async_graphql::Variables::from_json(serde_json::json!({ "q": text })))
+    };
+    request.data(ScriptsDir(scripts.shelf(workspace))).data(Workspace(workspace.to_string()))
 }
 
 fn workspace<'a>(ctx: &'a Context<'_>) -> &'a str {
@@ -639,7 +653,7 @@ fn info(e: &Entry, t: &Tool, rule: Option<Rule>, tags: Vec<String>) -> ToolInfo 
     let description = t.description.as_deref().unwrap_or("").trim().to_string();
     let schema = Value::Object(t.input_schema.as_ref().clone());
     ToolInfo {
-        typescript: dts::tool_typescript(&e.namespace, t),
+        typescript: dts::tool_typescript(&e.namespace, t, e.shapes.read().expect("shapes lock").get(t.name.as_ref())),
         signature: format!("{name}({})", ts_type(&schema)),
         summary: description.lines().next().unwrap_or("").chars().take(120).collect(),
         mode: match policy::decide(&e.name, t, &risk, pin, rule.as_ref(), &Value::Null, 0) {
@@ -868,6 +882,26 @@ mod tests {
     }
 
     /// Every field the SDL in the tool description promises must exist.
+    #[tokio::test]
+    async fn plain_words_and_names_search_without_graphql() {
+        let store = crate::memory::open("memory").unwrap();
+        let lib = scripts::Library::new("/nonexistent".into(), store);
+        let schema = bare(registry());
+        let hits = |q: &str| {
+            let request = super::scoped(q, &lib, "default");
+            let schema = schema.clone();
+            async move { schema.execute(request).await.data.into_json().unwrap()["find"].clone() }
+        };
+        let by_words = hits("search threads by labels").await;
+        assert_eq!(by_words[0]["name"], "gmailWork.search_threads", "{by_words}");
+        assert!(by_words[0]["typescript"].as_str().unwrap().contains("labels?: string[]"), "{by_words}");
+        let by_name = hits("gmailWork.search_threads").await;
+        assert_eq!(by_name[0]["name"], "gmailWork.search_threads", "{by_name}");
+        // GraphQL still runs as GraphQL.
+        let request = super::scoped("{ tags { name } }", &lib, "default");
+        assert!(schema.execute(request).await.errors.is_empty());
+    }
+
     #[tokio::test]
     async fn search_matches_the_callable_name_too() {
         let todo = Entry::fixture(
