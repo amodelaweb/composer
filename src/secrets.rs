@@ -3,6 +3,13 @@
 //! `COMPOSER_SECRET_KEY` (64 hex characters), with the secret's name as associated data so a
 //! ciphertext cannot be moved to another name. Values are only ever read back by the host to
 //! hand them to the upstream that names them; no API returns them.
+//!
+//! A value has a level. A server's own, `<server>/<NAME>` (`scoped`): two servers that read
+//! the same variable never share it (on a personal server, one per person). A workspace's,
+//! `ws:<workspace>/<NAME>` (`in_workspace`), set deliberately for the shared servers granted
+//! that workspace that have none of their own. A global one, the plain `NAME`, set by a full
+//! manager, for any shared server with neither, and the host's own keys (judge, login client,
+//! webhook). `value_for` reads them in that order.
 
 use std::{
     io::Read,
@@ -52,7 +59,17 @@ pub fn test_store() -> Arc<Secrets> {
 /// the master key would decrypt every person's secrets, the tokens would act as the host.
 const HOST_ONLY: [&str; 3] = ["COMPOSER_SECRET_KEY", "COMPOSER_DEV_TOKEN", "COMPOSER_APPROVER_TOKEN"];
 
-/// A named value for an upstream: the stored secret, else the process environment.
+/// `server`'s own value for variable `name`.
+pub fn scoped(server: &str, name: &str) -> String {
+    format!("{server}/{name}")
+}
+
+/// Workspace `workspace`'s value for variable `name`.
+pub fn in_workspace(workspace: &str, name: &str) -> String {
+    format!("ws:{workspace}/{name}")
+}
+
+/// A global value for the host: the stored secret, else the process environment's variable.
 pub fn lookup(name: &str) -> Option<String> {
     if HOST_ONLY.contains(&name) {
         return None;
@@ -60,13 +77,51 @@ pub fn lookup(name: &str) -> Option<String> {
     GLOBAL.get().and_then(|s| s.get(name).ok().flatten()).or_else(|| std::env::var(name).ok())
 }
 
-/// `owner`'s personal value for `name`, or the shared one when `owner` is None. A personal
-/// lookup never falls back to a shared secret or the environment: those belong to everyone.
-pub fn lookup_for(owner: Option<&str>, name: &str) -> Option<String> {
-    match owner {
-        None => lookup(name),
-        Some(o) => GLOBAL.get().and_then(|s| s.get_for(Some(o), name).ok().flatten()),
+/// The value stored at exactly `key`, `owner`'s own when there is one: no fallback (a server's
+/// sign-in grant).
+pub fn lookup_for(owner: Option<&str>, key: &str) -> Option<String> {
+    GLOBAL.get().and_then(|s| s.get_for(owner, key).ok().flatten())
+}
+
+/// What server `server`, granted `workspaces`, reads for variable `name`. On a personal server
+/// (`owner`), that person's own value only: never a shared, workspace or global one. On a shared
+/// one: its own, else its workspace's when it is granted that one workspace alone, else, only
+/// if it is `trusted` (a full manager added it, or it is kept in git), the global one, else the
+/// process environment (deployments hand git-kept servers values there). A server a workspace
+/// approver set up runs what they chose: it never reads the host's values.
+pub fn value_for(
+    server: &str,
+    workspaces: &[String],
+    trusted: bool,
+    owner: Option<&str>,
+    name: &str,
+) -> Result<Option<String>, String> {
+    if HOST_ONLY.contains(&name) {
+        return Ok(None);
     }
+    let host = |s: Option<&Secrets>| -> Result<Option<String>, String> {
+        if !trusted {
+            return Ok(None);
+        }
+        let stored = match s {
+            Some(s) => s.get(name)?,
+            None => None,
+        };
+        Ok(stored.or_else(|| std::env::var(name).ok()))
+    };
+    let Some(s) = GLOBAL.get() else { return if owner.is_some() { Ok(None) } else { host(None) } };
+    if owner.is_some() {
+        return s.get_for(owner, &scoped(server, name));
+    }
+    if let Some(v) = s.get(&scoped(server, name))? {
+        return Ok(Some(v));
+    }
+    if let [only] = workspaces
+        && let Some(v) = s.get(&in_workspace(only, name))?
+    {
+        return Ok(Some(v));
+    }
+    host(Some(s))
 }
 
 /// Stores through the installed secrets, as `owner`'s personal value when there is one; used
@@ -80,12 +135,31 @@ pub fn owners_of(name: &str) -> Vec<String> {
     GLOBAL.get().and_then(|s| s.personal_owners(name).ok()).unwrap_or_default()
 }
 
-/// Where a secret lives: its namespace and key. A personal key is `<owner>/<NAME>`; names
-/// cannot hold `/`, so owners never collide with each other's names.
+/// Where a secret lives: its namespace and key. A personal key is `<owner>/<server>/<NAME>`.
 fn slot(owner: Option<&str>, name: &str) -> (&'static str, String) {
     match owner {
         None => (NS, name.to_string()),
         Some(o) => (PERSONAL_NS, format!("{o}/{name}")),
+    }
+}
+
+/// A stored name: global (`NAME`), a server's own (`<server>/<NAME>`) or a workspace's
+/// (`ws:<workspace>/<NAME>`).
+fn check_key(name: &str) -> Result<(), String> {
+    match name.split_once('/') {
+        Some((owner, var)) => {
+            let ok = match owner.strip_prefix("ws:") {
+                Some(w) => crate::auth::valid_workspace(w),
+                None => {
+                    !owner.is_empty() && owner.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                }
+            };
+            if !ok {
+                return Err(format!("{owner:?} is not a server or workspace"));
+            }
+            check_name(var)
+        }
+        None => check_name(name),
     }
 }
 
@@ -130,7 +204,7 @@ impl Secrets {
     /// `set`, as `owner`'s personal value when there is one. The key is the associated data,
     /// so a personal ciphertext moved to another owner or to a shared name does not decrypt.
     pub fn set_for(&self, owner: Option<&str>, name: &str, value: &str, by: &str) -> Result<(), String> {
-        check_name(name)?;
+        check_key(name)?;
         if owner.is_some_and(str::is_empty) {
             return Err("a personal secret needs an owner".into());
         }
@@ -153,14 +227,14 @@ impl Secrets {
         self.store.delete(ns, &key)
     }
 
-    /// `owner`'s personal secret names and when each was set; never values.
+    /// `owner`'s personal secret names (`<server>/<NAME>`) and when each was set; never values.
     pub fn personal_names(&self, owner: &str) -> Result<Vec<(String, u64)>, String> {
         let prefix = format!("{owner}/");
         let items = self.store.list(PERSONAL_NS, &prefix, usize::MAX)?;
-        // A name has no `/`: a longer owner that starts with this one is someone else.
+        // Owners hold no `/`: a longer owner that starts with this one is someone else.
         let own = |i: crate::memory::Item| {
             let name = i.key.strip_prefix(&prefix)?;
-            (!name.contains('/')).then(|| (name.to_string(), i.updated_at))
+            (name.matches('/').count() <= 1).then(|| (name.to_string(), i.updated_at))
         };
         Ok(items.into_iter().filter_map(own).collect())
     }
@@ -168,10 +242,73 @@ impl Secrets {
     /// Who stored a personal value for `name`.
     pub fn personal_owners(&self, name: &str) -> Result<Vec<String>, String> {
         let items = self.store.list(PERSONAL_NS, "", usize::MAX)?;
+        let suffix = format!("/{name}");
         Ok(items
             .into_iter()
-            .filter_map(|i| Some(i.key.rsplit_once('/').filter(|(_, n)| *n == name)?.0.to_string()))
+            .filter_map(|i| i.key.strip_suffix(&suffix).filter(|o| !o.contains('/')).map(str::to_string))
             .collect())
+    }
+
+    /// Moves values kept under a plain variable name, from before each server had its own, to
+    /// every server that reads it (`servers`: name, personal credentials, names it reads), as
+    /// that server's own, then drops the plain one: plain names are global now, and a name a
+    /// server read was never meant for every server. One the host itself uses (`host`: a webhook
+    /// key, a judge or login client key, `COMPOSER_*`) stays global as well, and one no server
+    /// reads stays as it is. Running it again moves nothing.
+    pub fn migrate<'a>(
+        &self,
+        servers: impl IntoIterator<Item = (&'a str, bool, std::collections::BTreeSet<String>)>,
+        host: impl Fn(&str) -> bool,
+    ) -> Result<usize, String> {
+        if self.cipher.is_none() {
+            return Ok(0);
+        }
+        let servers: Vec<_> = servers.into_iter().collect();
+        let readers = |personal: bool, var: &str| -> Vec<&str> {
+            servers.iter().filter(|(_, p, reads)| *p == personal && reads.contains(var)).map(|s| s.0).collect()
+        };
+        let mut moved = 0;
+        for item in self.store.list(NS, "", usize::MAX)?.into_iter().filter(|i| !i.key.contains('/')) {
+            let to = readers(false, &item.key);
+            if to.is_empty() {
+                continue;
+            }
+            // One that does not decrypt (another master key) stays where it is, as it was.
+            let Ok(value) = self.open(&item.key, &item.value).inspect_err(|e| tracing::warn!("secrets: {e}")) else {
+                continue;
+            };
+            for server in to {
+                let key = scoped(server, &item.key);
+                if self.store.get(NS, &key)?.is_none() {
+                    self.set_for(None, &key, &value, &item.by)?;
+                    moved += 1;
+                }
+            }
+            if !host(&item.key) && !item.key.starts_with("COMPOSER_") {
+                self.store.delete(NS, &item.key)?;
+            }
+        }
+        for item in self.store.list(PERSONAL_NS, "", usize::MAX)? {
+            let Some((owner, var)) = item.key.split_once('/').filter(|(_, v)| !v.contains('/')) else { continue };
+            let to = readers(true, var);
+            if to.is_empty() {
+                continue;
+            }
+            // One that does not decrypt (another master key) stays where it is, as it was.
+            let Ok(value) = self.open(&item.key, &item.value).inspect_err(|e| tracing::warn!("secrets: {e}")) else {
+                continue;
+            };
+            for server in to {
+                let key = scoped(server, var);
+                if self.store.get(PERSONAL_NS, &format!("{owner}/{key}"))?.is_none() {
+                    self.set_for(Some(owner), &key, &value, &item.by)?;
+                    moved += 1;
+                }
+            }
+            // Copied to each server: the old one is read by nothing.
+            self.store.delete(PERSONAL_NS, &item.key)?;
+        }
+        Ok(moved)
     }
 
     /// Deletes everyone's personal value for `name`: the server that read it is gone.
@@ -269,14 +406,78 @@ mod tests {
         assert!(s.set_for(Some(""), "A", "v", "x").is_err());
     }
 
+    /// Values from before each server had its own move to every server that reads them, shared
+    /// to shared and personal to personal; the host's own stay; a second run changes nothing.
+    #[test]
+    fn values_under_plain_names_move_to_the_servers_that_read_them() {
+        let store = memory::open("memory").unwrap();
+        let s = Secrets::new(store.clone(), Some(KEY)).unwrap();
+        // The old layout: `_secrets/<NAME>` and `_secrets_personal/<owner>/<NAME>`.
+        s.set_for(None, "RUSTFS_KEY", "shared-v", "admin").unwrap();
+        s.set_for(None, "JUDGE_KEY", "host-v", "admin").unwrap();
+        // Read by a server and by the host (a webhook's key), and a name of the Composer's own.
+        s.set_for(None, "HOOK_GH", "hook-v", "admin").unwrap();
+        s.set_for(None, "COMPOSER_OUTBOX", "/out", "admin").unwrap();
+        s.set_for(Some("authentik:caro"), "GH_TOKEN", "caro-v", "admin").unwrap();
+        s.set_for(Some("authentik:bob"), "GH_TOKEN", "bob-v", "admin").unwrap();
+        assert!(
+            store.get("_secrets", "RUSTFS_KEY").unwrap().is_some() && s.get("rustfs/RUSTFS_KEY").unwrap().is_none()
+        );
+        let reads = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<std::collections::BTreeSet<_>>();
+        let servers = || {
+            vec![
+                ("rustfs", false, reads(&["RUSTFS_KEY"])),
+                ("rustfs-2", false, reads(&["RUSTFS_KEY"])),
+                ("gh", true, reads(&["GH_TOKEN"])),
+                ("gh-team", false, reads(&["GH_TOKEN", "HOOK_GH", "COMPOSER_OUTBOX"])),
+            ]
+        };
+        let host = |n: &str| n == "HOOK_GH" || n == "JUDGE_KEY";
+        assert_eq!(s.migrate(servers(), host).unwrap(), 6);
+        for server in ["rustfs", "rustfs-2"] {
+            assert_eq!(s.get(&format!("{server}/RUSTFS_KEY")).unwrap().as_deref(), Some("shared-v"));
+        }
+        assert_eq!(s.get("RUSTFS_KEY").unwrap(), None, "a server's value does not become every server's");
+        assert_eq!(s.get("JUDGE_KEY").unwrap().as_deref(), Some("host-v"), "no server reads it: the host's own");
+        // The host's own stay global; the server gets its copy too.
+        assert_eq!(s.get("HOOK_GH").unwrap().as_deref(), Some("hook-v"));
+        assert_eq!(s.get("gh-team/HOOK_GH").unwrap().as_deref(), Some("hook-v"));
+        assert_eq!(s.get("COMPOSER_OUTBOX").unwrap().as_deref(), Some("/out"));
+        assert_eq!(s.get("gh-team/COMPOSER_OUTBOX").unwrap().as_deref(), Some("/out"));
+        assert_eq!(s.get_for(Some("authentik:caro"), "gh/GH_TOKEN").unwrap().as_deref(), Some("caro-v"));
+        assert_eq!(s.get_for(Some("authentik:bob"), "gh/GH_TOKEN").unwrap().as_deref(), Some("bob-v"));
+        assert_eq!(s.get_for(Some("authentik:caro"), "GH_TOKEN").unwrap(), None, "copied, then dropped");
+        assert_eq!(s.get("gh-team/GH_TOKEN").unwrap(), None, "a person's own never becomes a shared one");
+        assert_eq!(s.personal_names("authentik:caro").unwrap()[0].0, "gh/GH_TOKEN");
+        assert_eq!(s.personal_owners("gh/GH_TOKEN").unwrap(), ["authentik:bob", "authentik:caro"]);
+
+        // Again: nothing moves, and a value set since is not overwritten by a stale plain one.
+        assert_eq!(s.migrate(servers(), host).unwrap(), 0);
+        s.set_for(None, "rustfs/RUSTFS_KEY", "new-v", "admin").unwrap();
+        s.set_for(None, "RUSTFS_KEY", "stale-v", "admin").unwrap();
+        assert_eq!(s.migrate(servers(), host).unwrap(), 0);
+        assert_eq!(s.get("rustfs/RUSTFS_KEY").unwrap().as_deref(), Some("new-v"));
+        // Moved, a value is sealed to its new place: put back under another server, it does not open.
+        let raw = store.get("_secrets", "rustfs/RUSTFS_KEY").unwrap().unwrap();
+        store.put(&Item { key: "other/RUSTFS_KEY".into(), ..raw }).unwrap();
+        assert!(s.get("other/RUSTFS_KEY").unwrap_err().contains("cannot decrypt"));
+    }
+
     #[test]
     fn the_master_key_never_reaches_an_upstream() {
         // Stored, so only the refusal keeps them from an upstream.
         let shared = super::test_store();
         shared.set_for(None, "COMPOSER_SECRET_KEY", KEY, "test").unwrap();
         shared.set_for(None, "COMPOSER_APPROVER_TOKEN", "approver", "test").unwrap();
+        shared.set_for(None, "mk/COMPOSER_SECRET_KEY", KEY, "test").unwrap();
+        shared.set_for(None, "ws:mk/COMPOSER_DEV_TOKEN", "dev", "test").unwrap();
         assert_eq!(super::lookup("COMPOSER_SECRET_KEY"), None);
-        assert_eq!(super::lookup_for(None, "COMPOSER_APPROVER_TOKEN"), None);
+        // At any level, for any server.
+        let ws = ["mk".to_string()];
+        for name in super::HOST_ONLY {
+            assert_eq!(super::value_for("mk", &ws, true, None, name).unwrap(), None, "{name}");
+            assert_eq!(super::value_for("other", &ws, true, None, name).unwrap(), None, "{name}");
+        }
     }
 
     #[test]

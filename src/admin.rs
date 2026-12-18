@@ -50,6 +50,9 @@ pub struct Admin {
     /// What ran and what was emitted, for the Activity screens.
     run_log: Option<Arc<crate::telemetry::RunLog>>,
     bus: Option<Arc<crate::events::Bus>>,
+    /// Held while the catalog changes a server's workspaces: two approvers enabling it at once
+    /// both land.
+    catalog: tokio::sync::Mutex<()>,
 }
 
 /// A sign-in between the authorize redirect and the callback.
@@ -90,6 +93,7 @@ impl Admin {
             scripts: None,
             run_log: None,
             bus: None,
+            catalog: tokio::sync::Mutex::default(),
         }
     }
 
@@ -130,6 +134,32 @@ impl Admin {
         p.can("approve") || self.auth.is_admin(p)
     }
 
+    /// The workspaces whose servers `p` manages: every one for a full manager, else those
+    /// they approve in.
+    fn approves(&self, p: &Principal) -> Vec<String> {
+        let all = self.auth.workspace_names();
+        if self.manages(p) {
+            return all;
+        }
+        all.into_iter().filter(|w| self.auth.resolve(p, w).is_some_and(|r| r.can("approve"))).collect()
+    }
+
+    /// Whether `p` manages what is granted to `workspaces` (a server, or one workspace's tags,
+    /// flows and scripts): a full manager anything, an approver what only their workspaces see.
+    /// Whether `p` manages server `e`: as `may_manage`, and an offered one (in other workspaces'
+    /// hands too) only as a full manager.
+    fn manages_server(&self, p: &Principal, e: &Entry) -> bool {
+        self.manages(p) || (!e.offered && self.may_manage(p, &e.workspaces))
+    }
+
+    fn may_manage(&self, p: &Principal, workspaces: &[String]) -> bool {
+        self.manages(p)
+            || (!workspaces.is_empty() && {
+                let mine = self.approves(p);
+                workspaces.iter().all(|w| mine.contains(w))
+            })
+    }
+
     fn remember(&self, login: oauth::Login, target: Target) -> anyhow::Result<String> {
         let state = oauth::random_hex()?;
         let url = login.authorize_url(&state)?.to_string();
@@ -163,7 +193,11 @@ async fn guard(State(a): Adm, mut req: Request, next: Next) -> Response {
         },
     };
     match principal {
-        Ok(p) if a.manages(&p) || (self_service(req.method(), req.uri().path()) && a.member(&p)) => {
+        Ok(p)
+            if a.manages(&p)
+                || (self_service(req.method(), req.uri().path()) && a.member(&p))
+                || (workspace_managed(req.method(), req.uri().path()) && !a.approves(&p).is_empty()) =>
+        {
             req.extensions_mut().insert(p);
             next.run(req).await
         }
@@ -186,6 +220,31 @@ fn self_service(method: &axum::http::Method, path: &str) -> bool {
             | ("GET", ["signin", _])
             | ("PUT" | "DELETE", ["secrets", _])
             | ("POST", ["servers", _, "sign-in" | "signin-link"])
+    )
+}
+
+/// What an approver of some workspaces (not of `default`) may also do here: manage the servers,
+/// secrets, tags, flows and scripts of those workspaces. The handlers keep them to those.
+fn workspace_managed(method: &axum::http::Method, path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_start_matches("/admin/api/").split('/').collect();
+    matches!(
+        (method.as_str(), parts.as_slice()),
+        ("POST", ["detect"])
+            | ("GET" | "POST", ["servers"])
+            | ("GET" | "DELETE", ["servers", _])
+            | ("POST", ["servers", _, "review"])
+            | ("PUT" | "DELETE", ["servers", _, "tags"])
+            | ("PUT", ["servers", _, "network" | "access"])
+            | ("GET", ["secrets" | "tags" | "scripts"])
+            | ("PUT" | "DELETE", ["tags", _])
+            | ("GET" | "POST", ["flows"])
+            | ("DELETE", ["flows", _])
+            | ("PUT", ["scripts", _, "tags" | "description"])
+            | ("GET", ["catalog"])
+            | ("PUT", ["catalog", _])
+            | ("GET", ["pipelines" | "events" | "leases"])
+            | ("POST", ["pipelines", _, "run"])
+            | ("POST", ["leases", _, "approve" | "revoke"])
     )
 }
 
@@ -217,10 +276,14 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/events", get(events))
         .route("/admin/api/clients", get(clients))
         .route("/admin/api/clients/{id}", axum::routing::delete(revoke_client))
+        .route("/admin/api/leases", get(leases))
         .route("/admin/api/leases/{id}/approve", post(approve_lease))
         .route("/admin/api/leases/{id}/revoke", post(revoke_lease))
         .route("/admin/api/servers/{name}/network", put(server_network))
         .route("/admin/api/servers/{name}/access", put(server_access))
+        .route("/admin/api/servers/{name}/offered", put(server_offered))
+        .route("/admin/api/catalog", get(catalog))
+        .route("/admin/api/catalog/{name}", put(catalog_enable))
         .route("/admin/api/network", get(network))
         .route("/admin/api/logout", post(logout))
         .route("/admin/api/me", get(me))
@@ -340,6 +403,7 @@ async fn login(State(a): Adm, Query(q): Query<LoginArgs>) -> Response {
             redirect: callback_url(a.auth.resource().expect("checked at load")),
             verifier: oauth::random_hex()? + &oauth::random_hex()?,
             owner: None,
+            server: String::new(),
         };
         a.remember(login, Target::Page { next })
     };
@@ -411,6 +475,10 @@ fn summary(e: &Entry, who: &str) -> Value {
         "signIn": e.sign_in_expired(Some(who)),
         // Each person signs in with their own credentials.
         "personal": e.personal,
+        // In the catalog, for approvers of any workspace to enable there.
+        "offered": e.offered,
+        // Set up by a full manager: it may read global values and the Composer's environment.
+        "trusted": e.trusted,
         "workspaces": e.workspaces,
         // A sign-in this page can redo (stored in the secret store, not a file).
         "oauth": e.oauth_spec().is_some_and(|o| o.secret.is_some()),
@@ -450,7 +518,7 @@ fn detail(e: &Entry, who: &str) -> Value {
 }
 
 async fn servers(State(a): Adm, Extension(p): Who) -> Json<Value> {
-    Json(a.registry.entries().iter().map(|e| summary(e, &p.name)).collect())
+    Json(a.registry.entries().iter().filter(|e| a.manages_server(&p, e)).map(|e| summary(e, &p.name)).collect())
 }
 
 /// Who is signed in, and the personal servers of their workspaces with their own status.
@@ -463,6 +531,8 @@ async fn me(State(a): Adm, Extension(p): Who) -> Json<Value> {
         .filter(|e| e.personal && workspaces.iter().any(|w| e.granted(w)))
         .map(|e| {
             let mut v = summary(e, &p.name);
+            // Their own workspaces only: an offered server is in others' too.
+            v["workspaces"] = json!(e.workspaces.iter().filter(|w| workspaces.contains(w)).collect::<Vec<_>>());
             // The values a person enters by hand: everything but an OAuth grant.
             let oauth = e.oauth_spec().and_then(|o| o.secret.clone());
             v["secrets"] = json!(e.secret_names().filter(|n| Some(*n) != oauth.as_deref()).collect::<Vec<_>>());
@@ -474,6 +544,8 @@ async fn me(State(a): Adm, Extension(p): Who) -> Json<Value> {
     Json(json!({
         "name": p.name, "avatar": p.email.as_deref().map(crate::auth::avatar),
         "approver": a.manages(&p), "admin": a.auth.is_admin(&p), "personal": personal, "workspaces": all,
+        // Where they add and manage servers, tags, flows and scripts.
+        "manages": a.approves(&p),
     }))
 }
 
@@ -533,7 +605,9 @@ async fn org(State(a): Adm, Extension(p): Who) -> Reply {
             let own = a.secrets.personal_names(&who.name).unwrap_or_default();
             let signed_in: Vec<&str> = entries
                 .iter()
-                .filter(|e| e.personal && e.secret_names().any(|n| own.iter().any(|(o, _)| o == n)))
+                .filter(|e| {
+                    e.personal && e.secret_names().any(|n| own.iter().any(|(o, _)| *o == secrets::scoped(&e.name, n)))
+                })
                 .map(|e| e.name.as_str())
                 .collect();
             json!({
@@ -596,7 +670,7 @@ async fn remove_member(
     Ok(Json(json!({"members": a.auth.members(&name)})))
 }
 
-/// `name`, if `p` may sign in to it: an approver any server, a member a personal one granted
+/// `name`, if `p` may sign in to it: an approver a shared one they manage, a member a personal one granted
 /// to one of their workspaces. Also whose credentials that sign-in sets.
 fn sign_in_target(a: &Admin, name: &str, p: &Principal) -> Result<(Arc<Entry>, Option<String>), Failed> {
     let e = entry(a, name)?;
@@ -608,17 +682,11 @@ fn sign_in_target(a: &Admin, name: &str, p: &Principal) -> Result<(Arc<Entry>, O
             Err(fail(StatusCode::NOT_FOUND, format!("no server {name}")))
         };
     }
-    if a.manages(p) {
+    if a.manages_server(p, &e) {
         Ok((e, None))
     } else {
         Err(fail(StatusCode::FORBIDDEN, format!("{name} is shared: only an approver signs it in")))
     }
-}
-
-/// A secret name some personal server reads: each person keeps their own value of it, which
-/// never lands in the shared store.
-fn personal_secret(a: &Admin, name: &str) -> bool {
-    a.registry.entries().iter().any(|e| e.personal && e.secret_names().any(|n| n == name))
 }
 
 fn entry(a: &Admin, name: &str) -> Result<Arc<Entry>, (StatusCode, Json<Value>)> {
@@ -629,8 +697,14 @@ fn entry(a: &Admin, name: &str) -> Result<Arc<Entry>, (StatusCode, Json<Value>)>
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no server {name}")))
 }
 
+/// `entry`, if `p` manages it; one shared beyond their workspaces is not there for them.
+fn managed(a: &Admin, name: &str, p: &Principal) -> Result<Arc<Entry>, Failed> {
+    let e = entry(a, name)?;
+    if a.manages_server(p, &e) { Ok(e) } else { Err(fail(StatusCode::NOT_FOUND, format!("no server {name}"))) }
+}
+
 async fn server(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
-    Ok(Json(with_network(&a, &*entry(&a, &name)?, &p.name)))
+    Ok(Json(with_network(&a, &*managed(&a, &name, &p)?, &p.name)))
 }
 
 /// `detail` plus where the server's processes went: its policy, the hosts seen, the list that
@@ -667,7 +741,7 @@ async fn server_network(
     Path(name): Path<String>,
     Json(n): Json<ServerNetwork>,
 ) -> Reply {
-    let e = entry(&a, &name)?;
+    let e = managed(&a, &name, &p)?;
     let bad = |err: String| fail(StatusCode::BAD_REQUEST, err);
     if let Some(spec) = &n.network {
         spec.check().map_err(bad)?;
@@ -690,6 +764,11 @@ async fn server_network(
             }
         }
     }
+    // Egress someone else chose, on a server that holds the host's values, would carry them
+    // out: after a workspace approver's change it reads its own and its workspace's only.
+    if !a.manages(&p) {
+        plugin.manifest["trusted"] = json!(false);
+    }
     let e = a.registry.save(plugin).await.map_err(io)?;
     Ok(Json(with_network(&a, &e, &p.name)))
 }
@@ -700,10 +779,12 @@ async fn server_access(
     State(a): Adm,
     Extension(p): Who,
     Path(name): Path<String>,
-    Json(access): Json<Access>,
+    Json(mut access): Json<Access>,
 ) -> Reply {
-    let e = entry(&a, &name)?;
-    access.check(&a)?;
+    let e = managed(&a, &name, &p)?;
+    access.check(&a, &p)?;
+    // The catalog changes workspaces too: one change at a time.
+    let _held = a.catalog.lock().await;
     if e.source.in_git() {
         return Err(fail(
             StatusCode::CONFLICT,
@@ -721,9 +802,94 @@ async fn server_access(
     Ok(Json(with_network(&a, &fresh, &p.name)))
 }
 
+#[derive(Deserialize)]
+struct Offered {
+    offered: bool,
+}
+
+/// Puts a server in the catalog, or takes it out. Only a personal one: a shared one would hand
+/// its keys to every workspace that enables it.
+async fn server_offered(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(o): Json<Offered>) -> Reply {
+    let e = entry(&a, &name)?;
+    if !e.personal && o.offered {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("{name} has shared credentials: only a personal server is offered"),
+        ));
+    }
+    if e.source.in_git() {
+        return Err(fail(StatusCode::CONFLICT, format!("{name} is kept in git: set `offered:` in its manifest")));
+    }
+    let bad = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
+    let _held = a.catalog.lock().await;
+    let mut plugin =
+        a.registry.stored(&name).map_err(bad)?.ok_or_else(|| bad(anyhow::anyhow!("{name} is not stored")))?;
+    plugin.manifest["offered"] = json!(o.offered);
+    let fresh = a.registry.save(plugin).await.map_err(bad)?;
+    Ok(Json(with_network(&a, &fresh, &p.name)))
+}
+
+/// The offered servers, for an approver of `workspace` to enable there: what each does and how
+/// risky its tools are, never its values or the other workspaces that use it.
+async fn catalog(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.managed(&a, &p)?;
+    let list: Vec<Value> = a
+        .registry
+        .entries()
+        .iter()
+        .filter(|e| e.offered)
+        .map(|e| {
+            let tools: Vec<Value> = e
+                .snapshot()
+                .unwrap_or_default()
+                .iter()
+                .map(|t| json!({"name": t.name, "description": t.description, "risk": e.risk_of(&t.name)}))
+                .collect();
+            json!({"name": e.name, "kind": e.kind(), "tags": e.server_tags(), "tools": tools, "enabled": e.granted(&ws)})
+        })
+        .collect();
+    Ok(Json(json!({"workspace": ws, "servers": list})))
+}
+
+#[derive(Deserialize)]
+struct Enabled {
+    enabled: bool,
+}
+
+/// Enables an offered server in `workspace`, or disables it there: adds or removes that
+/// workspace alone. It gives no say over the server; its members sign in with their own keys.
+async fn catalog_enable(
+    State(a): Adm,
+    Extension(p): Who,
+    Path(name): Path<String>,
+    Query(q): Query<InWorkspace>,
+    Json(b): Json<Enabled>,
+) -> Reply {
+    let ws = q.managed(&a, &p)?;
+    let missing = || fail(StatusCode::NOT_FOUND, format!("no offered server {name}"));
+    let e = entry(&a, &name).ok().filter(|e| e.offered).ok_or_else(missing)?;
+    if e.source.in_git() {
+        return Err(fail(StatusCode::CONFLICT, format!("{name} is kept in git: add {ws} to its `workspaces:` there")));
+    }
+    let bad = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
+    let _held = a.catalog.lock().await;
+    let mut plugin =
+        a.registry.stored(&name).map_err(bad)?.ok_or_else(|| bad(anyhow::anyhow!("{name} is not stored")))?;
+    let mut workspaces: Vec<String> = serde_json::from_value(plugin.manifest["workspaces"].clone())
+        .unwrap_or_else(|_| vec![crate::auth::DEFAULT_WORKSPACE.into()]);
+    workspaces.retain(|w| *w != ws);
+    if b.enabled {
+        workspaces.push(ws.clone());
+    }
+    plugin.manifest["workspaces"] = json!(workspaces);
+    let fresh = a.registry.save(plugin).await.map_err(bad)?;
+    Ok(Json(json!({"name": name, "workspace": ws, "enabled": fresh.granted(&ws)})))
+}
+
 /// Deletes the values `old` read as it was, shared or everyone's own: it no longer reads them so.
 fn forget_values(a: &Admin, old: &Entry) {
     for name in old.reads() {
+        let name = secrets::scoped(&old.name, &name);
         let gone =
             if old.personal { a.secrets.delete_personal_everywhere(&name) } else { a.secrets.delete(&name).map(drop) };
         if let Err(err) = gone {
@@ -762,22 +928,36 @@ struct Access {
     personal: bool,
     /// The workspaces that see and call it; no other does.
     workspaces: Vec<String>,
+    /// Set up by a full manager: it may read global values and the Composer's environment.
+    /// Never from the request: `check` notes who sets it up.
+    #[serde(skip)]
+    trusted: bool,
 }
 
 impl Access {
-    /// Every workspace named exists, and there is at least one.
-    fn check(&self, a: &Admin) -> Result<(), Failed> {
+    /// Every workspace named exists, there is at least one, and `p` manages them all. Notes
+    /// whether `p` is a full manager: a server a workspace approver sets up runs what they
+    /// chose, so it never reads the host's values.
+    fn check(&mut self, a: &Admin, p: &Principal) -> Result<(), Failed> {
+        self.trusted = a.manages(p);
         let known = a.auth.workspace_names();
         if self.workspaces.is_empty() {
             return Err(fail(StatusCode::BAD_REQUEST, "choose the workspaces it is shared with"));
         }
-        match self.workspaces.iter().find(|w| !known.contains(w)) {
-            Some(w) => Err(fail(StatusCode::BAD_REQUEST, format!("no workspace {w}"))),
-            None => Ok(()),
+        if let Some(w) = self.workspaces.iter().find(|w| !known.contains(w)) {
+            return Err(fail(StatusCode::BAD_REQUEST, format!("no workspace {w}")));
         }
+        if !a.may_manage(p, &self.workspaces) {
+            return Err(fail(
+                StatusCode::FORBIDDEN,
+                format!("{} approves in only {}", p.name, a.approves(p).join(", ")),
+            ));
+        }
+        Ok(())
     }
 
     fn apply(&self, manifest: &mut Value) {
+        manifest["trusted"] = json!(self.trusted);
         manifest["workspaces"] = json!(self.workspaces);
         manifest["credentials"] = json!(if self.personal { "personal" } else { "shared" });
     }
@@ -833,11 +1013,12 @@ fn location(upstream: &Value) -> Result<serde_json::Map<String, Value>, String> 
     Ok(out)
 }
 
-async fn add_server(State(a): Adm, Extension(p): Who, Json(req): Json<AddServer>) -> Reply {
+async fn add_server(State(a): Adm, Extension(p): Who, Json(mut req): Json<AddServer>) -> Reply {
     let bad = |e: String| fail(StatusCode::BAD_REQUEST, e);
     check_plugin_name(&req.name).map_err(bad)?;
-    let exists = a.registry.entries().iter().any(|e| e.name == req.name);
-    if exists && !req.replace {
+    let existing = a.registry.entries().into_iter().find(|e| e.name == req.name);
+    // Names are global: one taken beyond the caller's workspaces is only taken, never replaced.
+    if existing.is_some_and(|e| !req.replace || !a.manages_server(&p, &e)) {
         return Err(fail(StatusCode::CONFLICT, format!("{} already exists", req.name)));
     }
     let mut upstream = location(&req.upstream).map_err(bad)?;
@@ -849,28 +1030,18 @@ async fn add_server(State(a): Adm, Extension(p): Who, Json(req): Json<AddServer>
     for k in req.env.keys() {
         secrets::check_name(k).map_err(bad)?;
     }
-    req.access.check(&a)?;
+    req.access.check(&a, &p)?;
     let token = req.token.as_deref().map(str::trim).filter(|t| !t.is_empty());
-    let (token_var, oauth_var) = (format!("{prefix}_TOKEN"), format!("OAUTH_{prefix}"));
-    // Checked before any value is stored: a refused server overwrites nothing.
-    let login_input = upstream.get("login").and_then(|l| l["input"].as_str()).map(crate::signin::template_names);
-    let reads = req
-        .env
-        .keys()
-        .map(String::as_str)
-        .chain(token.map(|_| token_var.as_str()))
-        .chain(req.oauth.as_ref().map(|_| oauth_var.as_str()))
-        .chain(login_input.iter().flatten().map(String::as_str));
-    a.registry
-        .secret_clash(&req.name, req.access.personal, &req.access.workspaces, reads)
-        .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    let token_var = format!("{prefix}_TOKEN");
     let owner = req.access.personal.then_some(p.name.as_str());
+    // The server's own values: no other server reads them, whatever it names its variables.
+    let own = |var: &str| secrets::scoped(&req.name, var);
     if let Some(token) = token {
-        a.secrets.set_for(owner, &token_var, token, "admin").map_err(bad)?;
+        a.secrets.set_for(owner, &own(&token_var), token, "admin").map_err(bad)?;
         upstream.insert("token_env".into(), json!(token_var));
     }
     for (k, v) in req.env.iter().filter(|(_, v)| !v.is_empty()) {
-        a.secrets.set_for(owner, k, v, "admin").map_err(bad)?;
+        a.secrets.set_for(owner, &own(k), v, "admin").map_err(bad)?;
     }
     if let Some(s) = &req.signin {
         serde_json::from_value::<crate::signin::SigninSpec>(s.clone()).map_err(|e| bad(format!("signin: {e}")))?;
@@ -920,6 +1091,7 @@ async fn start_login(a: &Admin, o: OAuthStart, target: Target, owner: Option<Str
         redirect,
         verifier: oauth::random_hex()? + &oauth::random_hex()?,
         owner,
+        server: name.clone(),
     };
     a.remember(login, target)
 }
@@ -949,7 +1121,7 @@ async fn sign_in_again(State(a): Adm, Extension(p): Who, Path(name): Path<String
             spec.scopes = meta.login_scopes(std::mem::take(&mut spec.scopes));
         }
         // Someone's own client, else the one kept for everyone when the server was added.
-        let stored = oauth::load(&spec, owner.as_deref()).or_else(|_| oauth::load(&spec, None));
+        let stored = oauth::load(&spec, &name, owner.as_deref()).or_else(|_| oauth::load(&spec, &name, None));
         let (client_id, client_secret) = match stored.ok().filter(|s| s.redirect == redirect) {
             Some(s) => (s.client_id, s.client_secret),
             None => {
@@ -964,7 +1136,7 @@ async fn sign_in_again(State(a): Adm, Extension(p): Who, Path(name): Path<String
             }
         };
         let verifier = oauth::random_hex()? + &oauth::random_hex()?;
-        let login = oauth::Login { spec, client_id, client_secret, redirect, verifier, owner };
+        let login = oauth::Login { spec, client_id, client_secret, redirect, verifier, owner, server: name.clone() };
         a.remember(login, Target::Again { name: name.clone() })
     };
     let url = start.await.map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
@@ -993,7 +1165,7 @@ async fn signin_link(State(a): Adm, Extension(p): Who, Path(name): Path<String>)
     let (admin, sid) = (a.clone(), id.clone());
     tokio::spawn(async move {
         let secrets = admin.secrets.clone();
-        let store = |k: &str, v: &str| secrets.set_for(owner.as_deref(), k, v, "signin");
+        let store = |k: &str, v: &str| secrets.set_for(owner.as_deref(), &secrets::scoped(&e.name, k), v, "signin");
         match admin.signins.follow(&sid, &allowed, store).await {
             Ok(names) => {
                 tracing::info!("sign-in for {} stored {}", e.name, names.join(", "));
@@ -1008,11 +1180,12 @@ async fn signin_link(State(a): Adm, Extension(p): Who, Path(name): Path<String>)
     Ok(Json(json!({"id": id, "link": format!("/admin/signin/{id}/")})))
 }
 
-/// Whether `p` may see adapter sign-in `id`: their own, or a shared one as an approver.
+/// Whether `p` may see adapter sign-in `id`: their own, or a shared one of a server they manage.
 fn may_see_signin(a: &Admin, id: &str, p: &Principal) -> bool {
-    match a.signin_owners.lock().expect("signin owners lock").get(id) {
-        Some(Some(owner)) => *owner == p.name,
-        Some(None) => a.manages(p),
+    let owner = a.signin_owners.lock().expect("signin owners lock").get(id).cloned();
+    match owner {
+        Some(Some(owner)) => owner == p.name,
+        Some(None) => a.signins.get(id).is_some_and(|s| managed(a, &s.plugin, p).is_ok()),
         None => false,
     }
 }
@@ -1193,7 +1366,7 @@ struct Review {
 
 /// Saves the risk classes and pins the tool definitions as they are now: the review step.
 async fn review(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(r): Json<Review>) -> Reply {
-    let e = entry(&a, &name)?;
+    let e = managed(&a, &name, &p)?;
     let bad = |m: String| fail(StatusCode::BAD_REQUEST, m);
     let tools = e.snapshot().map_err(|err| fail(StatusCode::CONFLICT, format!("{name} is not connected: {err}")))?;
     for (tool, class) in &r.risk {
@@ -1221,35 +1394,46 @@ async fn review(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json
     Ok(Json(detail(&e, &p.name)))
 }
 
-/// Forgets the server, deletes its folder and the secrets named after it.
-async fn remove_server(State(a): Adm, Path(name): Path<String>) -> Reply {
-    let e = entry(&a, &name)?;
+/// Forgets the server, deletes its folder and its values (everyone's, on a personal one).
+async fn remove_server(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
+    let e = managed(&a, &name, &p)?;
     a.registry.delete(&e.name).map_err(|err| fail(StatusCode::CONFLICT, format!("{err:#}")))?;
-    let prefix = secret_prefix(&name);
-    for owned in [format!("{prefix}_TOKEN"), format!("OAUTH_{prefix}")] {
-        let _ = a.secrets.delete(&owned);
-        if e.personal {
-            let _ = a.secrets.delete_personal_everywhere(&owned);
-        }
+    // Its values were its own, shared and everyone's (a personal one keeps its sign-in client
+    // shared): no other server reads them.
+    for var in e.reads() {
+        let key = secrets::scoped(&e.name, &var);
+        let _ = a.secrets.delete(&key);
+        let _ = a.secrets.delete_personal_everywhere(&key);
     }
     Ok(Json(json!({"removed": name})))
 }
 
-/// The shared secrets, and the caller's own personal ones (never anyone else's).
+/// The values the caller may see, each with its level and owner: their servers' own, their
+/// workspaces', the global ones (full managers only), and their own personal ones (never
+/// anyone else's).
 async fn list_secrets(State(a): Adm, Extension(p): Who) -> Reply {
     let io = |e: String| fail(StatusCode::INTERNAL_SERVER_ERROR, e);
     let shared = a.secrets.names().map_err(io)?.into_iter().map(|n| (n, false));
     let own = a.secrets.personal_names(&p.name).map_err(io)?.into_iter().map(|n| (n, true));
-    let entries = a.registry.entries();
     let list: Vec<Value> = shared
         .chain(own)
-        .map(|((name, at), personal)| {
-            let used_by: Vec<&str> = entries
-                .iter()
-                .filter(|e| e.personal == personal && e.secret_names().any(|s| s == name))
-                .map(|e| e.name.as_str())
-                .collect();
-            json!({"name": name, "updatedAt": at, "usedBy": used_by, "personal": personal})
+        .filter_map(|((key, at), personal)| {
+            let (owner, name) = key.split_once('/').map_or((None, key.as_str()), |(o, n)| (Some(o), n));
+            let (level, server, workspace, shown) = match owner {
+                Some(o) => match o.strip_prefix("ws:") {
+                    Some(w) => ("workspace", None, Some(w), a.may_manage(&p, &[w.to_string()])),
+                    // Their own personal value, or a server's they manage (a full manager: any).
+                    None => ("server", Some(o), None, personal || a.manages(&p) || managed(&a, o, &p).is_ok()),
+                },
+                None if personal => ("server", None, None, true),
+                None => ("global", None, None, a.manages(&p)),
+            };
+            shown.then(|| {
+                json!({
+                    "name": name, "level": level, "server": server, "workspace": workspace,
+                    "personal": personal, "updatedAt": at,
+                })
+            })
         })
         .collect();
     Ok(Json(json!({"canStore": a.secrets.can_store(), "secrets": list})))
@@ -1260,24 +1444,59 @@ struct SecretValue {
     value: String,
 }
 
-/// A name a personal server reads is set as the caller's own value; only an approver sets a
-/// shared one.
-fn secret_owner(a: &Admin, name: &str, p: &Principal) -> Result<Option<String>, (StatusCode, Json<Value>)> {
-    if personal_secret(a, name) {
-        Ok(Some(p.name.clone()))
-    } else if a.manages(p) {
-        Ok(None)
-    } else {
-        Err(fail(StatusCode::FORBIDDEN, format!("{name} is shared: only an approver sets it")))
+/// Whose value it is (None: shared), its stored name, and the servers that read it there.
+type Slot = (Option<String>, String, Vec<Arc<Entry>>);
+
+/// A value's level: a server's own (`server`), a workspace's (`workspace`), or neither: global.
+#[derive(Deserialize)]
+struct Level {
+    server: Option<String>,
+    workspace: Option<String>,
+}
+
+/// Where `p` keeps `name` at `level`, if they may: a server's own value for a server they
+/// manage (their own, on a personal server they may sign in to); a workspace's for a workspace
+/// they approve in; a global one as a full manager only.
+fn secret_slot(a: &Admin, p: &Principal, name: &str, level: &Level) -> Result<Slot, Failed> {
+    secrets::check_name(name).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let shared_readers = |of: &dyn Fn(&Entry) -> bool| -> Vec<Arc<Entry>> {
+        a.registry.entries().into_iter().filter(|e| !e.personal && of(e) && e.reads().contains(name)).collect()
+    };
+    match (level.server.as_deref(), &level.workspace) {
+        (Some(_), Some(_)) => Err(fail(StatusCode::BAD_REQUEST, "a value is a server's or a workspace's, not both")),
+        (Some(server), None) => {
+            let e = entry(a, server)?;
+            let owner =
+                if e.personal { sign_in_target(a, server, p)?.1 } else { managed(a, server, p).map(|_| None)? };
+            if !e.reads().contains(name) {
+                return Err(fail(StatusCode::BAD_REQUEST, format!("{server} does not read {name}")));
+            }
+            Ok((owner, secrets::scoped(server, name), vec![e]))
+        }
+        (None, Some(_)) => {
+            let ws = InWorkspace { workspace: level.workspace.clone() }.managed(a, p)?;
+            Ok((None, secrets::in_workspace(&ws, name), shared_readers(&|e| e.workspaces == [ws.as_str()])))
+        }
+        (None, None) if a.manages(p) => Ok((None, name.to_string(), shared_readers(&|_| true))),
+        (None, None) => Err(fail(
+            StatusCode::FORBIDDEN,
+            format!("a global {name} is for approvers of default: set it for a server or a workspace"),
+        )),
     }
 }
 
-async fn set_secret(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(v): Json<SecretValue>) -> Reply {
-    let owner = secret_owner(&a, &name, &p)?;
-    a.secrets.set_for(owner.as_deref(), &name, &v.value, "admin").map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+async fn set_secret(
+    State(a): Adm,
+    Extension(p): Who,
+    Path(name): Path<String>,
+    Query(level): Query<Level>,
+    Json(v): Json<SecretValue>,
+) -> Reply {
+    let (owner, key, readers) = secret_slot(&a, &p, &name, &level)?;
+    a.secrets.set_for(owner.as_deref(), &key, &v.value, "admin").map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     if owner.is_some() {
-        // That person's connections to the servers reading it start over with the new value.
-        for e in a.registry.entries().into_iter().filter(|e| e.personal && e.secret_names().any(|n| n == name)) {
+        // That person's connection to the server starts over with the new value.
+        for e in readers {
             let (who, var) = (owner.clone(), name.clone());
             tokio::spawn(async move {
                 if let Err(err) = e.discover(who.as_deref()).await {
@@ -1285,16 +1504,18 @@ async fn set_secret(State(a): Adm, Extension(p): Who, Path(name): Path<String>, 
                 }
             });
         }
-        return Ok(Json(json!({"saved": name, "personal": true})));
+        return Ok(Json(json!({"saved": key, "personal": true})));
     }
-    // Servers that were waiting for this value can connect now, and those that read it take
-    // the new one (their login step runs again with it).
-    let (registry, changed) = (a.registry.clone(), name.clone());
+    // The servers that read it take the new value (their login step runs again with it);
+    // others that were waiting can connect now.
+    let registry = a.registry.clone();
     tokio::spawn(async move {
-        registry.reconnect_using(&changed).await;
+        for e in readers {
+            registry.reconnect_using(&e.name).await;
+        }
         registry.reconnect_failed().await;
     });
-    Ok(Json(json!({"saved": name})))
+    Ok(Json(json!({"saved": key})))
 }
 
 #[derive(Deserialize)]
@@ -1303,6 +1524,16 @@ struct InWorkspace {
 }
 
 impl InWorkspace {
+    /// `name`, if `p` manages that workspace.
+    fn managed(&self, a: &Admin, p: &Principal) -> Result<String, Failed> {
+        let ws = self.name()?;
+        if a.may_manage(p, std::slice::from_ref(&ws)) {
+            Ok(ws)
+        } else {
+            Err(fail(StatusCode::FORBIDDEN, format!("{} does not approve in {ws}", p.name)))
+        }
+    }
+
     fn name(&self) -> Result<String, (StatusCode, Json<Value>)> {
         let ws = self.workspace.clone().unwrap_or_else(|| crate::auth::DEFAULT_WORKSPACE.into());
         if crate::auth::valid_workspace(&ws) {
@@ -1314,8 +1545,8 @@ impl InWorkspace {
 }
 
 /// Custom tags of a workspace: a use case's tools, gathered by pattern across servers.
-async fn list_tags(State(a): Adm, Query(q): Query<InWorkspace>) -> Reply {
-    let ws = q.name()?;
+async fn list_tags(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.managed(&a, &p)?;
     Ok(Json(json!({"workspace": ws, "tags": a.registry.tags.list(&ws)})))
 }
 
@@ -1328,18 +1559,19 @@ struct TagBody {
 
 async fn put_tag(
     State(a): Adm,
+    Extension(p): Who,
     Path(name): Path<String>,
     Query(q): Query<InWorkspace>,
     Json(b): Json<TagBody>,
 ) -> Reply {
-    let ws = q.name()?;
+    let ws = q.managed(&a, &p)?;
     let tag = crate::tags::Custom { name: name.clone(), description: b.description.trim().to_string(), tools: b.tools };
     a.registry.tags.put(&ws, tag, "admin").map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({"saved": name, "workspace": ws})))
 }
 
-async fn delete_tag(State(a): Adm, Path(name): Path<String>, Query(q): Query<InWorkspace>) -> Reply {
-    let ws = q.name()?;
+async fn delete_tag(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.managed(&a, &p)?;
     match a.registry.tags.delete(&ws, &name) {
         Ok(true) => Ok(Json(json!({"deleted": name}))),
         Ok(false) => Err(fail(StatusCode::NOT_FOUND, format!("no tag {name} in {ws}"))),
@@ -1348,8 +1580,8 @@ async fn delete_tag(State(a): Adm, Path(name): Path<String>, Query(q): Query<InW
 }
 
 /// Which servers' data may reach which other servers' writes in a workspace.
-async fn list_flows(State(a): Adm, Query(q): Query<InWorkspace>) -> Reply {
-    let ws = q.name()?;
+async fn list_flows(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.managed(&a, &p)?;
     Ok(Json(json!({"workspace": ws, "flows": a.registry.flows.list(&ws)})))
 }
 
@@ -1360,13 +1592,13 @@ struct FlowBody {
 }
 
 async fn add_flow(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>, Json(b): Json<FlowBody>) -> Reply {
-    let ws = q.name()?;
+    let ws = q.managed(&a, &p)?;
     let flow = a.registry.flows.allow(&ws, b.source.trim(), b.sink.trim(), &p.name);
     Ok(Json(json!(flow.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?)))
 }
 
-async fn remove_flow(State(a): Adm, Path(id): Path<String>, Query(q): Query<InWorkspace>) -> Reply {
-    let ws = q.name()?;
+async fn remove_flow(State(a): Adm, Extension(p): Who, Path(id): Path<String>, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.managed(&a, &p)?;
     a.registry.flows.remove(&ws, &id).map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
     Ok(Json(json!({"removed": id})))
 }
@@ -1382,6 +1614,7 @@ struct ServerTags {
 /// Sets the tags of a server and its tools. They replace the manifest's, for servers kept in
 /// git too, until reset.
 async fn server_tags(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(t): Json<ServerTags>) -> Reply {
+    managed(&a, &name, &p)?;
     let retag = registry::Retag { tags: t.tags, tool_tags: t.tool_tags };
     a.registry.retag(&name, Some(retag)).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(with_network(&a, &*entry(&a, &name)?, &p.name)))
@@ -1389,13 +1622,14 @@ async fn server_tags(State(a): Adm, Extension(p): Who, Path(name): Path<String>,
 
 /// Back to the manifest's tags.
 async fn reset_server_tags(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
+    managed(&a, &name, &p)?;
     a.registry.retag(&name, None).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(with_network(&a, &*entry(&a, &name)?, &p.name)))
 }
 
 /// The workspace's saved scripts: what they take and return, their tags, where they live.
-async fn list_scripts(State(a): Adm, Query(q): Query<InWorkspace>) -> Reply {
-    let ws = q.name()?;
+async fn list_scripts(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.managed(&a, &p)?;
     let shelf =
         a.scripts.as_ref().ok_or_else(|| fail(StatusCode::NOT_FOUND, "this server keeps no scripts"))?.shelf(&ws);
     let (scripts, problems) = shelf.load();
@@ -1428,23 +1662,29 @@ struct ScriptTags {
 
 async fn script_tags(
     State(a): Adm,
+    Extension(p): Who,
     Path(name): Path<String>,
     Query(q): Query<InWorkspace>,
     Json(t): Json<ScriptTags>,
 ) -> Reply {
-    let ws = q.name()?;
+    let ws = q.managed(&a, &p)?;
     let shelf =
         a.scripts.as_ref().ok_or_else(|| fail(StatusCode::NOT_FOUND, "this server keeps no scripts"))?.shelf(&ws);
     if !shelf.load().0.iter().any(|s| s.name == name) {
         return Err(fail(StatusCode::NOT_FOUND, format!("no script {name} in {ws}")));
     }
     shelf.retag(&name, t.tags).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
-    list_scripts(State(a), Query(q)).await
+    list_scripts(State(a), Extension(p), Query(q)).await
 }
 
-async fn delete_secret(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
-    let owner = secret_owner(&a, &name, &p)?;
-    match a.secrets.delete_for(owner.as_deref(), &name) {
+async fn delete_secret(
+    State(a): Adm,
+    Extension(p): Who,
+    Path(name): Path<String>,
+    Query(level): Query<Level>,
+) -> Reply {
+    let (owner, key, _) = secret_slot(&a, &p, &name, &level)?;
+    match a.secrets.delete_for(owner.as_deref(), &key) {
         Ok(true) => Ok(Json(json!({"deleted": name}))),
         Ok(false) => Err(fail(StatusCode::NOT_FOUND, format!("no secret {name}"))),
         Err(e) => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e)),
@@ -1459,11 +1699,12 @@ struct ScriptDescription {
 /// A saved script's description, which agents search by. Scripts in git change in git.
 async fn script_description(
     State(a): Adm,
+    Extension(p): Who,
     Path(name): Path<String>,
     Query(q): Query<InWorkspace>,
     Json(d): Json<ScriptDescription>,
 ) -> Reply {
-    let ws = q.name()?;
+    let ws = q.managed(&a, &p)?;
     let shelf =
         a.scripts.as_ref().ok_or_else(|| fail(StatusCode::NOT_FOUND, "this server keeps no scripts"))?.shelf(&ws);
     if shelf.in_git(&name) {
@@ -1475,7 +1716,7 @@ async fn script_description(
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no script {name} in {ws}")))?;
     saved["description"] = json!(d.description.trim());
     shelf.put(&name, Some(saved), "admin").map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    list_scripts(State(a), Query(q)).await
+    list_scripts(State(a), Extension(p), Query(q)).await
 }
 
 #[derive(Deserialize)]
@@ -1490,6 +1731,11 @@ struct Period {
 impl Period {
     fn workspace(&self) -> Result<String, (StatusCode, Json<Value>)> {
         InWorkspace { workspace: self.workspace.clone() }.name()
+    }
+
+    /// The workspace, if `p` manages it.
+    fn managed(&self, a: &Admin, p: &Principal) -> Result<String, Failed> {
+        InWorkspace { workspace: self.workspace.clone() }.managed(a, p)
     }
 }
 
@@ -1536,7 +1782,8 @@ async fn overview(State(a): Adm, Extension(who): Who, Query(p): Query<Period>) -
         // What waits in the workspace (others' pending writes among it) is for its approvers.
         return Ok(Json(out));
     }
-    let entries = a.registry.entries_in(&ws);
+    // Only the servers they manage: one shared beyond their workspaces is not theirs to see.
+    let entries: Vec<_> = a.registry.entries_in(&ws).into_iter().filter(|e| a.manages_server(&who, e)).collect();
     let scripts = a.scripts.as_ref().map(|l| l.shelf(&ws).load().0).unwrap_or_default();
     let more = json!({
         "pending": a.registry.approvals.list(&ws, Some("pending")).len(),
@@ -1580,15 +1827,15 @@ async fn metrics_sharing(
 }
 
 /// Triggers of the workspace: schedule, script, what they emit and how their runs went.
-async fn pipelines(Query(p): Query<Period>) -> Reply {
-    let ws = p.workspace()?;
+async fn pipelines(State(a): Adm, Extension(who): Who, Query(p): Query<Period>) -> Reply {
+    let ws = p.managed(&a, &who)?;
     let t = crate::triggers::active()
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "pipelines are not running on this server"))?;
     Ok(Json(t.summary(&ws)))
 }
 
-async fn run_pipeline(Path(name): Path<String>, Query(p): Query<Period>) -> Reply {
-    let ws = p.workspace()?;
+async fn run_pipeline(State(a): Adm, Extension(who): Who, Path(name): Path<String>, Query(p): Query<Period>) -> Reply {
+    let ws = p.managed(&a, &who)?;
     let t = crate::triggers::active()
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "pipelines are not running on this server"))?;
     let result = t.fire(&crate::auth::scoped(&ws, &name), None).await.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
@@ -1596,8 +1843,8 @@ async fn run_pipeline(Path(name): Path<String>, Query(p): Query<Period>) -> Repl
 }
 
 /// Event types agents can wait for, each with its latest occurrences.
-async fn events(State(a): Adm, Query(p): Query<Period>) -> Reply {
-    let ws = p.workspace()?;
+async fn events(State(a): Adm, Extension(who): Who, Query(p): Query<Period>) -> Reply {
+    let ws = p.managed(&a, &who)?;
     let bus = a.bus.as_ref().ok_or_else(|| fail(StatusCode::NOT_FOUND, "this server has no events"))?;
     let types: Vec<Value> = bus
         .list(&ws)
@@ -1633,14 +1880,21 @@ async fn approve_lease(
     Path(id): Path<String>,
     Query(q): Query<InWorkspace>,
 ) -> Reply {
-    let lease = a.registry.leases.approve(&q.name()?, &id, &p.name).map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    let lease =
+        a.registry.leases.approve(&q.managed(&a, &p)?, &id, &p.name).map_err(|e| fail(StatusCode::CONFLICT, e))?;
     Ok(Json(json!(lease)))
 }
 
 /// Ends a lease now.
-async fn revoke_lease(State(a): Adm, Path(id): Path<String>, Query(q): Query<InWorkspace>) -> Reply {
-    let lease = a.registry.leases.revoke(&q.name()?, &id).map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+async fn revoke_lease(State(a): Adm, Extension(p): Who, Path(id): Path<String>, Query(q): Query<InWorkspace>) -> Reply {
+    let lease = a.registry.leases.revoke(&q.managed(&a, &p)?, &id).map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
     Ok(Json(json!(lease)))
+}
+
+/// The workspace's task leases, for its approvers (Clients, which lists them too, is global).
+async fn leases(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.managed(&a, &p)?;
+    Ok(Json(json!({"workspace": ws, "leases": a.registry.leases.list(&ws)})))
 }
 
 /// Forgets a registered app and ends its tokens.
@@ -1717,8 +1971,8 @@ mod tests {
         let secrets = shared_secrets();
         let api = notes_api("alice-key").await;
         let registry = stored_registry();
-        // A shared value that would work: a personal server must never use it.
-        secrets.set_for(None, "PNOTES_TOKEN", "alice-key", "test").unwrap();
+        // A shared value that would work, its own: a personal server must never use it.
+        secrets.set_for(None, "pnotes/PNOTES_TOKEN", "alice-key", "test").unwrap();
         let manifest = json!({
             "name": "pnotes", "credentials": "personal", "risk": {"listNotes": "write-hard"}, "autonomy": {"listNotes": "approve"},
             "upstream": {"openapi": {"spec": format!("{api}/openapi.json"), "base_url": api}, "token_env": "PNOTES_TOKEN"},
@@ -1726,8 +1980,8 @@ mod tests {
         let e = registry.save(crate::registry::Stored { manifest, ..Default::default() }).await.unwrap();
         assert!(e.snapshot().unwrap_err().contains("connects once someone signs in"), "not with the shared key");
 
-        secrets.set_for(Some("oidc:alice"), "PNOTES_TOKEN", "alice-key", "test").unwrap();
-        secrets.set_for(Some("oidc:bob"), "PNOTES_TOKEN", "bob-key", "test").unwrap();
+        secrets.set_for(Some("oidc:alice"), "pnotes/PNOTES_TOKEN", "alice-key", "test").unwrap();
+        secrets.set_for(Some("oidc:bob"), "pnotes/PNOTES_TOKEN", "bob-key", "test").unwrap();
         let tools = e.discover_any().await.unwrap();
         let mut stored = registry.stored("pnotes").unwrap().unwrap();
         stored.pins = crate::registry::pins_of(&tools);
@@ -1784,10 +2038,13 @@ mod tests {
         };
         use reqwest::Method;
 
-        let (status, saved) = as_(MEMBER, Method::PUT, "/secrets/MNOTES_TOKEN", Some(json!({"value": "m-key"}))).await;
+        let put = |path: &str| as_(MEMBER, Method::PUT, path, Some(json!({"value": "m-key"})));
+        let (status, saved) = put("/secrets/MNOTES_TOKEN?server=mnotes").await;
         assert_eq!((status, saved["personal"].as_bool()), (200, Some(true)), "{saved}");
-        assert_eq!(secrets.get_for(Some("token:dev"), "MNOTES_TOKEN").unwrap().as_deref(), Some("m-key"));
-        assert_eq!(secrets.get_for(None, "MNOTES_TOKEN").unwrap(), None, "never in the shared store");
+        assert_eq!(secrets.get_for(Some("token:dev"), "mnotes/MNOTES_TOKEN").unwrap().as_deref(), Some("m-key"));
+        assert_eq!(secrets.get_for(None, "mnotes/MNOTES_TOKEN").unwrap(), None, "never in the shared store");
+        assert_eq!(put("/secrets/MNOTES_TOKEN").await.0, 403, "a value belongs to a server");
+        assert_eq!(put("/secrets/OTHER_THING?server=mnotes").await.0, 400, "only a name it reads");
 
         let (_, mine) = as_(MEMBER, Method::GET, "/me", None).await;
         assert_eq!(mine["personal"][0]["name"], "mnotes");
@@ -1922,19 +2179,26 @@ mod tests {
         let refused = registry.call("default", "labnotes", "listNotes", json!({}), None).await.unwrap_err();
         assert!(refused.contains("unknown namespace"), "{refused}");
 
-        // A server of another workspace may not read lab's key, by variable or template, nor overwrite it.
-        for extra in [
-            json!({"env": {"LABNOTES_TOKEN": ""}}),
-            json!({"env": {"LABNOTES_TOKEN": "mine-now"}}),
-            json!({"upstream": {"openapi": upstream["openapi"], "login": {"command": "sh", "input": "{{LABNOTES_TOKEN}}"}}}),
+        // A server of another workspace naming lab's variable, by variable or template, gets a
+        // value of its own: never lab's, and it never overwrites lab's.
+        for (thief, extra, own) in [
+            ("thief-a", json!({"env": {"LABNOTES_TOKEN": ""}}), None),
+            ("thief-b", json!({"env": {"LABNOTES_TOKEN": "mine-now"}}), Some("mine-now")),
+            (
+                "thief-c",
+                json!({"upstream": {"openapi": upstream["openapi"], "login": {"command": "sh", "input": "{{LABNOTES_TOKEN}}"}}}),
+                None,
+            ),
         ] {
             let (status, body) =
-                as_(APPROVER, Method::POST, "/servers", Some(add("thief", false, &["default"], extra))).await;
-            assert_eq!(status, 409, "{body}");
-            assert!(body["error"].as_str().unwrap().contains("LABNOTES_TOKEN is read by labnotes"), "{body}");
+                as_(APPROVER, Method::POST, "/servers", Some(add(thief, false, &["default"], extra))).await;
+            assert_eq!(status, 200, "{body}");
+            let key = crate::secrets::scoped(thief, "LABNOTES_TOKEN");
+            assert_eq!(crate::secrets::lookup(&key).as_deref(), own, "{thief} reads only its own");
+            assert_eq!(as_(APPROVER, Method::DELETE, &format!("/servers/{thief}"), None).await.0, 200);
         }
-        assert_eq!(secrets.get("LABNOTES_TOKEN").unwrap().as_deref(), Some("lab-key"), "never overwritten");
-        assert!(registry.entries().iter().all(|e| e.name != "thief"));
+        assert_eq!(secrets.get("labnotes/LABNOTES_TOKEN").unwrap().as_deref(), Some("lab-key"), "never overwritten");
+        assert_eq!(secrets.get("thief-b/LABNOTES_TOKEN").unwrap(), None, "a removed server's values go with it");
 
         // A personal server: the adder's key and a member's own are each theirs alone.
         let pn = as_(
@@ -1945,12 +2209,12 @@ mod tests {
         )
         .await;
         assert_eq!(pn.0, 200, "{}", pn.1);
-        let own = as_(MEMBER, Method::PUT, "/secrets/PN_TOKEN", Some(json!({"value": "member-own"}))).await;
+        let own = as_(MEMBER, Method::PUT, "/secrets/PN_TOKEN?server=pn", Some(json!({"value": "member-own"}))).await;
         assert_eq!(own.0, 200, "{}", own.1);
-        assert_eq!(secrets.get_for(Some("token:dev"), "PN_TOKEN").unwrap().as_deref(), Some("member-own"));
-        assert_eq!(secrets.get_for(Some("token:approver"), "PN_TOKEN").unwrap().as_deref(), Some("approver-own"));
-        assert_eq!(secrets.get("PN_TOKEN").unwrap(), None, "never shared");
-        // Another server may not take over someone's own value, even in the same workspace.
+        assert_eq!(secrets.get_for(Some("token:dev"), "pn/PN_TOKEN").unwrap().as_deref(), Some("member-own"));
+        assert_eq!(secrets.get_for(Some("token:approver"), "pn/PN_TOKEN").unwrap().as_deref(), Some("approver-own"));
+        assert_eq!(secrets.get("pn/PN_TOKEN").unwrap(), None, "never shared");
+        // Another server naming the same variable never reads someone's own value, even in the same workspace.
         let (status, body) = as_(
             APPROVER,
             Method::POST,
@@ -1958,7 +2222,12 @@ mod tests {
             Some(add("pn-copy", true, &["default"], json!({"env": {"PN_TOKEN": ""}}))),
         )
         .await;
-        assert_eq!(status, 409, "{body}");
+        assert_eq!(status, 200, "{body}");
+        let copy = registry.entries().into_iter().find(|e| e.name == "pn-copy").unwrap();
+        assert_eq!(copy.missing_secrets(Some("token:approver")), ["PN_TOKEN"]);
+        assert_eq!(copy.missing_secrets(Some("token:dev")), ["PN_TOKEN"]);
+        assert_eq!(as_(APPROVER, Method::DELETE, "/servers/pn-copy", None).await.0, 200);
+        assert_eq!(secrets.get_for(Some("token:dev"), "pn/PN_TOKEN").unwrap().as_deref(), Some("member-own"));
 
         // No reply to the approver, nor to the member, carries a value.
         for (who, path) in [
@@ -1976,18 +2245,19 @@ mod tests {
             }
         }
         let (_, listed) = as_(APPROVER, Method::GET, "/secrets", None).await;
-        let names: Vec<(&str, bool)> = listed["secrets"]
+        let names: Vec<(&str, &str, bool)> = listed["secrets"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|s| s["name"] == "PN_TOKEN")
-            .map(|s| (s["name"].as_str().unwrap(), s["personal"].as_bool().unwrap()))
+            .map(|s| (s["name"].as_str().unwrap(), s["server"].as_str().unwrap(), s["personal"].as_bool().unwrap()))
             .collect();
-        assert_eq!(names, [("PN_TOKEN", true)], "only the approver's own entry");
+        assert_eq!(names, [("PN_TOKEN", "pn", true)], "only the approver's own entry");
         // A member deletes only their own value; the approver's stays.
-        assert_eq!(as_(MEMBER, Method::DELETE, "/secrets/PN_TOKEN", None).await.0, 200);
-        assert_eq!(secrets.get_for(Some("token:approver"), "PN_TOKEN").unwrap().as_deref(), Some("approver-own"));
-        assert_eq!(as_(MEMBER, Method::PUT, "/secrets/PN_TOKEN", Some(json!({"value": "member-own"}))).await.0, 200);
+        assert_eq!(as_(MEMBER, Method::DELETE, "/secrets/PN_TOKEN?server=pn", None).await.0, 200);
+        assert_eq!(secrets.get_for(Some("token:approver"), "pn/PN_TOKEN").unwrap().as_deref(), Some("approver-own"));
+        let again = as_(MEMBER, Method::PUT, "/secrets/PN_TOKEN?server=pn", Some(json!({"value": "member-own"})));
+        assert_eq!(again.await.0, 200);
 
         // Bea acts in lab only: the personal server of default is not hers to see or sign in to.
         let (_, bea) = as_(BEA, Method::GET, "/me", None).await;
@@ -1995,8 +2265,11 @@ mod tests {
         assert_eq!(bea["workspaces"], json!(["lab"]), "the page opens in her own workspace, not default");
         assert_eq!(as_(BEA, Method::POST, "/servers/pn/signin-link", None).await.0, 404);
         assert_eq!(as_(BEA, Method::GET, "/secrets", None).await.0, 403);
-        let shared = as_(BEA, Method::PUT, "/secrets/LABNOTES_TOKEN", Some(json!({"value": "bea"}))).await;
-        assert_eq!(shared.0, 403, "{}", shared.1);
+        let shared =
+            as_(BEA, Method::PUT, "/secrets/LABNOTES_TOKEN?server=labnotes", Some(json!({"value": "bea"}))).await;
+        assert_eq!(shared.0, 404, "lab's shared server is not hers to set: {}", shared.1);
+        assert_eq!(as_(BEA, Method::PUT, "/secrets/LABNOTES_TOKEN", Some(json!({"value": "bea"}))).await.0, 403);
+        assert_eq!(secrets.get("labnotes/LABNOTES_TOKEN").unwrap().as_deref(), Some("lab-key"));
 
         // Who it is for changes later; values of the old kind are deleted, not handed over.
         let (status, body) = as_(
@@ -2007,22 +2280,419 @@ mod tests {
         )
         .await;
         assert_eq!((status, body["personal"].as_bool()), (200, Some(false)), "{body}");
-        assert_eq!(secrets.get_for(Some("token:dev"), "PN_TOKEN").unwrap(), None);
-        assert_eq!(secrets.get_for(Some("token:approver"), "PN_TOKEN").unwrap(), None);
-        assert_eq!(secrets.get("PN_TOKEN").unwrap(), None, "no one's own value became the shared one");
+        assert_eq!(secrets.get_for(Some("token:dev"), "pn/PN_TOKEN").unwrap(), None);
+        assert_eq!(secrets.get_for(Some("token:approver"), "pn/PN_TOKEN").unwrap(), None);
+        assert_eq!(secrets.get("pn/PN_TOKEN").unwrap(), None, "no one's own value became the shared one");
         let both = json!({"personal": false, "workspaces": ["default", "lab"]});
         let (status, body) = as_(APPROVER, Method::PUT, "/servers/labnotes/access", Some(both)).await;
         assert_eq!((status, &body["workspaces"]), (200, &json!(["default", "lab"])), "{body}");
         assert!(registry.by_namespace("default", "labnotes").is_some());
         let mine = json!({"personal": true, "workspaces": ["lab"]});
         assert_eq!(as_(APPROVER, Method::PUT, "/servers/labnotes/access", Some(mine)).await.0, 200);
-        assert_eq!(secrets.get("LABNOTES_TOKEN").unwrap(), None, "the shared key went with the shared credentials");
+        assert_eq!(
+            secrets.get("labnotes/LABNOTES_TOKEN").unwrap(),
+            None,
+            "the shared key went with the shared credentials"
+        );
         assert_eq!(
             as_(BEA, Method::PUT, "/servers/labnotes/access", Some(json!({"personal": false, "workspaces": ["lab"]})))
                 .await
                 .0,
             403
         );
+    }
+
+    /// An approver of lab alone adds and manages lab's servers, their secrets, tags and flows,
+    /// and sees nothing granted beyond lab.
+    #[tokio::test]
+    async fn workspace_approvers_manage_their_own_servers_only() {
+        const MEMBER: &str = "member-token";
+        const CARO: &str = "caro-token";
+        let caro_hash = hex::encode(crate::auth::hash_token(CARO));
+        let config: AuthConfig = serde_norway::from_str(&format!(
+            "tokens:\n  - {{ name: caro, hash: \"sha256:{caro_hash}\", scopes: [] }}\nworkspaces:\n  lab:\n    members:\n      - {{ token: caro, role: approver }}\n"
+        ))
+        .unwrap();
+        let auth = Arc::new(Auth::from_config(config, Some(MEMBER.into()), Some(APPROVER.into())).unwrap());
+        let secrets = shared_secrets();
+        let registry = stored_registry();
+        let base = serve(api(Arc::new(Admin::new(registry.clone(), secrets.clone(), auth)))).await;
+        let as_ = |token: &'static str, method: reqwest::Method, path: &str, body: Option<Value>| {
+            let mut req = reqwest::Client::new().request(method, format!("{base}/admin/api{path}")).bearer_auth(token);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            async move {
+                let res = req.send().await.unwrap();
+                (res.status().as_u16(), res.json::<Value>().await.unwrap_or_default())
+            }
+        };
+        use reqwest::Method;
+        let api_url = notes_api("wm-key").await;
+        let upstream = json!({"openapi": {"spec": format!("{api_url}/openapi.json"), "base_url": api_url}});
+        let add = |name: &str, ws: &[&str]| json!({"name": name, "upstream": upstream, "personal": false, "workspaces": ws, "token": "wm-key"});
+        let names = |v: &Value| {
+            v.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+
+        // The page tells Caro where she manages.
+        let (_, me) = as_(CARO, Method::GET, "/me", None).await;
+        assert_eq!((&me["manages"], &me["approver"]), (&json!(["lab"]), &json!(false)), "{me}");
+
+        // She adds to lab only.
+        let ok = as_(CARO, Method::POST, "/servers", Some(add("carolab", &["lab"]))).await;
+        assert_eq!((ok.0, &ok.1["workspaces"]), (200, &json!(["lab"])), "{}", ok.1);
+        for ws in [&["default"][..], &["lab", "default"]] {
+            let (status, body) = as_(CARO, Method::POST, "/servers", Some(add("caroboth", ws))).await;
+            assert_eq!(status, 403, "{ws:?}: {body}");
+        }
+        assert!(registry.entries().iter().all(|e| e.name != "caroboth"));
+
+        // A server granted beyond lab is not there for her, even when lab sees it too.
+        let both = as_(APPROVER, Method::POST, "/servers", Some(add("deflab", &["default", "lab"]))).await;
+        assert_eq!(both.0, 200, "{}", both.1);
+        let (_, listed) = as_(CARO, Method::GET, "/servers", None).await;
+        assert_eq!(names(&listed), ["carolab"]);
+        for (method, path, body) in [
+            (Method::GET, "/servers/deflab", None),
+            (Method::DELETE, "/servers/deflab", None),
+            (Method::POST, "/servers/deflab/review", Some(json!({"risk": {}}))),
+            (Method::PUT, "/servers/deflab/access", Some(json!({"personal": false, "workspaces": ["lab"]}))),
+            (Method::PUT, "/servers/deflab/tags", Some(json!({"tags": ["x"]}))),
+            (Method::DELETE, "/servers/deflab/tags", None),
+            (Method::PUT, "/servers/deflab/network", Some(json!({"network": "none"}))),
+        ] {
+            let (status, body) = as_(CARO, method, path, body).await;
+            assert_eq!(status, 404, "{path}: {body}");
+        }
+        let mut replace = add("deflab", &["lab"]);
+        replace["replace"] = json!(true);
+        assert_eq!(as_(CARO, Method::POST, "/servers", Some(replace)).await.0, 409);
+        let deflab = registry.entries().into_iter().find(|e| e.name == "deflab").unwrap();
+        assert_eq!(deflab.workspaces, ["default", "lab"], "untouched");
+        assert!(deflab.server_tags().is_empty());
+        // Nor does her own server leave lab.
+        let wider = json!({"personal": false, "workspaces": ["lab", "default"]});
+        assert_eq!(as_(CARO, Method::PUT, "/servers/carolab/access", Some(wider)).await.0, 403);
+
+        // Secrets: her server's, never deflab's, nor one no server reads.
+        let (_, listed) = as_(CARO, Method::GET, "/secrets", None).await;
+        let listed = names(&listed["secrets"]);
+        assert!(listed.contains(&"CAROLAB_TOKEN".into()) && !listed.contains(&"DEFLAB_TOKEN".into()), "{listed:?}");
+        for (method, path, refused) in [
+            (Method::PUT, "/secrets/DEFLAB_TOKEN?server=deflab", 404),
+            (Method::DELETE, "/secrets/DEFLAB_TOKEN?server=deflab", 404),
+            (Method::PUT, "/secrets/DEFLAB_TOKEN", 403),
+            (Method::PUT, "/secrets/WM_NOBODY_READS", 403),
+        ] {
+            let (status, body) = as_(CARO, method, path, Some(json!({"value": "caro"}))).await;
+            assert_eq!(status, refused, "{path}: {body}");
+        }
+        assert_eq!(secrets.get("deflab/DEFLAB_TOKEN").unwrap().as_deref(), Some("wm-key"));
+        let set =
+            as_(CARO, Method::PUT, "/secrets/CAROLAB_TOKEN?server=carolab", Some(json!({"value": "wm-key"}))).await;
+        assert_eq!(set.0, 200, "{}", set.1);
+
+        // Tags and flows of lab; never default's, nor what is global.
+        assert_eq!(as_(CARO, Method::GET, "/tags?workspace=lab", None).await.0, 200);
+        let tag = json!({"tools": ["carolab.*"]});
+        assert_eq!(as_(CARO, Method::PUT, "/tags/mine?workspace=lab", Some(tag.clone())).await.0, 200);
+        for (method, path, body) in [
+            (Method::GET, "/tags?workspace=default", None),
+            (Method::PUT, "/tags/mine?workspace=default", Some(tag)),
+            (Method::GET, "/flows?workspace=default", None),
+            (Method::GET, "/scripts?workspace=default", None),
+            (Method::GET, "/network", None),
+            (Method::GET, "/clients?workspace=lab", None),
+            (Method::GET, "/org", None),
+        ] {
+            let (status, body) = as_(CARO, method, path, body).await;
+            assert_eq!(status, 403, "{path}: {body}");
+        }
+        // Lab's pipelines, events and leases are hers to run and decide; default's are not.
+        for (method, path, status) in [
+            (Method::GET, "/leases?workspace=lab", 200),
+            (Method::POST, "/leases/nope/approve?workspace=lab", 409),
+            (Method::POST, "/leases/nope/revoke?workspace=lab", 404),
+            // Past the access check: this test server runs no pipelines and keeps no events.
+            (Method::GET, "/pipelines?workspace=lab", 404),
+            (Method::GET, "/events?workspace=lab", 404),
+            (Method::GET, "/leases?workspace=default", 403),
+            (Method::POST, "/leases/nope/approve?workspace=default", 403),
+            (Method::POST, "/leases/nope/revoke?workspace=default", 403),
+            (Method::GET, "/pipelines?workspace=default", 403),
+            (Method::POST, "/pipelines/x/run?workspace=default", 403),
+            (Method::GET, "/events?workspace=default", 403),
+        ] {
+            let (got, body) = as_(CARO, method, path, None).await;
+            assert_eq!(got, status, "{path}: {body}");
+        }
+        assert_eq!(as_(CARO, Method::DELETE, "/servers/carolab", None).await.0, 200);
+
+        // A full manager still sees and manages everything; a plain member only signs in.
+        let (_, all) = as_(APPROVER, Method::GET, "/servers", None).await;
+        assert_eq!(names(&all), ["deflab"]);
+        let (_, me) = as_(APPROVER, Method::GET, "/me", None).await;
+        assert_eq!((&me["manages"], &me["approver"]), (&json!(["default", "lab"]), &json!(true)), "{me}");
+        assert_eq!(as_(APPROVER, Method::GET, "/tags?workspace=lab", None).await.0, 200);
+        let (_, me) = as_(MEMBER, Method::GET, "/me", None).await;
+        assert_eq!(me["manages"], json!([]), "{me}");
+        for (method, path) in
+            [(Method::GET, "/servers"), (Method::GET, "/secrets"), (Method::GET, "/tags?workspace=default")]
+        {
+            assert_eq!(as_(MEMBER, method, path, None).await.0, 403, "{path}");
+        }
+        let (status, _) = as_(MEMBER, Method::POST, "/servers", Some(add("memberadd", &["default"]))).await;
+        assert_eq!(status, 403);
+    }
+
+    /// Two servers read the same variable, one shared in default and one personal and offered:
+    /// each keeps its own value. An approver of another workspace enables the offered one there,
+    /// calls it with their own key, and gets no say over it nor sight of who else uses it.
+    #[tokio::test]
+    async fn offered_servers_and_values_of_their_own() {
+        let token = |name: &str| {
+            format!(
+                "  - {{ name: {name}, hash: \"sha256:{}\", scopes: [] }}\n",
+                hex::encode(crate::auth::hash_token(name))
+            )
+        };
+        let yaml = format!(
+            "tokens:\n{}{}workspaces:\n  caro:\n    members:\n      - {{ token: caro, role: approver }}\n  dan:\n    members:\n      - {{ token: dan, role: approver }}\n",
+            token("caro"),
+            token("dan"),
+        );
+        let auth =
+            Arc::new(Auth::from_config(serde_norway::from_str(&yaml).unwrap(), None, Some(APPROVER.into())).unwrap());
+        let secrets = shared_secrets();
+        let registry = stored_registry();
+        let base = serve(api(Arc::new(Admin::new(registry.clone(), secrets.clone(), auth)))).await;
+        let as_ = |token: &'static str, method: reqwest::Method, path: &str, body: Option<Value>| {
+            let mut req = reqwest::Client::new().request(method, format!("{base}/admin/api{path}")).bearer_auth(token);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            async move {
+                let res = req.send().await.unwrap();
+                (res.status().as_u16(), res.json::<Value>().await.unwrap_or_default())
+            }
+        };
+        use reqwest::Method;
+        let (admin_api, caro_api) = (notes_api("admin-key").await, notes_api("caro-key").await);
+        let manifest = |name: &str, personal: bool, ws: &[&str], api: &str| {
+            json!({
+                "name": name, "credentials": if personal { "personal" } else { "shared" }, "workspaces": ws,
+                "upstream": {"openapi": {"spec": format!("{api}/openapi.json"), "base_url": api}, "token_env": "RUSTFS_KEY"},
+            })
+        };
+        for m in [
+            manifest("rustfs", false, &["default"], &admin_api),
+            manifest("rustfs-p", true, &["default", "dan"], &caro_api),
+        ] {
+            registry.save(crate::registry::Stored { manifest: m, ..Default::default() }).await.unwrap();
+        }
+        let get = |name: &str| registry.entries().into_iter().find(|e| e.name == name).unwrap();
+
+        // Only a personal server is offered.
+        let offer = || Some(json!({"offered": true}));
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/rustfs/offered", offer()).await.0, 400);
+        assert_eq!(
+            as_("caro", Method::PUT, "/servers/rustfs-p/offered", offer()).await.0,
+            403,
+            "a full manager's call"
+        );
+        let (status, body) = as_(APPROVER, Method::PUT, "/servers/rustfs-p/offered", offer()).await;
+        assert_eq!((status, &body["offered"]), (200, &json!(true)), "{body}");
+        let shared = json!({"personal": false, "workspaces": ["default"]});
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/rustfs-p/access", Some(shared)).await.0, 400, "stays personal");
+
+        // The same variable, two values: the shared server's and Caro's own.
+        let set = |who: &'static str, server: &str, value: &str| {
+            as_(who, Method::PUT, &format!("/secrets/RUSTFS_KEY?server={server}"), Some(json!({"value": value})))
+        };
+        assert_eq!(set(APPROVER, "rustfs", "admin-key").await.0, 200);
+        assert_eq!(set("caro", "rustfs-p", "caro-key").await.0, 404, "not enabled in her workspace yet");
+
+        // Caro sees the catalog of her workspace only: no shared server, no other workspaces.
+        let (_, cat) = as_("caro", Method::GET, "/catalog?workspace=caro", None).await;
+        let names: Vec<&str> = cat["servers"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["rustfs-p"], "{cat}");
+        assert_eq!(cat["servers"][0]["enabled"], false);
+        assert!(!cat.to_string().contains("dan") && !cat.to_string().contains("default"), "{cat}");
+        assert_eq!(as_("caro", Method::GET, "/catalog?workspace=dan", None).await.0, 403);
+        let enable = |name: &str, ws: &str, on: bool| {
+            as_("caro", Method::PUT, &format!("/catalog/{name}?workspace={ws}"), Some(json!({"enabled": on})))
+        };
+        assert_eq!(enable("rustfs", "caro", true).await.0, 404, "not offered");
+        assert_eq!(enable("rustfs-p", "dan", true).await.0, 403, "not her workspace");
+        assert_eq!(enable("rustfs-p", "caro", true).await.0, 200);
+        assert_eq!(get("rustfs-p").workspaces, ["default", "dan", "caro"]);
+
+        // Her own key: it connects with hers; nobody else's, and no shared value, reaches it.
+        let (status, saved) = set("caro", "rustfs-p", "caro-key").await;
+        assert_eq!((status, &saved["personal"]), (200, &json!(true)), "{saved}");
+        assert_eq!(get("rustfs-p").discover(Some("token:caro")).await.unwrap().len(), 2);
+        assert!(get("rustfs-p").discover(Some("token:dan")).await.is_err(), "dan has no key of his own");
+        assert_eq!(get("rustfs-p").missing_secrets(Some("token:approver")), ["RUSTFS_KEY"]);
+        assert_eq!(get("rustfs").discover(None).await.unwrap().len(), 2, "the shared one keeps its own");
+        assert_eq!(secrets.get("rustfs/RUSTFS_KEY").unwrap().as_deref(), Some("admin-key"));
+        assert_eq!(secrets.get_for(Some("token:caro"), "rustfs-p/RUSTFS_KEY").unwrap().as_deref(), Some("caro-key"));
+        assert_eq!(secrets.get("RUSTFS_KEY").unwrap(), None, "no value under the plain name");
+
+        // Enabling gives her no say over it, nor sight of its other workspaces.
+        let (_, listed) = as_("caro", Method::GET, "/servers", None).await;
+        assert!(listed.as_array().unwrap().is_empty(), "{listed}");
+        for (method, path, body) in [
+            (Method::GET, "/servers/rustfs-p", None),
+            (Method::DELETE, "/servers/rustfs-p", None),
+            (Method::POST, "/servers/rustfs-p/review", Some(json!({"risk": {}}))),
+            (Method::PUT, "/servers/rustfs-p/access", Some(json!({"personal": true, "workspaces": ["caro"]}))),
+            (Method::PUT, "/servers/rustfs-p/tags", Some(json!({"tags": ["x"]}))),
+        ] {
+            let (status, body) = as_("caro", method, path, body).await;
+            assert_eq!(status, 404, "{path}: {body}");
+        }
+        let (_, me) = as_("caro", Method::GET, "/me", None).await;
+        assert_eq!(me["personal"][0]["workspaces"], json!(["caro"]), "{me}");
+        assert!(!me.to_string().contains("dan"), "{me}");
+
+        // Disabled, only her workspace goes.
+        assert_eq!(enable("rustfs-p", "caro", false).await.0, 200);
+        assert_eq!(get("rustfs-p").workspaces, ["default", "dan"]);
+        assert_eq!(as_("caro", Method::GET, "/me", None).await.1["personal"], json!([]));
+    }
+
+    /// A value has a level and stays there: two servers read the same variable, each its own;
+    /// a workspace's value reaches only the shared servers of that workspace; a global one never
+    /// a personal server; workspaces that disagree are refused, not picked from.
+    #[tokio::test]
+    async fn values_have_a_level_and_stay_there() {
+        let token = |name: &str| {
+            format!(
+                "  - {{ name: {name}, hash: \"sha256:{}\", scopes: [] }}\n",
+                hex::encode(crate::auth::hash_token(name))
+            )
+        };
+        let yaml = format!(
+            "tokens:\n{}{}workspaces:\n  caro:\n    members:\n      - {{ token: caro, role: approver }}\n  lab:\n    members:\n      - {{ token: dan, role: approver }}\n",
+            token("caro"),
+            token("dan"),
+        );
+        let auth =
+            Arc::new(Auth::from_config(serde_norway::from_str(&yaml).unwrap(), None, Some(APPROVER.into())).unwrap());
+        let secrets = shared_secrets();
+        let registry = stored_registry();
+        let base = serve(api(Arc::new(Admin::new(registry.clone(), secrets.clone(), auth)))).await;
+        let as_ = |token: &'static str, method: reqwest::Method, path: &str, body: Option<Value>| {
+            let mut req = reqwest::Client::new().request(method, format!("{base}/admin/api{path}")).bearer_auth(token);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            async move {
+                let res = req.send().await.unwrap();
+                (res.status().as_u16(), res.json::<Value>().await.unwrap_or_default())
+            }
+        };
+        use reqwest::Method;
+        let api_url = notes_api("lv-key").await;
+        let upstream = json!({"openapi": {"spec": format!("{api_url}/openapi.json"), "base_url": api_url}});
+        let add = |name: &str, personal: bool, ws: &[&str], env: Value| json!({"name": name, "upstream": upstream, "personal": personal, "workspaces": ws, "token": "lv-key", "env": env});
+        let entry = |server: &str| registry.entries().into_iter().find(|e| e.name == server).unwrap();
+        // What the server, as stored, reads.
+        let value = |server: &str, owner: Option<&str>, name: &str| {
+            let e = entry(server);
+            crate::secrets::value_for(&e.name, &e.workspaces, e.trusted, owner, name)
+        };
+        let put =
+            |who: &'static str, path: String, v: &str| as_(who, Method::PUT, path.as_str(), Some(json!({"value": v})));
+
+        // The user's case: the admin's shared copy and Caro's own read the same variables.
+        let shared = add("lv-rustfs", false, &["default"], json!({"LV_AWS_ACCESS_KEY_ID": "admin-aws"}));
+        assert_eq!(as_(APPROVER, Method::POST, "/servers", Some(shared)).await.0, 200);
+        let mine = add("lv-rustfs-caro", true, &["caro"], json!({"LV_AWS_ACCESS_KEY_ID": "caro-aws"}));
+        let (status, body) = as_("caro", Method::POST, "/servers", Some(mine)).await;
+        assert_eq!(status, 200, "no clash: {body}");
+        let key = "LV_AWS_ACCESS_KEY_ID";
+        assert_eq!(value("lv-rustfs", None, key).unwrap().as_deref(), Some("admin-aws"));
+        assert_eq!(value("lv-rustfs-caro", Some("token:caro"), key).unwrap().as_deref(), Some("caro-aws"));
+        assert_eq!(value("lv-rustfs-caro", Some("token:approver"), key).unwrap(), None);
+        let (_, listed) = as_("caro", Method::GET, "/secrets", None).await;
+        let rows: Vec<(String, String, Value)> = listed["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["name"] == "LV_AWS_ACCESS_KEY_ID")
+            .map(|s| (s["name"].as_str().unwrap().into(), s["level"].as_str().unwrap().into(), s["server"].clone()))
+            .collect();
+        assert_eq!(rows, [(key.to_string(), "server".to_string(), json!("lv-rustfs-caro"))], "{listed}");
+
+        // A workspace's value: its approver sets it, and only that workspace's shared servers read it.
+        for (name, ws) in [("lv-s3-lab", "lab"), ("lv-s3-def", "default"), ("lv-s3-both", "both")] {
+            let ws: &[&str] = if ws == "both" { &["default", "lab"] } else { &[ws] };
+            assert_eq!(
+                as_(APPROVER, Method::POST, "/servers", Some(add(name, false, ws, json!({"LV_REGION": ""})))).await.0,
+                200
+            );
+        }
+        assert_eq!(put("dan", "/secrets/LV_REGION?workspace=lab".into(), "eu").await.0, 200);
+        assert_eq!(put("dan", "/secrets/LV_REGION?workspace=caro".into(), "x").await.0, 403);
+        assert_eq!(put("dan", "/secrets/LV_REGION?workspace=lab&server=lv-s3-lab".into(), "x").await.0, 400);
+        assert_eq!(value("lv-s3-lab", None, "LV_REGION").unwrap().as_deref(), Some("eu"));
+        assert_eq!(value("lv-s3-def", None, "LV_REGION").unwrap(), None, "not lab's");
+        assert_eq!(value("lv-rustfs-caro", Some("token:dan"), "LV_REGION").unwrap(), None, "never a personal one");
+        // A server's own wins over its workspace's.
+        assert_eq!(put(APPROVER, "/secrets/LV_REGION?server=lv-s3-lab".into(), "us").await.0, 200);
+        assert_eq!(value("lv-s3-lab", None, "LV_REGION").unwrap().as_deref(), Some("us"));
+        assert_eq!(as_(APPROVER, Method::DELETE, "/secrets/LV_REGION?server=lv-s3-lab", None).await.0, 200);
+        assert_eq!(value("lv-s3-lab", None, "LV_REGION").unwrap().as_deref(), Some("eu"));
+
+        // A server granted several workspaces reads none of their values: a workspace's value
+        // is for the servers that workspace alone has.
+        assert_eq!(put(APPROVER, "/secrets/LV_REGION?workspace=default".into(), "sa").await.0, 200);
+        assert_eq!(value("lv-s3-both", None, "LV_REGION").unwrap(), None);
+        assert_eq!(value("lv-s3-def", None, "LV_REGION").unwrap().as_deref(), Some("sa"));
+        assert_eq!(entry("lv-s3-both").discover(None).await.unwrap().len(), 2, "no conflict to refuse");
+
+        // Global: full managers only; any shared server without its own or a workspace's, never a personal one.
+        assert_eq!(put("dan", "/secrets/LV_GLOBAL".into(), "g").await.0, 403);
+        assert_eq!(put(APPROVER, "/secrets/LV_GLOBAL".into(), "g").await.0, 200);
+        assert_eq!(value("lv-s3-def", None, "LV_GLOBAL").unwrap().as_deref(), Some("g"));
+        assert_eq!(value("lv-rustfs-caro", Some("token:caro"), "LV_GLOBAL").unwrap(), None);
+        let (_, listed) = as_("dan", Method::GET, "/secrets", None).await;
+        let seen: Vec<(&str, &str, &Value)> = listed["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| ["LV_REGION", "LV_GLOBAL", "LV_AWS_ACCESS_KEY_ID"].contains(&s["name"].as_str().unwrap()))
+            .map(|s| (s["name"].as_str().unwrap(), s["level"].as_str().unwrap(), &s["workspace"]))
+            .collect();
+        assert_eq!(seen, [("LV_REGION", "workspace", &json!("lab"))], "lab's only: {listed}");
+
+        // A shared server a workspace approver set up runs what they chose: it reads its own and
+        // its workspace's values, never a global one nor the Composer's environment.
+        let theirs = add("lv-dan", false, &["lab"], json!({"LV_GLOBAL": "", "PATH": "", "LV_REGION": ""}));
+        assert_eq!(as_("dan", Method::POST, "/servers", Some(theirs)).await.0, 200);
+        assert!(!entry("lv-dan").trusted && entry("lv-s3-def").trusted);
+        assert_eq!(value("lv-dan", None, "LV_GLOBAL").unwrap(), None);
+        assert_eq!(value("lv-dan", None, "PATH").unwrap(), None);
+        assert_eq!(value("lv-dan", None, "LV_REGION").unwrap().as_deref(), Some("eu"), "its workspace's");
+        assert_eq!(value("lv-s3-def", None, "PATH").unwrap(), std::env::var("PATH").ok(), "a trusted one still does");
+        // Who last set up its access decides: a full manager's change trusts it, an approver's does not.
+        let access = || Some(json!({"personal": false, "workspaces": ["lab"]}));
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-dan/access", access()).await.0, 200);
+        assert_eq!(value("lv-dan", None, "LV_GLOBAL").unwrap().as_deref(), Some("g"));
+        assert_eq!(as_("dan", Method::PUT, "/servers/lv-dan/access", access()).await.0, 200);
+        assert_eq!(value("lv-dan", None, "LV_GLOBAL").unwrap(), None);
+        let stored = registry.stored("lv-dan").unwrap().unwrap();
+        assert_eq!(stored.manifest["trusted"], false, "kept in the stored manifest");
+        // Egress a workspace approver chose untrusts it too; a full manager's leaves it as it is.
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-dan/access", access()).await.0, 200);
+        let net = || Some(json!({"network": "learn"}));
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-dan/network", net()).await.0, 200);
+        assert_eq!(value("lv-dan", None, "LV_GLOBAL").unwrap().as_deref(), Some("g"), "still trusted");
+        assert_eq!(as_("dan", Method::PUT, "/servers/lv-dan/network", net()).await.0, 200);
+        assert!(!entry("lv-dan").trusted);
+        assert_eq!(value("lv-dan", None, "LV_GLOBAL").unwrap(), None);
     }
 
     /// Metrics follow the role in the workspace: a member reads their own, the workspace's
@@ -2335,10 +3005,15 @@ mod tests {
 
         let (_, secrets) = call(Method::GET, format!("{base}/admin/api/secrets"), None).await;
         // The secret store is the whole process's: other tests' names are listed too.
-        let notes_token = secrets["secrets"].as_array().unwrap().iter().find(|s| s["name"] == "NOTES_TOKEN").unwrap();
+        let notes_token = secrets["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "NOTES_TOKEN" && s["server"] == "notes")
+            .unwrap();
         assert_eq!(
             notes_token,
-            &json!({"name": "NOTES_TOKEN", "updatedAt": notes_token["updatedAt"], "usedBy": ["notes"], "personal": false})
+            &json!({"name": "NOTES_TOKEN", "level": "server", "server": "notes", "workspace": null, "updatedAt": notes_token["updatedAt"], "personal": false})
         );
         assert!(!secrets.to_string().contains("k-123"));
 
@@ -2562,7 +3237,7 @@ mod tests {
         let (status, _) = call(Method::DELETE, format!("{base}/admin/api/servers/notes"), None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(admin.registry.stored("notes").unwrap().is_none() && admin.registry.entries().is_empty());
-        assert!(admin.secrets.get("NOTES_TOKEN").unwrap().is_none());
+        assert!(admin.secrets.get("notes/NOTES_TOKEN").unwrap().is_none());
 
         // --- OAuth: discovery, dynamic registration, PKCE, callback, refresh-token rotation.
         let state = Arc::new(Mutex::new(AuthServer::default()));
@@ -2636,7 +3311,8 @@ mod tests {
 
         let e = admin.registry.entries();
         assert_eq!((e.len(), e[0].snapshot().map(|t| t.len())), (1, Ok(2)));
-        let stored: Value = serde_json::from_str(&admin.secrets.get("OAUTH_NOTES_OAUTH").unwrap().unwrap()).unwrap();
+        let stored: Value =
+            serde_json::from_str(&admin.secrets.get("notes-oauth/OAUTH_NOTES_OAUTH").unwrap().unwrap()).unwrap();
         assert_eq!((stored["client_id"].as_str(), stored["refresh_token"].as_str()), (Some("c-dyn"), Some("r2")));
         let review = json!({"risk": {"listNotes": "read", "deleteNote": "write-hard"}});
         call(Method::POST, format!("{base}/admin/api/servers/notes-oauth/review"), Some(review)).await;

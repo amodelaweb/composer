@@ -67,8 +67,8 @@ pub struct TokenResponse {
     pub refresh_token: Option<String>,
 }
 
-/// The stored client and grant, if any: `owner`'s own for a personal server.
-pub fn load(spec: &OAuthSpec, owner: Option<&str>) -> anyhow::Result<Stored> {
+/// The stored client and grant of `server`, if any: `owner`'s own for a personal server.
+pub fn load(spec: &OAuthSpec, server: &str, owner: Option<&str>) -> anyhow::Result<Stored> {
     let raw = match (&spec.credentials, &spec.secret) {
         (Some(_), None) if owner.is_some() => bail!("a personal sign-in is kept in the secret store, not a file"),
         (Some(file), None) => {
@@ -76,19 +76,20 @@ pub fn load(spec: &OAuthSpec, owner: Option<&str>) -> anyhow::Result<Stored> {
             std::fs::read_to_string(&path)
                 .with_context(|| format!("no credentials at {}; run `composer login`", path.display()))?
         }
-        (None, Some(name)) => crate::secrets::lookup_for(owner, name)
+        (None, Some(name)) => crate::secrets::lookup_for(owner, &crate::secrets::scoped(server, name))
             .ok_or_else(|| SignInRequired(format!("no stored sign-in ({name})")))?,
         _ => bail!("oauth needs exactly one of credentials and secret"),
     };
     Ok(serde_json::from_str(&raw)?)
 }
 
-fn save(spec: &OAuthSpec, owner: Option<&str>, stored: &Stored) -> anyhow::Result<()> {
+fn save(spec: &OAuthSpec, server: &str, owner: Option<&str>, stored: &Stored) -> anyhow::Result<()> {
     let body = serde_json::to_string(stored)?;
     match (&spec.credentials, &spec.secret) {
         (Some(_), _) if owner.is_some() => bail!("a personal sign-in is kept in the secret store, not a file"),
         (Some(file), _) => write_private(&expand(file), body.as_bytes())?,
-        (None, Some(name)) => crate::secrets::store_for(owner, name, &body).map_err(anyhow::Error::msg)?,
+        (None, Some(name)) => crate::secrets::store_for(owner, &crate::secrets::scoped(server, name), &body)
+            .map_err(anyhow::Error::msg)?,
         (None, None) => bail!("oauth needs credentials or secret"),
     }
     Ok(())
@@ -96,8 +97,8 @@ fn save(spec: &OAuthSpec, owner: Option<&str>, stored: &Stored) -> anyhow::Resul
 
 /// Fresh access token and its lifetime. A rotated refresh token is saved, since the old one
 /// stops working.
-pub async fn access_token(spec: &OAuthSpec, owner: Option<&str>) -> anyhow::Result<(String, Duration)> {
-    let mut stored = load(spec, owner)?;
+pub async fn access_token(spec: &OAuthSpec, server: &str, owner: Option<&str>) -> anyhow::Result<(String, Duration)> {
+    let mut stored = load(spec, server, owner)?;
     let mut form = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", stored.refresh_token.as_str()),
@@ -115,7 +116,7 @@ pub async fn access_token(spec: &OAuthSpec, owner: Option<&str>) -> anyhow::Resu
     };
     if let Some(rotated) = res.refresh_token.filter(|r| *r != stored.refresh_token) {
         stored.refresh_token = rotated;
-        save(spec, owner, &stored)?;
+        save(spec, server, owner, &stored)?;
     }
     Ok((res.access_token, Duration::from_secs(res.expires_in.unwrap_or(3600))))
 }
@@ -176,6 +177,8 @@ pub struct Login {
     pub verifier: String,
     /// Whose sign-in this is, for a server with personal credentials; None: shared.
     pub owner: Option<String>,
+    /// The server whose sign-in it keeps (empty for a person signing in to Composer itself).
+    pub server: String,
 }
 
 impl Login {
@@ -231,7 +234,7 @@ impl Login {
     pub async fn finish(self, code: &str) -> anyhow::Result<()> {
         let res = self.exchange(code).await?;
         let refresh_token = res.refresh_token.context("the server returned no refresh token")?;
-        let Login { spec, client_id, client_secret, redirect, owner, .. } = self;
+        let Login { spec, client_id, client_secret, redirect, owner, server, .. } = self;
         if owner.is_some() {
             // The client alone, kept for everyone, so others sign in with it too: no refresh
             // token, and a personal server never reads the shared slot for one.
@@ -241,9 +244,9 @@ impl Login {
                 client_secret: client_secret.clone(),
                 redirect: redirect.clone(),
             };
-            save(&spec, None, &client)?;
+            save(&spec, &server, None, &client)?;
         }
-        save(&spec, owner.as_deref(), &Stored { client_id, client_secret, refresh_token, redirect })
+        save(&spec, &server, owner.as_deref(), &Stored { client_id, client_secret, refresh_token, redirect })
     }
 }
 
@@ -472,6 +475,7 @@ mod tests {
             redirect: "https://composer.test/cb".into(),
             verifier: "v".repeat(43),
             owner: None,
+            server: String::new(),
         };
         let google = login("https://accounts.google.com/o/oauth2/v2/auth").authorize_url("st").unwrap();
         assert!(google.query().unwrap().contains("access_type=offline&prompt=consent"), "{google}");
@@ -501,12 +505,15 @@ mod tests {
         std::fs::write(dir.join("bad.json"), r#"{"client_id":"c1","client_secret":"s1","refresh_token":"revoked"}"#)
             .unwrap();
 
-        assert_eq!(access_token(&spec("good.json"), None).await.unwrap(), ("a1".to_string(), Duration::from_secs(120)));
-        let err = access_token(&spec("bad.json"), None).await.unwrap_err();
+        assert_eq!(
+            access_token(&spec("good.json"), "t", None).await.unwrap(),
+            ("a1".to_string(), Duration::from_secs(120))
+        );
+        let err = access_token(&spec("bad.json"), "t", None).await.unwrap_err();
         assert!(err.downcast_ref::<super::SignInRequired>().is_some(), "a refused grant needs a person: {err}");
         let err = err.to_string();
         assert!(err.contains("400") && err.contains("invalid_grant"), "{err}");
-        let err = access_token(&spec("missing.json"), None).await.unwrap_err().to_string();
+        let err = access_token(&spec("missing.json"), "t", None).await.unwrap_err().to_string();
         assert!(err.contains("composer login"), "{err}");
         std::fs::remove_dir_all(dir).unwrap();
     }

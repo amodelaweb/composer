@@ -118,19 +118,21 @@
       <a class="nav" href="#/workspaces">Workspaces</a>
       <a class="nav" href="#/people">People<span class="count" id="count-people"></span></a>
     </div>
-    <div class="group" data-approver><div class="group-title">Activity</div>
-      <a class="nav" href="#/overview">Overview</a>
-      <a class="nav" href="#/executions">Executions</a>
+    <div class="group" data-manager><div class="group-title">Activity</div>
+      <a class="nav" href="#/overview" data-approver>Overview</a>
+      <a class="nav" href="#/executions" data-approver>Executions</a>
       <a class="nav" href="#/pipelines">Pipelines</a>
       <a class="nav" href="#/events">Events</a>
-      <a class="nav" href="#/clients">Clients</a>
+      <a class="nav" href="#/leases">Leases</a>
+      <a class="nav" href="#/clients" data-approver>Clients</a>
     </div>
-    <div class="group" data-approver><div class="group-title">Manage</div>
+    <div class="group" data-manager><div class="group-title">Manage</div>
       <a class="nav" href="#/servers">Servers<span class="count" id="count-servers"></span></a>
+      <a class="nav" href="#/catalog">Catalog</a>
       <a class="nav" href="#/scripts">Scripts<span class="count" id="count-scripts"></span></a>
       <a class="nav" href="#/tags">Tags</a>
       <a class="nav" href="#/flows">Flows</a>
-      <a class="nav" href="#/network">Network</a>
+      <a class="nav" href="#/network" data-approver>Network</a>
       <a class="nav" href="#/secrets">Secrets<span class="count" id="count-secrets"></span></a>
     </div>
     <div class="side-foot"><div class="name" id="who"></div><div class="name"><span class="dot"></span>Plugins jailed</div><button id="logout" hidden>Sign out</button></div>
@@ -183,6 +185,11 @@
     </div>
 
     <!-- Clients -->
+    <div class="page" data-view="leases" hidden>
+      <div class="head"><div><h1>Leases</h1><p class="lead">The autonomy agents asked for at the start of a task in this workspace. Allow one for its minutes, or end it.</p></div></div>
+      <section class="box scroll"><table><thead><tr><th>Purpose</th><th>Covers</th><th>Status</th><th></th></tr></thead><tbody id="ls-leases"></tbody></table></section>
+      <div class="err" id="ls-err"></div>
+    </div>
     <div class="page" data-view="clients" hidden>
       <div class="head"><div><h1>Clients</h1><p class="lead">Who called in the last 7 days, the autonomy agents asked for, and the apps registered to sign in. Revoking an app ends its tokens.</p></div></div>
       <section class="box scroll"><h2>Task leases</h2><table><thead><tr><th>Purpose</th><th>Covers</th><th>Status</th><th></th></tr></thead><tbody id="cl-leases"></tbody></table></section>
@@ -254,6 +261,11 @@
     </div>
 
     <!-- Flows -->
+    <div class="page" data-view="catalog" hidden>
+      <div class="head"><div><h1>Catalog</h1><p class="lead">Servers an admin vetted for every workspace. Enable one here and each member signs in to it with their own account, under My sign-ins.</p></div></div>
+      <section class="box scroll"><table><thead><tr><th>Server</th><th>Tools</th><th>In this workspace</th><th></th></tr></thead><tbody id="catalog"></tbody></table></section>
+      <div class="err" id="cat-err"></div>
+    </div>
     <div class="page" data-view="flows" hidden>
       <div class="head"><div><h1>Flows</h1><p class="lead">A snippet that has read from one server may write to another only along a flow allowed here. Calls within one server need none.</p></div></div>
       <section class="box scroll"><table><thead><tr><th>From</th><th>To</th><th>Allowed by</th><th></th></tr></thead><tbody id="flows"></tbody></table></section>
@@ -298,9 +310,11 @@
 
     <div class="page" data-view="secrets" hidden>
       <div class="head"><div><h1>Secrets</h1><p class="lead" id="store-note"></p></div></div>
-      <section class="box scroll"><table><thead><tr><th>Name</th><th>Used by</th><th>Set</th><th></th></tr></thead><tbody id="secrets"></tbody></table></section>
+      <section class="box scroll"><table><thead><tr><th>Name</th><th>Level</th><th>Set</th><th></th></tr></thead><tbody id="secrets"></tbody></table></section>
       <section class="panel"><div class="row" style="align-items:flex-end">
         <label class="field" style="flex:1 1 220px">Name<input id="sec-name" placeholder="NAME"></label>
+        <label class="field" style="flex:1 1 160px">Server<input id="sec-server" placeholder="its own value"></label>
+        <label class="field" style="flex:1 1 160px">or workspace<input id="sec-ws" placeholder="for servers only it has"></label>
         <label class="field" style="flex:2 1 320px">Value<input id="sec-value" type="password" autocomplete="off" placeholder="value"></label>
         <button class="primary" id="sec-save">Save</button></div>
         <div class="err" id="sec-err"></div></section>
@@ -320,7 +334,8 @@ const h = (tag, attrs = {}, ...kids) => {
   return el;
 };
 let token = sessionStorage.getItem("composer-token") || "";
-// Who is signed in (`/me`): an approver manages everything, a member only their own sign-ins.
+// Who is signed in (`/me`): an approver manages everything, an approver of some workspaces
+// (`manages`) their servers, a member only their own sign-ins.
 let me = null;
 let detected = null;
 const state = { servers: [], scripts: [], custom: [], openServer: null, openScript: null, openRun: null, tag: "all", kind: "all" };
@@ -357,7 +372,7 @@ function accessPicker(current) {
   const group = "access-" + Math.random().toString(36).slice(2);
   const radio = (personal, label, hint) => h("label", { class: "muted", title: hint },
     h("input", { type: "radio", name: group, value: String(personal), style: "min-height:0", checked: current && current.personal === personal }), " " + label);
-  const names = (me && me.workspaces) || [];
+  const names = (me && me.manages) || [];
   const chosen = current ? current.workspaces : [decodeURIComponent(ws())];
   const boxes = names.map((w) => h("label", { class: "muted" }, h("input", { type: "checkbox", value: w, style: "min-height:0", checked: chosen.includes(w) }), " " + w));
   const el = h("div", { style: "display:flex;flex-direction:column;gap:6px" },
@@ -376,16 +391,19 @@ function accessPicker(current) {
 let addAccess = null;
 
 // ---- routing --------------------------------------------------------------------------
-const views = { overview: loadOverview, executions: loadExecutions, pipelines: loadPipelines, events: loadEvents, clients: loadClients,
-  servers: loadServers, scripts: loadScripts, tags: loadTags, flows: loadFlows, network: loadNetwork, secrets: loadSecrets, mine: loadMine,
+const views = { overview: loadOverview, executions: loadExecutions, pipelines: loadPipelines, events: loadEvents, leases: loadLeases, clients: loadClients,
+  servers: loadServers, catalog: loadCatalog, scripts: loadScripts, tags: loadTags, flows: loadFlows, network: loadNetwork, secrets: loadSecrets, mine: loadMine,
   workspaces: loadWorkspaces, people: loadPeople };
 const orgViews = ["workspaces", "people"];
 // Any member reads metrics; the server decides whose (`scope`) they may see.
 const memberViews = ["mine", "overview", "executions"];
+// What an approver of some workspaces manages there; the server keeps them to those.
+const managerViews = ["servers", "catalog", "scripts", "tags", "flows", "secrets", "pipelines", "events", "leases"];
+const manager = () => !!(me && me.manages.length);
 function route() {
-  const home = me && me.approver ? "servers" : "mine";
+  const home = manager() ? "servers" : "mine";
   const name = (location.hash.match(/^#\/(\w+)/) || [])[1] || home;
-  const allowed = memberViews.includes(name) || (orgViews.includes(name) ? me.admin : me.approver);
+  const allowed = memberViews.includes(name) || (orgViews.includes(name) ? me.admin : managerViews.includes(name) ? manager() : me.approver);
   const view = views[name] && allowed ? name : home;
   for (const el of document.querySelectorAll("[data-view]")) el.hidden = el.dataset.view !== view;
   for (const a of document.querySelectorAll(".nav")) if (a.getAttribute("href") === "#/" + view) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
@@ -406,13 +424,15 @@ let preloaded = null;
 const fetchServers = async () => { const s = preloaded || await api("GET", "/servers"); preloaded = null; return s; };
 async function show() {
   me = await api("GET", "/me");
-  if (me.approver) preloaded = await api("GET", "/servers");
+  if (manager()) preloaded = await api("GET", "/servers");
   for (const el of document.querySelectorAll("[data-approver]")) el.hidden = !me.approver;
+  for (const el of document.querySelectorAll("[data-manager]")) el.hidden = !manager();
   for (const el of document.querySelectorAll("[data-admin]")) el.hidden = !me.admin;
   for (const el of document.querySelectorAll("[data-member]")) el.hidden = me.approver;
-  $("scope").value = me.approver ? "workspace" : "mine";
-  // Start in a workspace the caller holds a role in, not one that would refuse them.
-  if (me.workspaces.length && !me.workspaces.includes($("ws").value.trim())) $("ws").value = me.workspaces[0];
+  $("scope").value = manager() ? "workspace" : "mine";
+  // Start in a workspace the caller manages, else one they hold a role in, not one that would refuse them.
+  const start = manager() ? me.manages : me.workspaces;
+  if (start.length && !start.includes($("ws").value.trim())) $("ws").value = start[0];
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
   $("who").replaceChildren(avatar(me), h("span", {}, me.name));
@@ -427,14 +447,14 @@ async function show() {
 function followLink() {
   const q = new URLSearchParams(location.search);
   history.replaceState(null, "", location.pathname + location.hash);
-  if (q.get("add") && me.approver) { location.hash = "#/servers"; $("add-panel").hidden = false; $("input").value = q.get("add"); setTimeout(() => $("detect").click()); }
+  if (q.get("add") && manager()) { location.hash = "#/servers"; $("add-panel").hidden = false; $("input").value = q.get("add"); setTimeout(() => $("detect").click()); }
   const again = q.get("signin");
   if (again) {
     // A button, not an automatic popup: browsers block tabs a click did not open.
     banner(`${again} needs you to sign in again.`, "Sign in to " + again, () => { $("banner").hidden = true; signInAgain(again); });
   }
   if (q.get("server")) { state.openServer = q.get("server"); location.hash = "#/servers"; }
-  if (q.get("lease")) location.hash = "#/clients";
+  if (q.get("lease")) location.hash = me.approver ? "#/clients" : "#/leases";
 }
 function banner(text, button, onclick) {
   $("banner").hidden = false; $("banner-text").textContent = text;
@@ -523,27 +543,35 @@ async function loadClients() {
   const active = Object.entries(c.active || {}).sort((a, b) => b[1].count - a[1].count);
   $("cl-active").replaceChildren(...(active.length ? active.map(([n, a]) => h("tr", {}, h("td", { class: "name" }, h("span", { class: "dot" }), n),
     h("td", {}, String(a.count)), h("td", {}, Math.round(a.okRate * 100) + "%"), h("td", {}, ms(a.p50Ms)))) : [empty(4, "No runs in the last 7 days.")]));
-  const now = Date.now();
-  $("cl-leases").replaceChildren(...((c.leases || []).length ? c.leases.map((l) => {
-    const live = l.status === "active" && l.expires > now;
-    const status = l.status === "pending" ? "waiting for you" : live ? `active, ${Math.ceil((l.expires - now) / 60000)} min left` : l.status === "revoked" ? "revoked" : "ended";
-    const covers = l.scope.length ? l.scope.map((a) => a.server + ": " + ([...a.tools, ...(a.risk ? ["any " + a.risk] : [])].join(", ") || "every write")).join("; ") : "every write on every server";
-    const act = (verb, label, cls) => {
-      const b = h("button", { class: cls || "" }, label);
-      b.onclick = () => busy(b, $("cl-err"), async () => { await api("POST", `/leases/${encodeURIComponent(l.id)}/${verb}?workspace=${ws()}`); await loadClients(); });
-      return b;
-    };
-    const button = l.status === "pending" ? act("approve", `Allow for ${l.minutes} min`, "primary") : live ? act("revoke", "Revoke", "danger") : "";
-    return h("tr", { id: "lease-" + l.id }, h("td", {}, h("div", { class: "name" }, l.purpose), h("div", { class: "muted" }, `${l.client}, asked ${ago(l.at)}`)),
-      h("td", { style: "font-size:13px" }, covers), h("td", {}, h("span", { class: "tag " + (live ? "" : l.status === "pending" ? "rosa" : "gray") }, status)),
-      h("td", { style: "text-align:right" }, button));
-  }) : [empty(4, "No leases. Agents ask for one at the start of a long task (autonomy.request).")]));
+  $("cl-leases").replaceChildren(...leaseRows(c.leases || [], $("cl-err"), loadClients));
   $("cl-apps").replaceChildren(...(c.registered.length ? c.registered.map((r) => {
     const revoke = h("button", { class: "danger" }, "Revoke");
     revoke.onclick = () => { if (confirm(`Revoke ${r.name}? Its tokens stop working and it must register again.`)) busy(revoke, $("cl-err"), async () => { await api("DELETE", "/clients/" + encodeURIComponent(r.id)); await loadClients(); }); };
     return h("tr", {}, h("td", {}, h("div", { class: "name" }, r.name), h("div", { class: "muted" }, r.id)),
       h("td", { class: "muted" }, (r.redirectUris || []).join(", ")), h("td", {}, ago(r.registeredAt)), h("td", { style: "text-align:right" }, revoke));
   }) : [empty(4, "No apps registered.")]));
+}
+async function loadLeases() {
+  const { leases } = await api("GET", `/leases?workspace=${ws()}`);
+  $("ls-leases").replaceChildren(...leaseRows(leases, $("ls-err"), loadLeases));
+}
+// A workspace's task leases, with allow and revoke; `reload` redraws the view they are in.
+function leaseRows(leases, errEl, reload) {
+  const now = Date.now();
+  return leases.length ? leases.map((l) => {
+    const live = l.status === "active" && l.expires > now;
+    const status = l.status === "pending" ? "waiting for you" : live ? `active, ${Math.ceil((l.expires - now) / 60000)} min left` : l.status === "revoked" ? "revoked" : "ended";
+    const covers = l.scope.length ? l.scope.map((a) => a.server + ": " + ([...a.tools, ...(a.risk ? ["any " + a.risk] : [])].join(", ") || "every write")).join("; ") : "every write on every server";
+    const act = (verb, label, cls) => {
+      const b = h("button", { class: cls || "" }, label);
+      b.onclick = () => busy(b, errEl, async () => { await api("POST", `/leases/${encodeURIComponent(l.id)}/${verb}?workspace=${ws()}`); await reload(); });
+      return b;
+    };
+    const button = l.status === "pending" ? act("approve", `Allow for ${l.minutes} min`, "primary") : live ? act("revoke", "Revoke", "danger") : "";
+    return h("tr", { id: "lease-" + l.id }, h("td", {}, h("div", { class: "name" }, l.purpose), h("div", { class: "muted" }, `${l.client}, asked ${ago(l.at)}`)),
+      h("td", { style: "font-size:13px" }, covers), h("td", {}, h("span", { class: "tag " + (live ? "" : l.status === "pending" ? "rosa" : "gray") }, status)),
+      h("td", { style: "text-align:right" }, button));
+  }) : [empty(4, "No leases. Agents ask for one at the start of a long task (autonomy.request).")];
 }
 
 // ---- servers --------------------------------------------------------------------------
@@ -632,7 +660,21 @@ function serverDetail(s) {
     await loadServers();
   });
   if (reset) reset.onclick = () => busy(reset, err, async () => { detail[s.name] = await api("DELETE", `/servers/${encodeURIComponent(s.name)}/tags`); await loadServers(); });
-  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, accessBlock(s), networkBlock(s));
+  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, accessBlock(s), offerBlock(s), networkBlock(s));
+}
+// In the catalog: approvers of any workspace may enable it there. Only a personal server.
+function offerBlock(s) {
+  if (!me.approver) return "";
+  if (s.inGit) return h("div", { class: "card muted", style: "padding:12px 14px" }, `${s.offered ? "Offered" : "Not offered"} to everyone · kept in git: set offered: in its manifest`);
+  const err = h("div", { class: "err" });
+  const box = h("input", { type: "checkbox", style: "min-height:0", checked: s.offered, disabled: !s.personal });
+  box.onchange = () => busy(box, err, async () => {
+    detail[s.name] = await api("PUT", `/servers/${encodeURIComponent(s.name)}/offered`, { offered: box.checked });
+    await loadServers();
+  });
+  return h("div", { class: "card", style: "padding:12px 14px;display:flex;flex-direction:column;gap:8px" },
+    h("label", { class: "row" }, box, h("b", { style: "font-weight:500" }, "Offer to everyone"),
+      h("span", { class: "muted" }, s.personal ? "in every workspace's Catalog; each member signs in with their own account" : "only a personal server can be offered: a shared one would hand out its keys")), err);
 }
 // Who the server is for. Switching credentials deletes the values of the old kind.
 function accessBlock(s) {
@@ -648,7 +690,8 @@ function accessBlock(s) {
     await loadServers();
   });
   return h("div", { class: "card", style: "padding:12px 14px;display:flex;flex-direction:column;gap:8px" },
-    h("div", { class: "row" }, h("b", { style: "font-weight:500" }, "Access"), h("span", { class: "grow" }), save), pick.el, err);
+    h("div", { class: "row" }, h("b", { style: "font-weight:500" }, "Access"),
+      h("span", { class: "muted grow" }, s.trusted ? "" : "set up by a workspace approver: reads no global values nor Composer's environment"), save), pick.el, err);
 }
 // The value a server signs in with, pasted here when there is no browser sign-in (or to
 // replace one): saving it reconnects the server, and its login step runs with it.
@@ -662,7 +705,7 @@ function pasteBox(s) {
   go.onclick = () => busy(go, err, async () => {
     const filled = rows.filter(([, i]) => i.value);
     if (!filled.length) throw new Error("Paste a value first.");
-    for (const [n, i] of filled) await api("PUT", "/secrets/" + encodeURIComponent(n), { value: i.value });
+    for (const [n, i] of filled) await api("PUT", secretPath(n, { server: s.name }), { value: i.value });
     for (let k = 0; k < 45; k++) {
       await new Promise((r) => setTimeout(r, 2000));
       const d = await api("GET", "/servers/" + encodeURIComponent(s.name));
@@ -832,20 +875,41 @@ async function loadSecrets() {
   $("count-secrets").textContent = secrets.length;
   $("store-note").textContent = canStore ? "Keys and sessions servers use. Encrypted at rest and never shown again; replace one by saving a new value."
     : "This server has no COMPOSER_SECRET_KEY: keys can only come from its environment.";
+  // A value is one server's own (a person's own, on a personal server), a workspace's for its
+  // shared servers without one, or global: for any shared server with neither, and the host's keys.
+  const level = (s) => s.level === "workspace" ? "workspace " + s.workspace : s.level === "global" ? "global"
+    : s.server ? "server " + s.server + (s.personal ? " (yours)" : "") : "yours";
   $("secrets").replaceChildren(...(secrets.length ? secrets.map((s) => h("tr", {},
-    h("td", { class: "name" }, s.name), h("td", {}, s.usedBy.join(", ") || h("span", { class: "muted" }, "—")),
+    h("td", { class: "name" }, s.name), h("td", {}, level(s)),
     h("td", { class: "muted" }, new Date(s.updatedAt).toLocaleString()),
-    h("td", { style: "text-align:right;white-space:nowrap" }, h("button", { onclick: () => { $("sec-name").value = s.name; $("sec-value").focus(); } }, "Replace"), " ",
-      h("button", { class: "danger", onclick: () => deleteSecret(s.name) }, "Delete")))) : [empty(4, "No secrets stored.")]));
+    h("td", { style: "text-align:right;white-space:nowrap" }, h("button", { onclick: () => { $("sec-name").value = s.name; $("sec-server").value = s.server || ""; $("sec-ws").value = s.workspace || ""; $("sec-value").focus(); } }, "Replace"), " ",
+      h("button", { class: "danger", onclick: () => deleteSecret(s) }, "Delete")))) : [empty(4, "No secrets stored.")]));
 }
+// No server and no workspace: a global value (approvers of default only).
+const secretPath = (name, at = {}) => "/secrets/" + encodeURIComponent(name) + "?" + new URLSearchParams(Object.entries(at).filter(([, v]) => v)).toString();
 $("sec-save").onclick = () => busy($("sec-save"), $("sec-err"), async () => {
-  await api("PUT", "/secrets/" + encodeURIComponent($("sec-name").value.trim()), { value: $("sec-value").value });
-  $("sec-name").value = ""; $("sec-value").value = "";
+  await api("PUT", secretPath($("sec-name").value.trim(), { server: $("sec-server").value.trim(), workspace: $("sec-ws").value.trim() }), { value: $("sec-value").value });
+  $("sec-name").value = ""; $("sec-server").value = ""; $("sec-ws").value = ""; $("sec-value").value = "";
   await loadSecrets();
 });
-async function deleteSecret(name) {
-  if (!confirm(`Delete secret ${name}? Servers that use it stop connecting.`)) return;
-  try { await api("DELETE", "/secrets/" + encodeURIComponent(name)); await loadSecrets(); } catch (e) { $("sec-err").textContent = e.message; }
+async function deleteSecret(s) {
+  if (!confirm(`Delete secret ${s.name} (${s.level})? What reads it stops connecting unless another level has it.`)) return;
+  try { await api("DELETE", secretPath(s.name, { server: s.server, workspace: s.workspace })); await loadSecrets(); } catch (e) { $("sec-err").textContent = e.message; }
+}
+
+// ---- catalog --------------------------------------------------------------------------
+async function loadCatalog() {
+  const { servers } = await api("GET", "/catalog?workspace=" + ws());
+  const risks = (tools) => Object.entries(tools.reduce((m, t) => ({ ...m, [t.risk]: (m[t.risk] || 0) + 1 }), {})).map(([r, n]) => `${n} ${r}`);
+  $("catalog").replaceChildren(...(servers.length ? servers.map((s) => {
+    const toggle = h("button", { class: s.enabled ? "danger" : "primary" }, s.enabled ? "Disable" : "Enable");
+    toggle.onclick = () => busy(toggle, $("cat-err"), async () => {
+      await api("PUT", `/catalog/${encodeURIComponent(s.name)}?workspace=${ws()}`, { enabled: !s.enabled }); await loadCatalog();
+    });
+    return h("tr", {}, h("td", { class: "name", title: s.tools.map((t) => t.name).join(", ") }, s.name, h("span", { class: "muted" }, " · " + s.kind)),
+      h("td", {}, chips(risks(s.tools))), h("td", { class: s.enabled ? "" : "muted" }, s.enabled ? "enabled" : "off"),
+      h("td", { style: "text-align:right" }, toggle));
+  }) : [empty(4, "Nothing offered yet.")]));
 }
 
 // ---- organization ---------------------------------------------------------------------
@@ -910,7 +974,7 @@ async function loadMine() {
     const err = h("div", { class: "err" });
     const keys = s.secrets.map((name) => {
       const value = h("input", { type: "password", autocomplete: "off", placeholder: (s.missing || []).includes(name) ? "not set" : "set · enter to replace", "aria-label": name, style: "flex:1 1 260px" });
-      const save = h("button", { onclick: () => busy(save, err, async () => { await api("PUT", "/secrets/" + encodeURIComponent(name), { value: value.value }); value.value = ""; await loadMine(); }) }, "Save");
+      const save = h("button", { onclick: () => busy(save, err, async () => { await api("PUT", secretPath(name, { server: s.name }), { value: value.value }); value.value = ""; await loadMine(); }) }, "Save");
       return h("div", { class: "row" }, h("span", { class: "name", style: "min-width:200px" }, name), value, save);
     });
     return h("div", { class: "item", style: "padding:12px 16px" },
@@ -924,7 +988,7 @@ async function signInAgain(name) {
   // Opened now, while the click still counts, and pointed at the sign-in once it is known.
   const tab = window.open("about:blank", "_blank");
   try {
-    // A member reads their own servers from `/me`; only approvers open any server.
+    // A member reads their own servers from `/me`; only approvers open the servers they manage.
     const mine = me && me.personal.find((s) => s.name === name);
     const server = mine || await api("GET", `/servers/${encodeURIComponent(name)}`);
     if (server.signinAdapter) return await adapterSignIn(name, tab);
@@ -945,7 +1009,7 @@ async function adapterSignIn(name, tab) {
     if (s.state === "waiting") continue;
     banner(s.state === "done" ? `Signed in to ${name}: stored ${s.stored.join(", ")}.` : `Sign-in to ${name} failed: ${s.error}`, "Close", () => { $("banner").hidden = true; });
     if (tab && !tab.closed) tab.close();
-    return me.approver ? loadServers() : loadMine();
+    return manager() ? loadServers() : loadMine();
   }
 }
 
@@ -1034,7 +1098,7 @@ $("add").onclick = () => busy($("add"), $("add-err"), async () => {
 
 window.addEventListener("message", async (e) => {
   if (e.origin !== location.origin || e.data !== "composer-oauth") return;
-  if (!me.approver) return loadMine();
+  if (!manager()) return loadMine();
   $("add-err").textContent = "";
   $("found").hidden = true; $("add-panel").hidden = true;
   const name = $("name").value.trim();

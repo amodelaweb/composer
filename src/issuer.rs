@@ -348,6 +348,7 @@ async fn authorize(State(i): Iss, Query(q): Query<AuthorizeArgs>) -> Response {
             redirect: format!("{}/oauth/callback", i.base),
             verifier: random().map_err(anyhow::Error::msg)?,
             owner: None,
+            server: String::new(),
         };
         let state = random().map_err(anyhow::Error::msg)?;
         let url = login.authorize_url(&state)?.to_string();

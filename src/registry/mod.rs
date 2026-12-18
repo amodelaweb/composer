@@ -109,6 +109,12 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
         crate::tags::check(tags).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
     }
     let personal = m.credentials == Credentials::Personal;
+    if m.offered && !personal {
+        anyhow::bail!(
+            "plugin {}: only a server with personal credentials is offered: a shared one would hand out its keys",
+            m.name
+        );
+    }
     if personal {
         let up = &m.upstream;
         if up.oauth.as_ref().is_some_and(|o| o.secret.is_none()) {
@@ -127,6 +133,8 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
     let (provides, provides_calls) = load_provides(&m, &source)?;
     Ok(Entry {
         personal,
+        offered: m.offered,
+        trusted: m.trusted || matches!(source, Source::Git(_)),
         tags: m.tags,
         tool_tags: m.tool_tags,
         retag: RwLock::new(None),
@@ -193,6 +201,10 @@ pub const RESERVED: [&str; 9] = ["memory", "scripts", "ui", "console", "mail", "
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reconnect this long before an access token expires.
 const TOKEN_MARGIN: Duration = Duration::from_secs(60);
+fn trusted_by_default() -> bool {
+    true
+}
+
 /// The only parent variables a stdio upstream inherits besides the ones its manifest names.
 const BASE_ENV: [&str; 3] = ["PATH", "HOME", "TMPDIR"];
 
@@ -220,6 +232,16 @@ pub struct Manifest {
     /// `personal`, each person's own, which no one else's calls ever reach.
     #[serde(default)]
     pub credentials: Credentials,
+    /// In the catalog: approvers of any workspace may enable it there, each member then
+    /// signing in with their own credentials (so it must have personal ones).
+    #[serde(default)]
+    pub offered: bool,
+    /// Set up by a full manager (or kept in git): it may read global values and the Composer's
+    /// environment. False for one a workspace approver added or last changed: it runs what they
+    /// chose, so it reads its own and its workspace's values only. Absent: true (only full
+    /// managers added servers before workspace approvers could).
+    #[serde(default = "trusted_by_default")]
+    pub trusted: bool,
     /// How a human signs in when the service has no API login: a sign-in adapter and its
     /// settings, which only the adapter reads (see `signin.rs`).
     pub signin: Option<crate::signin::SigninSpec>,
@@ -403,6 +425,10 @@ pub struct Entry {
     pub name: String,
     /// Workspaces granted this connection.
     pub workspaces: Vec<String>,
+    /// In the catalog, for approvers of any workspace to enable there.
+    pub offered: bool,
+    /// May read global values and the Composer's environment (see `Manifest::trusted`).
+    pub trusted: bool,
     /// How a human signs in through an adapter, if the service has no API login.
     pub signin: Option<crate::signin::SigninSpec>,
     pub namespace: String,
@@ -622,11 +648,17 @@ impl Entry {
             .ok_or_else(|| format!("{} uses personal credentials: only a signed-in person can call it", self.name))
     }
 
+    /// The value this server reads for variable `name`: `owner`'s own, or for its shared
+    /// credentials its own, its workspace's, or if trusted the host's (`secrets::value_for`).
+    fn value(&self, owner: Option<&str>, name: &str) -> Option<String> {
+        crate::secrets::value_for(&self.name, &self.workspaces, self.trusted, owner, name).ok().flatten()
+    }
+
     /// Names this upstream needs that are set nowhere yet, for `who`'s calls.
     pub fn missing_secrets(&self, who: Option<&str>) -> Vec<String> {
         let owner = self.owner(who);
         self.secret_names()
-            .filter(|k| owner.as_ref().map_or(true, |o| crate::secrets::lookup_for(*o, k).is_none()))
+            .filter(|k| owner.as_ref().map_or(true, |o| self.value(*o, k).is_none()))
             .map(str::to_string)
             .collect()
     }
@@ -673,6 +705,8 @@ impl Entry {
         };
         Entry {
             workspaces: vec![crate::auth::DEFAULT_WORKSPACE.into()],
+            offered: false,
+            trusted: true,
             signin: None,
             namespace: namespace(name),
             name: name.into(),
@@ -713,7 +747,9 @@ impl Entry {
             return self.discover(None).await;
         }
         let first = self.secret_names().next().unwrap_or_default();
-        let signed_in = crate::secrets::owners_of(first).into_iter().find(|o| self.missing_secrets(Some(o)).is_empty());
+        let signed_in = crate::secrets::owners_of(&crate::secrets::scoped(&self.name, first))
+            .into_iter()
+            .find(|o| self.missing_secrets(Some(o)).is_empty());
         let owner = signed_in
             .with_context(|| format!("{} uses personal credentials: it connects once someone signs in", self.name))?;
         self.discover(Some(&owner)).await
@@ -747,7 +783,7 @@ impl Entry {
             .transpose()?;
         if let Some(h) = &home {
             std::fs::create_dir_all(h).with_context(|| format!("creating {}", h.display()))?;
-            crate::signin::write_files(h, &self.spec.files, |k| crate::secrets::lookup_for(owner, k))?;
+            crate::signin::write_files(h, &self.spec.files, |k| self.value(owner, k))?;
         }
         let folder = match &self.source {
             Source::Git(dir) => Some(dir.as_path()),
@@ -762,8 +798,12 @@ impl Entry {
             image.iter().flat_map(|i| i.env.iter().map(|(k, v)| (k.clone(), v.into()))).collect();
         let env = {
             let (names, base, owner) = (self.spec.env.clone(), BASE_ENV, owner.map(str::to_string));
+            let (server, workspaces, trusted) = (self.name.clone(), self.workspaces.clone(), self.trusted);
             Arc::new(move || {
-                let mut env = child_env(&base, &names, owner.as_deref());
+                let value = |k: &str| {
+                    crate::secrets::value_for(&server, &workspaces, trusted, owner.as_deref(), k).ok().flatten()
+                };
+                let mut env = child_env(&base, &names, value);
                 for (k, v) in &image_env {
                     env.retain(|(name, _)| name != k);
                     env.push((k.clone(), v.clone()));
@@ -776,7 +816,7 @@ impl Entry {
             }) as driver::ChildEnv
         };
         if let (Some(login), Some(h)) = (&self.spec.login, &login_home) {
-            run_login(&self.name, login, h, &net, &env, owner).await?;
+            run_login(&self.name, login, h, &net, &env, |k| self.value(owner, k)).await?;
         }
         let call_timeout = self.spec.timeout.map_or(CALL_TIMEOUT, Duration::from_secs);
         let setup = driver::Setup {
@@ -797,14 +837,14 @@ impl Entry {
     /// Bearer token for HTTP kinds, and when it expires.
     async fn token(&self, owner: Option<&str>) -> anyhow::Result<(Option<String>, Option<Instant>)> {
         if let Some(var) = &self.spec.token_env {
-            let token = crate::secrets::lookup_for(owner, var).with_context(|| match owner {
+            let token = self.value(owner, var).with_context(|| match owner {
                 Some(_) => format!("{} needs your own {var}: sign in to it first", self.name),
                 None => format!("secret {var} is not set"),
             })?;
             return Ok((Some(token), None));
         }
         if let Some(o) = &self.spec.oauth {
-            let result = oauth::access_token(o, owner).await;
+            let result = oauth::access_token(o, &self.name, owner).await;
             let refused = result.as_ref().err().is_some_and(|e| e.downcast_ref::<oauth::SignInRequired>().is_some());
             let mut held = self.refused.lock().expect("refused lock");
             if refused {
@@ -950,9 +990,6 @@ impl Registry {
         if self.entries().iter().any(|e| e.name == entry.name && e.source.in_git()) {
             bail!("{} is kept in git; change it there", entry.name);
         }
-        let reads = entry.reads();
-        self.secret_clash(&entry.name, entry.personal, &entry.workspaces, reads.iter().map(String::as_str))
-            .map_err(anyhow::Error::msg)?;
         let item = crate::memory::Item {
             ns: PLUGINS.into(),
             key: entry.name.clone(),
@@ -1052,12 +1089,12 @@ impl Registry {
         Ok(Self { homes, ..Self::from_entries(entries) })
     }
 
-    /// Reconnects every upstream that reads secret `name`, so a new value (a sign-in pasted on
-    /// the admin page) takes effect: its login step runs again with it.
+    /// Reconnects shared server `server`, so a new value of its own (a sign-in pasted on the
+    /// admin page) takes effect: its login step runs again with it.
     /// Shared values only: a person's own value reconnects only their connection.
-    pub async fn reconnect_using(&self, name: &str) {
+    pub async fn reconnect_using(&self, server: &str) {
         let entries = self.entries();
-        let using = entries.iter().filter(|e| !e.personal && e.secret_names().any(|n| n == name));
+        let using = entries.iter().filter(|e| !e.personal && e.name == server);
         let attempts = using.map(|e| async move {
             match e.discover(None).await {
                 Ok(t) => tracing::info!("upstream {} reconnected: {} tools", e.name, t.len()),
@@ -1106,32 +1143,6 @@ impl Registry {
         });
         futures::future::join_all(attempts).await;
         registry
-    }
-
-    /// Refuses server `name` reading `reads` when another server already reads one of them and
-    /// is not granted the same workspaces with shared credentials: a shared value stays with the
-    /// workspaces it was given for, and a person's own value with the one server they gave it to.
-    pub fn secret_clash<'a>(
-        &self,
-        name: &str,
-        personal: bool,
-        workspaces: &[String],
-        reads: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(), String> {
-        let reads: BTreeSet<&str> = reads.into_iter().collect();
-        let mine: BTreeSet<&String> = workspaces.iter().collect();
-        for e in self.entries().iter().filter(|e| e.name != name) {
-            let same = !personal && !e.personal && e.workspaces.iter().collect::<BTreeSet<_>>() == mine;
-            if let Some(s) = e.reads().into_iter().find(|s| !same && reads.contains(s.as_str())) {
-                let creds = if e.personal { "personal" } else { "shared" };
-                return Err(format!(
-                    "secret {s} is read by {} ({creds} credentials, workspaces {}): a value goes only to servers with the same shared credentials and workspaces; use another name",
-                    e.name,
-                    e.workspaces.join(", ")
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// Refuses shared secret `name` for use in `workspace` (a webhook trigger's key) when a
@@ -1308,13 +1319,13 @@ async fn run_login(
     home: &Path,
     net: &composer_sdk::Net,
     env: &driver::ChildEnv,
-    owner: Option<&str>,
+    value: impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     // No value yet: nothing to log in with, so the server starts as it is (it may hold a
     // login already), and the admin page asks for the value.
     let input = match &login.input {
-        Some(t) => match crate::signin::render(t, |k| crate::secrets::lookup_for(owner, k)) {
+        Some(t) => match crate::signin::render(t, &value) {
             Ok(text) => text,
             Err(e) => {
                 tracing::info!("upstream {name}: no login yet ({e})");
@@ -1373,12 +1384,15 @@ fn retag_in(store: &dyn crate::memory::MemoryStore, name: &str) -> Option<Retag>
     store.get(RETAGS, name).ok().flatten().and_then(|i| serde_json::from_value(i.value).ok())
 }
 
-/// PATH, HOME, TMPDIR and the variables the manifest names; nothing else reaches a child.
-fn child_env(base: &[&str], names: &[String], owner: Option<&str>) -> Vec<(String, std::ffi::OsString)> {
+/// PATH, HOME, TMPDIR and the variables the manifest names, with the values the server reads
+/// for them (`value`); nothing else reaches a child.
+fn child_env(
+    base: &[&str],
+    names: &[String],
+    value: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, std::ffi::OsString)> {
     let base = base.iter().filter_map(|k| std::env::var_os(k).map(|v| (k.to_string(), v)));
-    // The variables the manifest names: a stored secret first, else the server's environment;
-    // for a person, only their own stored values.
-    let named = names.iter().filter_map(|k| crate::secrets::lookup_for(owner, k).map(|v| (k.clone(), v.into())));
+    let named = names.iter().filter_map(|k| value(k).map(|v| (k.clone(), v.into())));
     base.chain(named).collect()
 }
 
@@ -1525,16 +1539,17 @@ mod tests {
         let net = composer_sdk::Net::open();
         let run = |l: super::LoginSpec| {
             let (home, net, env) = (home.clone(), &net, env.clone());
-            async move { super::run_login("t", &l, &home, net, &env, None).await }
+            let value = |k: &str| crate::secrets::value_for("t", &[], true, None, k).ok().flatten();
+            async move { super::run_login("t", &l, &home, net, &env, value).await }
         };
         run(append.clone()).await.unwrap();
         assert!(!home.join("got").exists(), "no value yet: nothing runs, and the server starts as it is");
         let secrets = crate::secrets::test_store();
-        secrets.set_for(None, "LOGIN_TEST_COOKIE", "c1", "test").unwrap();
+        secrets.set_for(None, "t/LOGIN_TEST_COOKIE", "c1", "test").unwrap();
         run(append.clone()).await.unwrap();
         run(append.clone()).await.unwrap();
         assert_eq!(std::fs::read_to_string(home.join("got")).unwrap(), "c1\n", "the same value logs in once");
-        secrets.set_for(None, "LOGIN_TEST_COOKIE", "c2", "test").unwrap();
+        secrets.set_for(None, "t/LOGIN_TEST_COOKIE", "c2", "test").unwrap();
         run(append.clone()).await.unwrap();
         assert_eq!(std::fs::read_to_string(home.join("got")).unwrap(), "c1\nc2\n", "a new value logs in again");
         assert!(!std::fs::read_to_string(home.join(".composer-login")).unwrap().contains("c2"), "only a hash is kept");
