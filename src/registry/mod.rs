@@ -212,7 +212,8 @@ fn load_provides(
 }
 
 /// Namespaces the sandbox defines itself; no plugin may take them.
-pub const RESERVED: [&str; 9] = ["memory", "scripts", "ui", "console", "mail", "calendar", "tasks", "judge", "events"];
+pub const RESERVED: [&str; 10] =
+    ["memory", "scripts", "ui", "console", "mail", "calendar", "tasks", "judge", "events", "files"];
 
 /// How long one upstream call may take unless its manifest sets `timeout`.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);

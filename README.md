@@ -328,6 +328,39 @@ to the admin page with the server filled in. `connect({ server: "linear" })` ret
 sign-in link once its login has expired, and `connect({})` lists every server that needs
 a human. Keys and OAuth happen on the page, never in the chat.
 
+### Files
+
+An MCP tool call can only carry bytes as base64 in the model's own output, which is slow and
+impossible for a PDF the user attached. So files travel beside the model, and the model only
+handles ids:
+
+```js
+// the agent has a shell: get a one-use URL, then `curl -T report.pdf '<url>'`
+const { id, url, curl } = await files.uploadUrl({ name: "report.pdf" });
+// a script saves an email's attachment, or anything public
+const f = await files.put({ name: "scan.pdf", base64: att.content, scope: "workspace" });
+await files.fetch({ url: "https://example.com/a.pdf" });
+// the agent reads it as text (PDFs are extracted), or streams it down
+const { text } = await files.text({ id });
+const { curl: get } = await files.downloadUrl({ id }); // curl -o scan.pdf '<url>'
+// a script sends it on without the bytes entering the sandbox
+await files.putTo({ id, url: presignedS3Url });
+```
+
+A file has a scope: `session` (this MCP session when the client keeps one, else its owner;
+4 h, at most 24 h), `user` (its owner; 7 days, at most 30; the default) or `workspace` (every
+member until its owner deletes it). `ttlMinutes` shortens or, within those limits, lengthens it.
+Every read checks the caller against the file's workspace, owner and scope. A file made in a run
+that had read from a server keeps those sources, so opening it later counts as reading from
+them: it cannot carry data past the flows that guard writes.
+
+Upload and download URLs are capabilities (a random token; uploads work once for 15 minutes,
+downloads until they expire), so they need no bearer token. Bytes sit under `COMPOSER_FILES`
+(default `files`; mount it on a volume). `COMPOSER_FILE_MAX_MB` (50) caps one file and
+`COMPOSER_FILES_QUOTA_MB` (1024) all of one owner's. `fetch` reaches public addresses only and
+follows no redirects. `putTo` exists only when `COMPOSER_FILES_PUT_HOSTS` lists where files may
+go (`*.s3.amazonaws.com,bucket.example.com`); a script cannot send a file anywhere else.
+
 ## Run it
 
 ```sh
