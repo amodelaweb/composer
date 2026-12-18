@@ -555,6 +555,20 @@ impl Entry {
         drivers::for_config(&config).map_or("unknown", |d| d.kind(&config))
     }
 
+    /// What it runs and which variables it reads, for a human deciding whether to trust it:
+    /// its URL, command and arguments, OpenAPI spec and image; never a value.
+    pub fn runs(&self) -> serde_json::Value {
+        let mut out = serde_json::Map::new();
+        for k in ["url", "command", "args", "openapi"] {
+            if let Some(v) = self.spec.config.get(k).filter(|v| !v.is_null()) {
+                out.insert(k.into(), v.clone());
+            }
+        }
+        out.insert("image".into(), serde_json::json!(self.spec.image));
+        out.insert("reads".into(), serde_json::json!(self.reads()));
+        serde_json::Value::Object(out)
+    }
+
     pub fn oauth_spec(&self) -> Option<&oauth::OAuthSpec> {
         self.spec.oauth.as_ref()
     }

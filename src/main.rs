@@ -172,11 +172,21 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         triggers::When::Webhook(w) => Some(w.secret),
         _ => None,
     }));
-    let servers = registry.entries();
-    match secrets.migrate(servers.iter().map(|e| (e.name.as_str(), e.personal, e.reads())), |n| host.contains(n)) {
+    let servers: Vec<secrets::Migrating> = registry
+        .entries()
+        .iter()
+        .map(|e| secrets::Migrating {
+            name: e.name.clone(),
+            personal: e.personal,
+            reads: e.reads(),
+            oauth: e.oauth_spec().and_then(|o| o.secret.clone()),
+        })
+        .collect();
+    // Never stops start: a value that does not move stays where it was, and says so.
+    match secrets.migrate(&servers, |n| host.contains(n)) {
         Ok(0) => {}
         Ok(n) => tracing::info!("secrets: gave {n} values to the servers that read them"),
-        Err(e) => anyhow::bail!("moving secrets to their servers: {e}"),
+        Err(e) => tracing::error!("secrets: could not read the store to move values to their servers: {e}"),
     }
     let mut registry = registry.connect_all().await;
     // Pending proposals live in the store, so a restart does not lose them.
@@ -189,6 +199,19 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     registry.leases = policy::leases::Leases::with_store(store.clone()).map_err(anyhow::Error::msg)?;
     let registry = Arc::new(registry);
     let library = scripts::Library::new(scripts_dir(plugins), store.clone());
+    // A workspace name anything still refers to is never handed out as a new person's home.
+    {
+        let (registry, secrets, library) = (registry.clone(), secrets.clone(), library.clone());
+        let (store, triggers_dir) = (store.clone(), triggers::dir(plugins));
+        auth.set_in_use(Box::new(move |ws| {
+            registry.entries().iter().any(|e| e.granted(ws))
+                || secrets.workspace_names().is_ok_and(|v| v.iter().any(|(w, ..)| w == ws))
+                || !library.shelf(ws).load().0.is_empty()
+                || !registry.tags.list(ws).is_empty()
+                || !registry.flows.list(ws).is_empty()
+                || triggers::load(&triggers_dir, store.as_ref()).0.iter().any(|t| t.workspace == ws)
+        }));
+    }
     let run_log = Arc::new(telemetry::RunLog::new(store.clone()));
     let catalog = server::catalog::schema(registry.clone(), &library, run_log.clone());
     let approvals = axum::Router::new()

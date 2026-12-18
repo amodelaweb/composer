@@ -110,23 +110,26 @@ workspaces granted it; the server's Access panel changes them later.
 
 **A secret stays with what it was given for.** A value has a level. A server's own
 (`<server>/<NAME>`, the default): only that server reads it, one per person on a personal
-server. A workspace's (`ws:<workspace>/<NAME>`), set by an approver of that workspace: the
-shared servers granted that workspace alone, with no value of their own, read it. A global
-one (the plain `NAME`), set by approvers of `default` and org admins only. A shared server
-reads its own, else its workspace's (granted one workspace only), else, if it is trusted, the
-global one, else the Composer's environment (deployments hand git-kept servers values
-there). A server is trusted when a full manager added it or last changed its access or
-connection, or it is kept in git; one a workspace approver set up, or whose network they
-changed, runs what they chose, so it never reads global values or the environment. A personal server reads that person's own
-value only. The process still gets the plain variable `NAME`, and `{{NAME}}` in its files or
-login input reads the same value, so two servers may read the same variable and never see
-each other's. Values kept under a plain name from before are moved at start to every server
-that reads them (server level), and the plain one is dropped, except names the host itself
-reads (a webhook's key, a judge or login client key, `COMPOSER_*`), which stay global too.
-Switching a server between shared and personal deletes the values of the old kind rather
-than handing them over; removing a server deletes its own values. The Composer's own
-`COMPOSER_SECRET_KEY`, `COMPOSER_DEV_TOKEN` and `COMPOSER_APPROVER_TOKEN` never reach an
-upstream that names them.
+server. A workspace's, kept apart from every server's and person's, set by an approver of that
+workspace. A global one (the plain `NAME`), set by approvers of `default` and org admins only.
+A shared server reads its own first. A trusted one then reads the global value, else the
+Composer's environment (deployments hand git-kept servers values there), and never a
+workspace's, with which an approver could steer it. An untrusted one reads its workspace's
+when it is granted that one workspace alone, and never the host's values. A server is trusted
+when a full manager adds it, or trusts it deliberately on its page after seeing what it runs,
+or it is kept in git. Anyone else changing its access, connection or network, or setting one
+of its values, takes the trust away; a full manager's ordinary change leaves it as it was.
+Replaced by someone else than a full manager, a server loses the shared values set for what
+it ran before. A personal server reads that person's own value only. The process still gets
+the plain variable `NAME`, and `{{NAME}}` in its files or login input reads the same value, so
+two servers may read the same variable and never see each other's. Values kept under a plain
+name from before are moved at start to every server that reads them (server level; a personal
+server's OAuth client to its shared values), and the plain one is dropped, except names the
+host itself reads (a webhook's key, a judge or login client key, `COMPOSER_*`), which stay
+global too; a value that cannot move is logged and left as it was. Switching a server between
+shared and personal deletes the values of the old kind rather than handing them over;
+removing a server deletes its own values. The Composer's own `COMPOSER_SECRET_KEY`,
+`COMPOSER_DEV_TOKEN` and `COMPOSER_APPROVER_TOKEN` never reach an upstream that names them.
 
 **Credentials are shared or personal.** `credentials: shared` (the default) keeps one set
 with the connection, used by every member's calls. `credentials: personal` gives each
@@ -155,8 +158,11 @@ person their own (GitHub, mail, anything tied to one account):
   for them. Everything global (network report, clients, global values, workspaces, people)
   stays with approvers of `default` and org admins.
 - A person from the login provider who holds no role in any workspace gets one of their
-  own at their first sign-in (named after them, with a suffix if the name is taken), where
-  they approve. Static tokens never do; someone an admin already added somewhere neither.
+  own at their first sign-in, where they approve, once: removed later, they get none again.
+  It is named after them, with a suffix if the name is taken, and a name is taken while
+  anything refers to it (a server granted it, its values, scripts, triggers, tags or flows) or
+  it ever was a workspace. Static tokens never get one; someone an admin already added
+  somewhere neither.
 - **Catalog.** A full manager offers a personal server to everyone (`offered: true`; a
   shared one is refused, as it would hand out its keys). An approver of a workspace sees
   the offered servers (tools and risk classes, not its values or other workspaces) and
