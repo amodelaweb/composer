@@ -35,10 +35,10 @@ declare const judge: {
 declare const events: {
   emit(args: { name: string; data: Record<string, unknown>; id?: string }): Promise<{ emitted: boolean }>;
 };
-/** Waits `ms` milliseconds (at most 60 s at a time, 120 s per run), e.g. for a message to arrive. `setTimeout` works too. */
+/** Waits `ms` milliseconds (at most 300 s at a time and 3600 s per run by default), e.g. for a message to arrive. `setTimeout` works too. */
 declare function sleep(ms: number): Promise<void>;
 type ScheduleArgs = { name: string; script: string; args?: Record<string, unknown>; tz?: string; description?: string; replace?: boolean };
-/** Leaves a saved script for the server to run later, unattended. It is dry-run first; the human approves the writes it plans (in the chat), and only exactly those run without asking. Each run emits a `task.done` event (task, ok, summary, pending): wait_for_event({ name: "task.done" }) to follow up. */
+/** Leaves a saved script for the server to run later, unattended. It is dry-run first; the human approves the writes it plans (in the chat), and only exactly those run without asking. Each run emits a `task.done` event (task, ok, summary, pending): wait_for_event({ name: "task.done" }) to follow up. `waitForApproval` lists the planned writes the human did not approve; each still passes the usual gate when it runs, so a listed soft write may run. */
 declare const schedule: {
   /** Once: an instant ("2026-12-19T03:00:00Z") or a local time ("2026-12-18 22:00") in `tz`. */
   at(args: ScheduleArgs & { at: string }): Promise<{ scheduled: string; next: string; local: string; approvedWrites: unknown[]; waitForApproval: unknown[]; dryRunResult: unknown }>;

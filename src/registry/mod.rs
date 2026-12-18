@@ -247,7 +247,7 @@ pub struct Manifest {
     pub upstream: UpstreamSpec,
     #[serde(default)]
     pub risk: BTreeMap<String, String>,
-    /// Per-tool autonomy; tools not listed: reads auto, writes approve.
+    /// Per-tool autonomy; tools not listed: reads and writes run (writes are capped per hour), per `policy::decide`.
     #[serde(default)]
     pub autonomy: BTreeMap<String, Rule>,
     /// Per risk class, for every tool of that class the `autonomy` map does not name, e.g.

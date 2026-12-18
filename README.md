@@ -20,7 +20,7 @@ context, on every turn. The model then works step by step:
 3. Call `todo.add` for the first match; one more model turn.
 4. Call `todo.add` for the second match; one more model turn.
 
-**Composer.** The model sees three tools (`search`, `execute`, `connect`), asks `search`
+**Composer.** The model sees a few tools (mainly `search` and `execute`), asks `search`
 for the signatures it needs, and sends one `execute`:
 
 ```js
@@ -53,6 +53,20 @@ The answer is all the model reads:
 | Credentials | In each client's MCP config | On the Composer host only; the sandbox never sees them |
 | Writes | Whatever each client allows | Pinned definitions, risk classes and approval rules on every call |
 | Many providers | A different API each | `mail`, `calendar` and `tasks` contracts across accounts |
+
+## The tools
+
+| Tool | For |
+|---|---|
+| `search` | Find what to call: plain words, a callable's name, or GraphQL |
+| `execute` | Run a JavaScript function or a saved script (`dryRun`, `timeout`, `lease`) |
+| `show` | `execute`, with the result in a view (clients that render MCP Apps) |
+| `save_script` | Save a typed script so later runs send only its name |
+| `save_trigger`, `remove_trigger` | Run a saved script on a schedule, a webhook or an upstream event; stop it |
+| `wait_for_event` | Block until an event arrives |
+| `connect` | A link for the human to add a server or sign in again |
+
+With `COMPOSER_HOST_APPROVALS=1`, approvers also have `decide_proposal`, which the approvals view calls.
 
 ## What agents write
 
@@ -159,6 +173,28 @@ async () => {
 }
 ```
 
+**Use the helpers.** The sandbox has no `Intl`, `fetch` or `import`; these globals cover what
+snippets need: `time` (time zones), `pick` (trim results), `retry`, `paginate` and `sleep`.
+`verify({ write, read })` makes a write, reads it back and returns `{ changed, ids, readBack, verified }`:
+report a write as done only when `verified` is true.
+
+```js
+async () => {
+  const tz = "America/Bogota";
+  const today = time.zoned(undefined, tz).date;
+  const rows = await paginate((cursor) => todoist.findTasks({ query: "grades", cursor }), {
+    items: (p) => p.tasks,
+    next: (p) => p.next,
+  });
+  const made = await verify({
+    write: () => todoist.addTasks({ content: `Review grades ${today}` }),
+    read: (w) => todoist.findTasks({ query: `Review grades ${today}` }),
+    check: (r) => (r.tasks ?? []).length > 0,
+  });
+  return { open: pick(rows, ["id", "content"]), verified: made.verified };
+}
+```
+
 Clients that render MCP Apps also get a `show` tool: it takes the same arguments as `execute`
 and shows the result in a view. Text is the default; the model calls `show` only when the
 human asks to see results or must pick or approve something. Views:
@@ -216,6 +252,9 @@ says. Every call, also from another script, checks the argument and the result a
 time, so a result of the wrong shape fails where it was produced, not three scripts later.
 `save_script` requires `output`; a script in git without one gets a lint warning.
 
+A script that calls a write tool must return proof: its `output` needs `verified: boolean`, built
+from `verify({ write, read })`. Lint rejects the script otherwise, and `save_script` refuses it.
+
 **Wake an agent when something happens.** The Composer speaks [MCP Events](https://modelcontextprotocol.io/extensions/events/overview)
 (`io.modelcontextprotocol/events`, protocol 2026-07-28): clients list event types with
 `events/list` and receive them by `events/poll` or `events/stream`, resuming from a cursor
@@ -249,6 +288,26 @@ starts it at once (`remove_trigger` stops it). This works for any server, with o
 MCP events. A client that cannot take pushes, such as claude.ai, calls
 `wait_for_event({ name, cursor })`. The call returns as soon as an event arrives, so the
 agent doesn't need a sleep loop.
+
+**Do it later, or without asking each time.** `schedule.at` and `schedule.cron` leave a saved
+script for the server to run on its own, once or on a five-field cron:
+
+```js
+async () => schedule.cron({ name: "nightly", script: "followups", args: { pattern: "grade" }, cron: "0 22 * * *", tz: "America/Bogota" })
+```
+
+The script is dry-run first, and the human approves the writes it planned (in the chat). Only
+exactly those run unattended. The reply's `waitForApproval` lists the writes the human did not
+approve; each still passes the usual gate when it runs, so a listed soft write may run. Each run emits a
+`task.done` event (`task`, `ok`, `summary`, `pending`) that `wait_for_event` can follow.
+`schedule.list()` shows them and `schedule.cancel(name)` removes one. A run that starts more
+than 15 minutes late is skipped. In a trigger file, `when` also takes `{ at: "2030-06-01 22:00", tz }`
+(once) and `{ cron: "0 22 * * *", tz }`.
+
+`execute({ code, dryRun: true })` runs reads and only plans writes, returning them as `planned`.
+For a long task with many writes, `await autonomy.request({ purpose, scope, minutes })` asks the human
+once; pass the returned `leaseId` as `lease` to later `execute` calls and the writes it covers
+run without asking. A server's `deny`, and unpinned or unclassified tools, still refuse.
 
 **Tags.** An agent narrows down step by step instead of loading every tool:
 `{ tags { name count description } }`, then `{ tools(tag: "shared-expenses") { name summary } }`

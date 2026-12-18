@@ -22,8 +22,9 @@
 //!
 //! Scheduled triggers (`at`, `cron`) are what `schedule.at` / `schedule.cron` save from a
 //! snippet: the script was dry-run first and a human approved the writes it planned, which then
-//! run unattended (exactly those, once each per run); any other write waits as a proposal. Each
-//! run emits `task.done` so an agent can tell the human how it went.
+//! run unattended (exactly those, once each per run). Any write outside the approved plan goes
+//! through the usual gate when it runs: soft writes run, ones the rules say to approve wait as
+//! proposals. Each run emits `task.done` so an agent can tell the human how it went.
 
 use std::{
     collections::{BTreeMap, HashMap},
