@@ -482,9 +482,27 @@ admins:
   A name without a port allows 80 and 443; `*.` covers subdomains; `none` blocks
   everything. Without a list a plugin learns: any public host goes through and is
   recorded, and the server's Review panel in the admin page shows what it reached with a
-  suggested list and an *Allow only these* button. Private addresses (loopback, LAN,
-  link-local, CGNAT) are refused unless a list names them. `COMPOSER_NETWORK_DEFAULT=deny`
+  suggested list and an *Allow only these* button. `COMPOSER_NETWORK_DEFAULT=deny`
   gives plugins without a list no network.
+
+  **Private network.** A server has no direct network, only the egress proxy: the
+  equivalent of a private network behind NAT. Private addresses (loopback, LAN, link-local,
+  CGNAT, unique-local IPv6) are refused to every server, however its `network:` list is
+  written and whatever a name resolves to; only a `lan:` entry, which a full manager sets
+  (admin page, or the manifest of a server kept in git), allows a host. Entries are like
+  `network:` ones and need no `network:` line:
+
+  ```yaml
+  upstream:
+    network: [api.example.com]
+  lan: [nas.home, s3.lab:9000]
+  ```
+
+  A manifest with no `lan:` key at all (stored or in git before this existed) keeps reaching
+  the hosts of its `network:` list, and the Composer logs a warning per such server at
+  startup (`<server> reaches private hosts through its network list; set lan: explicitly`).
+  To make one explicit, add `lan:` with those hosts (or `lan: []`); the admin page writes it
+  out on the first change a full manager saves. A change by a workspace approver clears `lan`.
 - **Server images.** A server that needs a runtime the Composer's image does not ship
   (a newer Node, another Python, a vendor's image) names it, and runs in it:
 

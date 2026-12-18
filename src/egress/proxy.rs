@@ -129,7 +129,7 @@ async fn handle<C: AsyncRead + AsyncWrite + Unpin>(mut conn: C, egress: &Egress,
     };
     let ips: Vec<_> = addrs.iter().map(SocketAddr::ip).collect();
     let (policy, lan) = egress.policy_of(&plugin);
-    if let Err(why) = policy.decide(lan, &host, port, &ips) {
+    if let Err(why) = policy.decide(&lan, &host, port, &ips) {
         tracing::info!("egress: refused {plugin} -> {host}:{port}: {why}");
         egress.record(&plugin, &host, port, Some(&why));
         return reply(&mut conn, "403 Forbidden", &format!("composer: {why}")).await;

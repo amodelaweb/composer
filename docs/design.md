@@ -35,7 +35,7 @@ Each row was checked against the source.
 | Upstream calls | Each upstream held its connection lock for the whole call | Lock held only to connect; calls overlap unless a different human would answer an upstream question |
 | Auto-write cap | Checked before the call and recorded after it, so overlapping writes could all pass | Reserved before the call, released if the write does not happen |
 | Protocols | Closed `Backend` enum (`registry/mod.rs`): MCP, OpenAPI, CLI | `Driver` and `Session` traits (`registry/driver.rs`); MCP, OpenAPI and CLI are drivers, and detection asks each in turn |
-| Plugin network | Plugin processes and HTTP clients reached any host, and read the data directory | One egress proxy: per-plugin `network:` lists, learn mode records hosts and suggests the list, private addresses refused; processes jailed (gVisor, bubblewrap or Seatbelt) with the store, other homes and `/secrets` hidden |
+| Plugin network | Plugin processes and HTTP clients reached any host, and read the data directory | One egress proxy: per-plugin `network:` lists, learn mode records hosts and suggests the list, private addresses refused unless the server's `lan:` names them; processes jailed (gVisor, bubblewrap or Seatbelt) with the store, other homes and `/secrets` hidden |
 | Sandbox filesystem | bubblewrap bound `/` read-only and Seatbelt allowed every read | The child sees only system programs and libraries, `/dev` and itself; the data directory and home are unreadable |
 | Principals | Scopes `search`, `execute`, `approve`; one registry, one store | Workspaces and roles resolved per request; connections granted per workspace |
 | Memory and approvals | Split by namespace, not by owner | Memory, proposals, events, scripts, triggers and run log kept per workspace |
@@ -292,6 +292,29 @@ To replace a gateway, Composer forwards more than tools from granted MCP connect
 - **Sampling:** an upstream's `sampling/createMessage` is relayed to the client of the run
   that made the call, as elicitation is today (one human, or model, per overlapping call).
   Without a client that can sample, it is declined.
+
+### Network
+
+A server has no direct network, only the egress proxy: a private network with NAT. The proxy
+resolves each host itself, refuses any private address (loopback, LAN, link-local, CGNAT,
+unique-local, IPv4-mapped; one private answer among several counts) and connects to the
+address it checked, so DNS names, IP literals, redirects and rebinding all meet the same
+check. Every server, trusted or not, stored or in git, reaches the private network only
+through an entry of its own manifest's `lan:` list (`network:` hosts never grant it). Only a
+full manager sets `lan:`; a workspace approver's change to a server's network, values,
+access or replacement clears it, on connected servers at once (`egress::refresh`).
+
+```yaml
+upstream:
+  network: [api.example.com]
+lan: [nas.home, s3.lab:9000]
+```
+
+Compatibility shim: a manifest with no `lan:` key (stored or in git, from before the key
+existed) gets the hosts of its `network:` list as `lan`, i.e. what it reached before, and the
+Composer logs a warning per such server at startup. Every manifest the admin page saves
+writes `lan` out, so only untouched ones depend on the shim; to retire it, give each such
+server an explicit `lan:` (git manifests by editing the file).
 
 ### Storage
 
