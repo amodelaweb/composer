@@ -122,19 +122,21 @@ fn check(s: &Script, all: &[Script], registry: &Registry, ws: &str) -> Vec<Probl
         );
         let refs: Vec<&str> = spaces.iter().map(String::as_str).collect();
         let declared_verbs: Vec<&String> = s.uses.get(c.name).map(|u| u.tools.iter().collect()).unwrap_or_default();
-        for (_, verb) in calls(&s.code, &refs) {
+        // `calls` also reports `scripts.<name>`: a script, not a verb of this capability.
+        for (_, verb) in calls(&s.code, &refs).into_iter().filter(|(ns, _)| ns != "scripts") {
             if !declared_verbs.contains(&&verb) {
                 out.push(error(format!("calls {}.{verb} but does not declare it in `uses.{}`", c.name, c.name)));
             }
         }
     }
     let emit_declared = s.uses.get("events").is_some_and(|u| u.tools.iter().any(|t| t == "emit"));
-    if !emit_declared && calls(&s.code, &["events"]).iter().any(|(_, v)| v == "emit") {
+    if !emit_declared && calls(&s.code, &["events"]).iter().any(|(ns, v)| ns == "events" && v == "emit") {
         out.push(error("calls events.emit but does not declare it in `uses.events`"));
     }
     // `judge.classify`, declared as `uses: { judge: { tools: [classify] } }`.
     let judge_declared: Vec<&String> = s.uses.get("judge").map(|u| u.tools.iter().collect()).unwrap_or_default();
-    let judge_called = calls(&s.code, &["judge"]);
+    let judge_called: BTreeSet<(String, String)> =
+        calls(&s.code, &["judge"]).into_iter().filter(|(ns, _)| ns == "judge").collect();
     for (_, verb) in &judge_called {
         if !judge_declared.contains(&verb) {
             out.push(error(format!("calls judge.{verb} but does not declare it in `uses.judge`")));
@@ -216,7 +218,8 @@ pub(crate) fn calls(code: &str, namespaces: &[&str]) -> BTreeSet<(String, String
 }
 
 /// Names `src` (stripped) declares: `const`/`let`/`var` (destructuring too), function and arrow
-/// parameters, and `catch` bindings. Generous: a destructured key counts as bound as well.
+/// parameters, and `catch` bindings. In `{ key: alias }` only `alias` is bound; `{ key }` binds
+/// `key`. Generous elsewhere: a name in a default value counts as bound too.
 fn bound(src: &str) -> BTreeSet<String> {
     let mut tokens: Vec<String> = Vec::new();
     let chars: Vec<char> = src.chars().collect();
@@ -242,19 +245,25 @@ fn bound(src: &str) -> BTreeSet<String> {
         i += 1;
     }
     let ident = |t: &str| t.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$');
-    // Identifiers from `from` up to the closing bracket that balances the opening one at `from`.
+    // Identifiers from `from` up to the closing bracket that balances the opening one at `from`,
+    // except an object pattern's keys (`notes` in `{ notes: rows }`): those name a field.
     let group = |from: usize| -> (Vec<String>, usize) {
-        let (mut depth, mut names, mut j) = (0i32, Vec::new(), from);
+        let (mut open, mut names, mut j) = (Vec::<&str>::new(), Vec::new(), from);
         while j < tokens.len() {
             match tokens[j].as_str() {
-                "(" | "[" | "{" => depth += 1,
+                o @ ("(" | "[" | "{") => open.push(o),
                 ")" | "]" | "}" => {
-                    depth -= 1;
-                    if depth == 0 {
+                    open.pop();
+                    if open.is_empty() {
                         return (names, j);
                     }
                 }
-                t if ident(t) => names.push(t.to_string()),
+                t if ident(t) => {
+                    let key = open.last() == Some(&"{") && tokens.get(j + 1).map(String::as_str) == Some(":");
+                    if !key {
+                        names.push(t.to_string());
+                    }
+                }
                 _ => {}
             }
             j += 1;
@@ -525,6 +534,26 @@ mod tests {
         );
     }
 
+    /// Calling another script is `scripts.<name>`: its name is never read as a verb of a
+    /// capability, `events` or `judge`, whatever it is called.
+    #[test]
+    fn a_script_named_like_a_verb_is_only_a_script() {
+        let s: Script = serde_norway::from_str(
+            "name: s\ndescription: d\nscripts: [soon, emit, classify]\ncode: |\n  async () => [await scripts.soon({}), await scripts.emit({}), await scripts.classify({})]\n",
+        )
+        .unwrap();
+        let problems: Vec<String> =
+            check(&s, &[], &Registry::default(), "default").into_iter().map(|p| p.message).collect();
+        assert!(!problems.iter().any(|p| p.contains("does not declare it")), "{problems:?}");
+        // Not listing it is still the error that names `scripts`.
+        let unlisted: Script =
+            serde_norway::from_str("name: s\ndescription: d\ncode: |\n  async () => scripts.soon({})\n").unwrap();
+        let problems: Vec<String> =
+            check(&unlisted, &[], &Registry::default(), "default").into_iter().map(|p| p.message).collect();
+        assert_eq!(problems.iter().filter(|p| p.contains("scripts.soon")).count(), 1, "{problems:?}");
+        assert!(!problems.iter().any(|p| p.contains("mail.soon") || p.contains("judge.soon")), "{problems:?}");
+    }
+
     #[test]
     fn only_upstreams_need_a_version() {
         let s: Script = serde_norway::from_str(
@@ -552,6 +581,23 @@ mod tests {
         assert_eq!(found, [("scripts".into(), "today".into()), ("todoist".into(), "findTasks".into())]);
         assert!(mentions(code, "limit"));
         assert!(!mentions(code, "lim"));
+    }
+
+    /// `{ notes: rows }` binds `rows`; `notes` is only the field it reads, so a call on an
+    /// upstream called `notes` is still a call. A shorthand `{ tasks }` binds `tasks`.
+    #[test]
+    fn a_destructured_key_is_not_a_binding_but_its_alias_is() {
+        let code = r#"async () => {
+            const { notes: rows } = await notes.listNotes({});
+            const { tasks } = await scripts.load();
+            const { mail: { id: first } } = await mail.get({});
+            return [rows, tasks, first];
+        }"#;
+        let found: Vec<(String, String)> = calls(code, &["notes", "tasks", "mail"]).into_iter().collect();
+        assert_eq!(
+            found,
+            [("mail".into(), "get".into()), ("notes".into(), "listNotes".into()), ("scripts".into(), "load".into())]
+        );
     }
 
     #[test]
