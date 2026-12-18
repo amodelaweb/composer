@@ -148,6 +148,10 @@ const WORKSPACES_NS: &str = "_workspaces";
 const TITLES_NS: &str = "_workspace_titles";
 /// Store namespace of the people who signed in, by principal name.
 const PEOPLE_NS: &str = "_people";
+/// The people given a workspace of their own, by principal name: once each, ever.
+const HOMES_NS: &str = "_homes";
+/// Workspaces deleted in the admin page: their data stays, so their names are never a new home.
+const TOMBSTONES_NS: &str = "_workspace_tombstones";
 /// How often a person's last-seen time is written, at most.
 const SEEN_EVERY: Duration = Duration::from_secs(3600);
 
@@ -267,7 +271,13 @@ pub struct Auth {
     admins: Vec<OrgAdmin>,
     /// When each person's last-seen time was last written.
     seen: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
+    /// Whether anything outside auth (a server's grant, a workspace value, scripts, triggers,
+    /// tags, flows) names a workspace: such a name is never handed out as someone's home.
+    in_use: std::sync::OnceLock<InUse>,
 }
+
+/// See `Auth::set_in_use`.
+pub type InUse = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 fn scopes(list: &[String], context: &str) -> anyhow::Result<BTreeSet<String>> {
     for s in list {
@@ -380,6 +390,7 @@ impl Auth {
             titles: Default::default(),
             store: Default::default(),
             seen: Default::default(),
+            in_use: Default::default(),
             admins: {
                 for a in &config.admins {
                     if [&a.user, &a.group, &a.token].iter().filter(|x| x.is_some()).count() != 1 {
@@ -403,31 +414,54 @@ impl Auth {
     /// A person from a provider who holds no role in any workspace gets one of their own, named
     /// after them, where they approve: each person runs their own servers. Static tokens never
     /// do. The check and the creation hold one lock, so two sign-ins at once make one.
+    /// Once: a person removed from every workspace later gets no new one.
     fn give_home(&self, who: &Principal) {
-        if who.name.starts_with("token:") || self.store.get().is_none() || !self.workspaces_of(who).is_empty() {
+        let Some(store) = self.store.get() else { return };
+        let had_one =
+            |s: &std::sync::Arc<dyn crate::memory::MemoryStore>| s.get(HOMES_NS, &who.name).ok().flatten().is_some();
+        if who.name.starts_with("token:") || had_one(store) || !self.workspaces_of(who).is_empty() {
             return;
         }
         let mut stored = self.stored.write().expect("workspaces lock");
         let holds_role = |w: &String, members: &Vec<Member>| {
             (w == DEFAULT_WORKSPACE && !who.scopes.is_empty()) || members.iter().any(|m| m.matches(who))
         };
-        if self.workspaces.iter().chain(stored.iter()).any(|(w, m)| holds_role(w, m)) {
+        if had_one(store) || self.workspaces.iter().chain(stored.iter()).any(|(w, m)| holds_role(w, m)) {
             return;
         }
         let base = home_name(&who.name);
-        let taken = |n: &str| self.workspaces.contains_key(n) || stored.contains_key(n);
+        // A name anything still refers to (a deleted workspace's data, a server granted it in
+        // git) would hand that to them: taken too.
+        let taken = |n: &str| {
+            self.workspaces.contains_key(n)
+                || stored.contains_key(n)
+                || store.get(TOMBSTONES_NS, n).ok().flatten().is_some()
+                || self.in_use.get().is_some_and(|used| used(n))
+        };
         let Some(name) = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base}-{i}"))).find(|n| !taken(n))
         else {
             return;
         };
         let members = vec![Member { user: Some(who.name.clone()), group: None, token: None, role: Role::Approver }];
-        match self.persist(&name, Some(&members), &who.name) {
+        let home = crate::memory::Item {
+            ns: HOMES_NS.into(),
+            key: who.name.clone(),
+            value: json!({"workspace": name}),
+            by: "composer".into(),
+            updated_at: crate::memory::now_ms(),
+        };
+        match store.put(&home).and_then(|()| self.persist(&name, Some(&members), &who.name)) {
             Ok(()) => {
                 tracing::info!("{} signed in with no workspace: made {name}, where they approve", who.name);
                 stored.insert(name, members);
             }
             Err(e) => tracing::warn!("making a workspace for {}: {e}", who.name),
         }
+    }
+
+    /// Tells `give_home` which workspace names the rest of the Composer still refers to.
+    pub fn set_in_use(&self, used: InUse) {
+        let _ = self.in_use.set(used);
     }
 
     async fn identify_bearer(&self, bearer: &str) -> Result<Principal, String> {
@@ -566,6 +600,14 @@ impl Auth {
             return Err(format!("no workspace {name}"));
         }
         self.persist(name, None, "")?;
+        let store = self.store.get().ok_or("no store: workspaces cannot be changed here")?;
+        store.put(&crate::memory::Item {
+            ns: TOMBSTONES_NS.into(),
+            key: name.into(),
+            value: json!({}),
+            by: "admin".into(),
+            updated_at: crate::memory::now_ms(),
+        })?;
         stored.remove(name);
         drop(stored);
         // A workspace made again under this name starts without the old display name.
@@ -1111,6 +1153,47 @@ pub(crate) mod tests {
         assert_eq!(again.workspaces_of(&caro), ["caro-m"]);
         assert_eq!(super::home_name("authentik:9-Bob__Smith@x.org"), "bob-smith-x-org");
         assert_eq!(super::home_name("authentik:___"), "home");
+    }
+
+    /// A home never takes a name something still refers to (a deleted workspace, a server
+    /// granted it in git, ...), and a person gets one once: removed later, they get none again.
+    #[tokio::test]
+    async fn homes_take_no_name_in_use_and_come_once() {
+        use super::{Member, Role};
+        let issuer = idp().await;
+        let cfg = || -> AuthConfig {
+            serde_norway::from_str(&format!(
+                "resource: https://composer.test\noidc:\n  - name: authentik\n    issuer: {issuer}\n"
+            ))
+            .unwrap()
+        };
+        let a = Auth::from_config(cfg(), None, None).unwrap();
+        a.use_store(crate::memory::open("memory").unwrap()).unwrap();
+        let person = |who: &str| {
+            sign(
+                json!({"iss": issuer, "aud": "https://composer.test/mcp", "exp": now() + 300, "preferred_username": who}),
+                "k1",
+            )
+        };
+
+        // A workspace deleted in the admin page keeps its data: its name is not a new home.
+        a.create_workspace("eve", "token:admin").unwrap();
+        a.delete_workspace("eve").unwrap();
+        let eve = a.identify(&person("eve")).await.unwrap();
+        assert_eq!(a.workspaces_of(&eve), ["eve-2"]);
+        // Nor one the rest of the Composer names (a server granted it in git, say).
+        a.set_in_use(Box::new(|w| w == "fred"));
+        let fred = a.identify(&person("fred")).await.unwrap();
+        assert_eq!(a.workspaces_of(&fred), ["fred-2"]);
+
+        // Removed from her home, Gina gets no new one.
+        let gina = a.identify(&person("gina")).await.unwrap();
+        assert_eq!(a.workspaces_of(&gina), ["gina"]);
+        let her = Member { user: Some("authentik:gina".into()), group: None, token: None, role: Role::Approver };
+        a.remove_member("gina", &her, "token:admin").unwrap();
+        a.identify(&person("gina")).await.unwrap();
+        assert!(a.workspaces_of(&gina).is_empty());
+        assert_eq!(a.workspace_names(), ["default", "eve-2", "fred-2", "gina"], "none made again");
     }
 
     /// Members added in the admin page act at once, survive a restart, and never touch

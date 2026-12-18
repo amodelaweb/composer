@@ -660,7 +660,26 @@ function serverDetail(s) {
     await loadServers();
   });
   if (reset) reset.onclick = () => busy(reset, err, async () => { detail[s.name] = await api("DELETE", `/servers/${encodeURIComponent(s.name)}/tags`); await loadServers(); });
-  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, accessBlock(s), offerBlock(s), networkBlock(s));
+  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, accessBlock(s), trustBlock(s), offerBlock(s), networkBlock(s));
+}
+// Trust lets a shared server read global values and Composer's environment. Given only here, by
+// an approver of default, after seeing what it runs; any change by someone else takes it away.
+function trustBlock(s) {
+  if (!me.approver || s.personal) return "";
+  if (s.inGit) return h("div", { class: "card muted", style: "padding:12px 14px" }, "Trusted · kept in git");
+  const r = s.runs || {};
+  const runs = [r.url && "url " + r.url, r.command && "runs " + [r.command, ...(r.args || [])].join(" "), r.openapi && "OpenAPI " + JSON.stringify(r.openapi), r.image && "image " + r.image].filter(Boolean);
+  const err = h("div", { class: "err" });
+  const go = h("button", { class: s.trusted ? "danger" : "" }, s.trusted ? "Stop trusting" : "Trust it");
+  go.onclick = () => busy(go, err, async () => {
+    if (!s.trusted && !confirm(`Trust ${s.name}? It may then read global values and Composer's environment for: ${(r.reads || []).join(", ") || "nothing it names"}.`)) return;
+    detail[s.name] = await api("PUT", `/servers/${encodeURIComponent(s.name)}/trust`, { trusted: !s.trusted });
+    await loadServers();
+  });
+  return h("div", { class: "card", style: "padding:12px 14px;display:flex;flex-direction:column;gap:8px" },
+    h("div", { class: "row" }, h("b", { style: "font-weight:500" }, s.trusted ? "Trusted" : "Not trusted"),
+      h("span", { class: "muted grow" }, s.trusted ? "reads global values and Composer's environment when it has none of its own" : "reads only its own values and its workspace's"), go),
+    h("div", { class: "muted", style: "font-size:13px" }, runs.join(" · ") || "—", h("br"), "Reads: " + ((r.reads || []).join(", ") || "nothing")), err);
 }
 // In the catalog: approvers of any workspace may enable it there. Only a personal server.
 function offerBlock(s) {

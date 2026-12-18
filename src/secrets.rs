@@ -6,10 +6,9 @@
 //!
 //! A value has a level. A server's own, `<server>/<NAME>` (`scoped`): two servers that read
 //! the same variable never share it (on a personal server, one per person). A workspace's,
-//! `ws:<workspace>/<NAME>` (`in_workspace`), set deliberately for the shared servers granted
-//! that workspace that have none of their own. A global one, the plain `NAME`, set by a full
-//! manager, for any shared server with neither, and the host's own keys (judge, login client,
-//! webhook). `value_for` reads them in that order.
+//! kept apart (`set_in_workspace`), for the untrusted shared servers that workspace alone has.
+//! A global one, the plain `NAME`, set by a full manager, for trusted shared servers, and the
+//! host's own keys (judge, login client, webhook). `value_for` says who reads what.
 
 use std::{
     io::Read,
@@ -28,6 +27,8 @@ const NS: &str = "_secrets";
 /// Personal secrets: one person's values for servers with `credentials: personal`. Kept apart
 /// from shared ones, so no shared listing or lookup ever returns them.
 const PERSONAL_NS: &str = "_secrets_personal";
+/// Workspace values, `<workspace>/<NAME>`: kept apart, so no server or person name can reach them.
+const WORKSPACE_NS: &str = "_secrets_workspace";
 
 pub struct Secrets {
     store: Arc<dyn MemoryStore>,
@@ -64,11 +65,6 @@ pub fn scoped(server: &str, name: &str) -> String {
     format!("{server}/{name}")
 }
 
-/// Workspace `workspace`'s value for variable `name`.
-pub fn in_workspace(workspace: &str, name: &str) -> String {
-    format!("ws:{workspace}/{name}")
-}
-
 /// A global value for the host: the stored secret, else the process environment's variable.
 pub fn lookup(name: &str) -> Option<String> {
     if HOST_ONLY.contains(&name) {
@@ -85,10 +81,11 @@ pub fn lookup_for(owner: Option<&str>, key: &str) -> Option<String> {
 
 /// What server `server`, granted `workspaces`, reads for variable `name`. On a personal server
 /// (`owner`), that person's own value only: never a shared, workspace or global one. On a shared
-/// one: its own, else its workspace's when it is granted that one workspace alone, else, only
-/// if it is `trusted` (a full manager added it, or it is kept in git), the global one, else the
-/// process environment (deployments hand git-kept servers values there). A server a workspace
-/// approver set up runs what they chose: it never reads the host's values.
+/// one, its own first. Then, if it is `trusted` (a full manager added it or trusted it, or it is
+/// kept in git): the global one, else the process environment (deployments hand git-kept servers
+/// values there), never a workspace's, which an approver could use to steer it. If it is not
+/// (an approver set it up, so it runs what they chose): its workspace's when it is granted that
+/// one workspace alone, never the host's values.
 pub fn value_for(
     server: &str,
     workspaces: &[String],
@@ -99,29 +96,21 @@ pub fn value_for(
     if HOST_ONLY.contains(&name) {
         return Ok(None);
     }
-    let host = |s: Option<&Secrets>| -> Result<Option<String>, String> {
-        if !trusted {
-            return Ok(None);
-        }
-        let stored = match s {
-            Some(s) => s.get(name)?,
-            None => None,
-        };
-        Ok(stored.or_else(|| std::env::var(name).ok()))
-    };
-    let Some(s) = GLOBAL.get() else { return if owner.is_some() { Ok(None) } else { host(None) } };
+    let env = || if trusted && owner.is_none() { std::env::var(name).ok() } else { None };
+    let Some(s) = GLOBAL.get() else { return Ok(env()) };
     if owner.is_some() {
         return s.get_for(owner, &scoped(server, name));
     }
     if let Some(v) = s.get(&scoped(server, name))? {
         return Ok(Some(v));
     }
-    if let [only] = workspaces
-        && let Some(v) = s.get(&in_workspace(only, name))?
-    {
-        return Ok(Some(v));
+    if trusted {
+        return Ok(s.get(name)?.or_else(env));
     }
-    host(Some(s))
+    match workspaces {
+        [only] => s.get_in_workspace(only, name),
+        _ => Ok(None),
+    }
 }
 
 /// Stores through the installed secrets, as `owner`'s personal value when there is one; used
@@ -143,22 +132,12 @@ fn slot(owner: Option<&str>, name: &str) -> (&'static str, String) {
     }
 }
 
-/// A stored name: global (`NAME`), a server's own (`<server>/<NAME>`) or a workspace's
-/// (`ws:<workspace>/<NAME>`).
+/// A stored name: global (`NAME`) or a server's own (`<server>/<NAME>`, whatever the server
+/// is called in git: the variable is what follows the last `/`).
 fn check_key(name: &str) -> Result<(), String> {
-    match name.split_once('/') {
-        Some((owner, var)) => {
-            let ok = match owner.strip_prefix("ws:") {
-                Some(w) => crate::auth::valid_workspace(w),
-                None => {
-                    !owner.is_empty() && owner.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-                }
-            };
-            if !ok {
-                return Err(format!("{owner:?} is not a server or workspace"));
-            }
-            check_name(var)
-        }
+    match name.rsplit_once('/') {
+        Some(("", _)) => Err(format!("{name:?} names no server")),
+        Some((_, var)) => check_name(var),
         None => check_name(name),
     }
 }
@@ -169,6 +148,16 @@ pub fn check_name(name: &str) -> Result<(), String> {
         && name.starts_with(|c: char| c.is_ascii_uppercase())
         && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
     if ok { Ok(()) } else { Err(format!("secret name {name:?} must look like ENV_NAME (A-Z, 0-9, _)")) }
+}
+
+/// A server as `Secrets::migrate` sees it.
+pub struct Migrating {
+    pub name: String,
+    pub personal: bool,
+    /// The names it reads.
+    pub reads: std::collections::BTreeSet<String>,
+    /// Its OAuth sign-in's secret name, whose client a personal server keeps shared.
+    pub oauth: Option<String>,
 }
 
 impl Secrets {
@@ -227,15 +216,49 @@ impl Secrets {
         self.store.delete(ns, &key)
     }
 
+    /// Workspace `workspace`'s value of `name`, sealed to it: moved elsewhere it does not open.
+    pub fn set_in_workspace(&self, workspace: &str, name: &str, value: &str, by: &str) -> Result<(), String> {
+        check_name(name)?;
+        if !crate::auth::valid_workspace(workspace) {
+            return Err(format!("{workspace:?} is not a workspace name"));
+        }
+        if value.is_empty() || value.len() > 16 * 1024 {
+            return Err(format!("{name}: value must be 1 to 16384 bytes"));
+        }
+        let key = format!("{workspace}/{name}");
+        let value = self.seal(&format!("ws:{key}"), value)?;
+        self.store.put(&Item { ns: WORKSPACE_NS.into(), key, value, by: by.into(), updated_at: now_ms() })
+    }
+
+    pub fn get_in_workspace(&self, workspace: &str, name: &str) -> Result<Option<String>, String> {
+        let key = format!("{workspace}/{name}");
+        let Some(item) = self.store.get(WORKSPACE_NS, &key)? else { return Ok(None) };
+        self.open(&format!("ws:{key}"), &item.value).map(Some)
+    }
+
+    pub fn delete_in_workspace(&self, workspace: &str, name: &str) -> Result<bool, String> {
+        self.store.delete(WORKSPACE_NS, &format!("{workspace}/{name}"))
+    }
+
+    /// Every workspace value: its workspace, name and when it was set; never values.
+    pub fn workspace_names(&self) -> Result<Vec<(String, String, u64)>, String> {
+        Ok(self
+            .store
+            .list(WORKSPACE_NS, "", usize::MAX)?
+            .into_iter()
+            .filter_map(|i| {
+                let (w, n) = i.key.split_once('/')?;
+                Some((w.to_string(), n.to_string(), i.updated_at))
+            })
+            .collect())
+    }
+
     /// `owner`'s personal secret names (`<server>/<NAME>`) and when each was set; never values.
     pub fn personal_names(&self, owner: &str) -> Result<Vec<(String, u64)>, String> {
         let prefix = format!("{owner}/");
         let items = self.store.list(PERSONAL_NS, &prefix, usize::MAX)?;
         // Owners hold no `/`: a longer owner that starts with this one is someone else.
-        let own = |i: crate::memory::Item| {
-            let name = i.key.strip_prefix(&prefix)?;
-            (name.matches('/').count() <= 1).then(|| (name.to_string(), i.updated_at))
-        };
+        let own = |i: crate::memory::Item| Some((i.key.strip_prefix(&prefix)?.to_string(), i.updated_at));
         Ok(items.into_iter().filter_map(own).collect())
     }
 
@@ -250,26 +273,48 @@ impl Secrets {
     }
 
     /// Moves values kept under a plain variable name, from before each server had its own, to
-    /// every server that reads it (`servers`: name, personal credentials, names it reads), as
-    /// that server's own, then drops the plain one: plain names are global now, and a name a
-    /// server read was never meant for every server. One the host itself uses (`host`: a webhook
-    /// key, a judge or login client key, `COMPOSER_*`) stays global as well, and one no server
-    /// reads stays as it is. Running it again moves nothing.
-    pub fn migrate<'a>(
-        &self,
-        servers: impl IntoIterator<Item = (&'a str, bool, std::collections::BTreeSet<String>)>,
-        host: impl Fn(&str) -> bool,
-    ) -> Result<usize, String> {
+    /// every server that reads it (`servers`), as that server's own, then drops the plain one:
+    /// plain names are global now, and a name a server read was never meant for every server.
+    /// A personal server's OAuth client is kept shared, for everyone's sign-in: it moves to that
+    /// server's shared values. One the host itself uses (`host`: a webhook key, a judge or login
+    /// client key, `COMPOSER_*`) stays global as well, and one no server reads stays as it is.
+    /// A value that fails to move is logged and left where it was: start never stops on one.
+    /// Running it again moves nothing.
+    pub fn migrate(&self, servers: &[Migrating], host: impl Fn(&str) -> bool) -> Result<usize, String> {
         if self.cipher.is_none() {
             return Ok(0);
         }
-        let servers: Vec<_> = servers.into_iter().collect();
-        let readers = |personal: bool, var: &str| -> Vec<&str> {
-            servers.iter().filter(|(_, p, reads)| *p == personal && reads.contains(var)).map(|s| s.0).collect()
+        let shared_readers = |var: &str| -> Vec<&str> {
+            let reads = |s: &&Migrating| !s.personal && s.reads.contains(var);
+            let client = |s: &&Migrating| s.personal && s.oauth.as_deref() == Some(var);
+            servers.iter().filter(|s| reads(s) || client(s)).map(|s| s.name.as_str()).collect()
+        };
+        let personal_readers = |var: &str| -> Vec<&str> {
+            servers.iter().filter(|s| s.personal && s.reads.contains(var)).map(|s| s.name.as_str()).collect()
         };
         let mut moved = 0;
+        // Copies `value` to each of `to` (as `owner`'s); whether all landed.
+        let mut copy = |owner: Option<&str>, to: Vec<&str>, var: &str, value: &str, by: &str| -> bool {
+            let mut all = true;
+            for server in to {
+                let key = scoped(server, var);
+                let done = self
+                    .get_for(owner, &key)
+                    .map(|v| v.is_some())
+                    .and_then(|has| if has { Ok(false) } else { self.set_for(owner, &key, value, by).map(|()| true) });
+                match done {
+                    Ok(true) => moved += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!("secrets: giving {var} to {server}: {e}; it stays where it was");
+                        all = false;
+                    }
+                }
+            }
+            all
+        };
         for item in self.store.list(NS, "", usize::MAX)?.into_iter().filter(|i| !i.key.contains('/')) {
-            let to = readers(false, &item.key);
+            let to = shared_readers(&item.key);
             if to.is_empty() {
                 continue;
             }
@@ -277,36 +322,30 @@ impl Secrets {
             let Ok(value) = self.open(&item.key, &item.value).inspect_err(|e| tracing::warn!("secrets: {e}")) else {
                 continue;
             };
-            for server in to {
-                let key = scoped(server, &item.key);
-                if self.store.get(NS, &key)?.is_none() {
-                    self.set_for(None, &key, &value, &item.by)?;
-                    moved += 1;
-                }
-            }
-            if !host(&item.key) && !item.key.starts_with("COMPOSER_") {
-                self.store.delete(NS, &item.key)?;
+            let landed = copy(None, to, &item.key, &value, &item.by);
+            if landed
+                && !host(&item.key)
+                && !item.key.starts_with("COMPOSER_")
+                && let Err(e) = self.store.delete(NS, &item.key)
+            {
+                tracing::warn!("secrets: dropping the plain {}: {e}", item.key);
             }
         }
         for item in self.store.list(PERSONAL_NS, "", usize::MAX)? {
             let Some((owner, var)) = item.key.split_once('/').filter(|(_, v)| !v.contains('/')) else { continue };
-            let to = readers(true, var);
+            let to = personal_readers(var);
             if to.is_empty() {
                 continue;
             }
-            // One that does not decrypt (another master key) stays where it is, as it was.
             let Ok(value) = self.open(&item.key, &item.value).inspect_err(|e| tracing::warn!("secrets: {e}")) else {
                 continue;
             };
-            for server in to {
-                let key = scoped(server, var);
-                if self.store.get(PERSONAL_NS, &format!("{owner}/{key}"))?.is_none() {
-                    self.set_for(Some(owner), &key, &value, &item.by)?;
-                    moved += 1;
-                }
+            // Copied to each server, the old one is read by nothing.
+            if copy(Some(owner), to, var, &value, &item.by)
+                && let Err(e) = self.store.delete(PERSONAL_NS, &item.key)
+            {
+                tracing::warn!("secrets: dropping {owner}'s plain {var}: {e}");
             }
-            // Copied to each server: the old one is read by nothing.
-            self.store.delete(PERSONAL_NS, &item.key)?;
         }
         Ok(moved)
     }
@@ -423,20 +462,30 @@ mod tests {
         assert!(
             store.get("_secrets", "RUSTFS_KEY").unwrap().is_some() && s.get("rustfs/RUSTFS_KEY").unwrap().is_none()
         );
+        // A personal server's OAuth client, kept shared for everyone's sign-in.
+        s.set_for(None, "OAUTH_GH", "client-v", "admin").unwrap();
         let reads = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<std::collections::BTreeSet<_>>();
-        let servers = || {
-            vec![
-                ("rustfs", false, reads(&["RUSTFS_KEY"])),
-                ("rustfs-2", false, reads(&["RUSTFS_KEY"])),
-                ("gh", true, reads(&["GH_TOKEN"])),
-                ("gh-team", false, reads(&["GH_TOKEN", "HOOK_GH", "COMPOSER_OUTBOX"])),
-            ]
+        let server = |name: &str, personal: bool, r: &[&str], oauth: Option<&str>| super::Migrating {
+            name: name.into(),
+            personal,
+            reads: reads(r),
+            oauth: oauth.map(str::to_string),
         };
+        let servers = vec![
+            server("rustfs", false, &["RUSTFS_KEY"], None),
+            // Git takes any name: these must not stop the others, nor start.
+            server("_", false, &["RUSTFS_KEY"], None),
+            server("team/x", false, &["RUSTFS_KEY"], None),
+            server("gh", true, &["GH_TOKEN", "OAUTH_GH"], Some("OAUTH_GH")),
+            server("gh-team", false, &["GH_TOKEN", "HOOK_GH", "COMPOSER_OUTBOX"], None),
+        ];
         let host = |n: &str| n == "HOOK_GH" || n == "JUDGE_KEY";
-        assert_eq!(s.migrate(servers(), host).unwrap(), 6);
-        for server in ["rustfs", "rustfs-2"] {
-            assert_eq!(s.get(&format!("{server}/RUSTFS_KEY")).unwrap().as_deref(), Some("shared-v"));
-        }
+        assert_eq!(s.migrate(&servers, host).unwrap(), 8);
+        assert_eq!(s.get("gh/OAUTH_GH").unwrap().as_deref(), Some("client-v"), "the client stays with its server");
+        assert_eq!(s.get("OAUTH_GH").unwrap(), None);
+        assert_eq!(s.get("_/RUSTFS_KEY").unwrap().as_deref(), Some("shared-v"));
+        assert_eq!(s.get("team/x/RUSTFS_KEY").unwrap().as_deref(), Some("shared-v"));
+        assert_eq!(s.get("rustfs/RUSTFS_KEY").unwrap().as_deref(), Some("shared-v"));
         assert_eq!(s.get("RUSTFS_KEY").unwrap(), None, "a server's value does not become every server's");
         assert_eq!(s.get("JUDGE_KEY").unwrap().as_deref(), Some("host-v"), "no server reads it: the host's own");
         // The host's own stay global; the server gets its copy too.
@@ -452,15 +501,43 @@ mod tests {
         assert_eq!(s.personal_owners("gh/GH_TOKEN").unwrap(), ["authentik:bob", "authentik:caro"]);
 
         // Again: nothing moves, and a value set since is not overwritten by a stale plain one.
-        assert_eq!(s.migrate(servers(), host).unwrap(), 0);
+        assert_eq!(s.migrate(&servers, host).unwrap(), 0);
         s.set_for(None, "rustfs/RUSTFS_KEY", "new-v", "admin").unwrap();
         s.set_for(None, "RUSTFS_KEY", "stale-v", "admin").unwrap();
-        assert_eq!(s.migrate(servers(), host).unwrap(), 0);
+        assert_eq!(s.migrate(&servers, host).unwrap(), 0);
         assert_eq!(s.get("rustfs/RUSTFS_KEY").unwrap().as_deref(), Some("new-v"));
         // Moved, a value is sealed to its new place: put back under another server, it does not open.
         let raw = store.get("_secrets", "rustfs/RUSTFS_KEY").unwrap().unwrap();
         store.put(&Item { key: "other/RUSTFS_KEY".into(), ..raw }).unwrap();
         assert!(s.get("other/RUSTFS_KEY").unwrap_err().contains("cannot decrypt"));
+
+        // One value that cannot move (a server with no name) is logged and left where it was.
+        s.set_for(None, "LONE_KEY", "lone-v", "admin").unwrap();
+        assert_eq!(s.migrate(&[server("", false, &["LONE_KEY"], None)], host).unwrap(), 0);
+        assert_eq!(s.get("LONE_KEY").unwrap().as_deref(), Some("lone-v"), "kept, not lost");
+    }
+
+    /// A workspace's value is sealed to that workspace and kept apart from every server's and
+    /// person's, whatever they are called.
+    #[test]
+    fn workspace_values_are_their_own() {
+        let store = memory::open("memory").unwrap();
+        let s = Secrets::new(store.clone(), Some(KEY)).unwrap();
+        s.set_in_workspace("lab", "REGION", "eu", "admin").unwrap();
+        // A server named like a workspace value's old key gets nothing of it.
+        assert_eq!(s.get("ws:lab/REGION").unwrap(), None);
+        assert_eq!(s.get_in_workspace("lab", "REGION").unwrap().as_deref(), Some("eu"));
+        assert_eq!(
+            s.workspace_names().unwrap(),
+            [("lab".to_string(), "REGION".to_string(), s.workspace_names().unwrap()[0].2)]
+        );
+        let raw = store.get("_secrets_workspace", "lab/REGION").unwrap().unwrap();
+        store.put(&Item { key: "lab/REGION".into(), ns: "_secrets".into(), ..raw }).unwrap();
+        assert!(
+            s.get("lab/REGION").unwrap_err().contains("cannot decrypt"),
+            "moved to a server named lab, it does not open"
+        );
+        assert!(s.delete_in_workspace("lab", "REGION").unwrap());
     }
 
     #[test]
