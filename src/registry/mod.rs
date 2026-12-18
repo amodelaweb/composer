@@ -110,6 +110,19 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
     for tags in m.tool_tags.values() {
         crate::tags::check(tags).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
     }
+    let lan = match &m.lan {
+        Some(l) => {
+            crate::egress::check_lan(l).map_err(|e| anyhow::anyhow!("plugin {}: lan: {e}", m.name))?;
+            l.clone()
+        }
+        None => {
+            let legacy = legacy_lan(m.upstream.network.as_ref());
+            if !legacy.is_empty() {
+                tracing::warn!("{} reaches private hosts through its network list; set lan: explicitly", m.name);
+            }
+            legacy
+        }
+    };
     let personal = m.credentials == Credentials::Personal;
     if m.offered && !personal {
         anyhow::bail!(
@@ -137,6 +150,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
         personal,
         offered: m.offered,
         trusted: m.trusted || matches!(source, Source::Git(_)),
+        lan,
         tags: m.tags,
         tool_tags: m.tool_tags,
         contract: m.contract,
@@ -204,6 +218,21 @@ pub const RESERVED: [&str; 9] = ["memory", "scripts", "ui", "console", "mail", "
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Reconnect this long before an access token expires.
 const TOKEN_MARGIN: Duration = Duration::from_secs(60);
+/// `lan:` as a list of hosts; anything else counts as absent.
+fn lan_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
+/// What a manifest without `lan:` may reach on the private network: the hosts of its `network:`
+/// list (today's behaviour, until a full manager sets `lan:` explicitly).
+pub fn legacy_lan(network: Option<&crate::egress::NetworkSpec>) -> Vec<String> {
+    match network {
+        Some(crate::egress::NetworkSpec::Hosts(h)) => h.clone(),
+        _ => vec![],
+    }
+}
+
 fn trusted_by_default() -> bool {
     true
 }
@@ -245,6 +274,13 @@ pub struct Manifest {
     /// managers added servers before workspace approvers could).
     #[serde(default = "trusted_by_default")]
     pub trusted: bool,
+    /// The private-network hosts it may reach, like `network:` entries (a name, `*.` and an
+    /// optional port): without an entry here no server reaches a private address, whatever its
+    /// `network:` says. Only a full manager sets it. Absent (a manifest from before this
+    /// existed): the hosts of its `network:` list, as it reached them then; saving it in the
+    /// admin page writes the list out.
+    #[serde(default, deserialize_with = "lan_list")]
+    pub lan: Option<Vec<String>>,
     /// How a human signs in when the service has no API login: a sign-in adapter and its
     /// settings, which only the adapter reads (see `signin.rs`).
     pub signin: Option<crate::signin::SigninSpec>,
@@ -437,6 +473,8 @@ pub struct Entry {
     pub offered: bool,
     /// May read global values and the Composer's environment (see `Manifest::trusted`).
     pub trusted: bool,
+    /// The private hosts it may reach (see `Manifest::lan`).
+    pub lan: Vec<String>,
     /// How a human signs in through an adapter, if the service has no API login.
     pub signin: Option<crate::signin::SigninSpec>,
     pub namespace: String,
@@ -731,6 +769,7 @@ impl Entry {
             workspaces: vec![crate::auth::DEFAULT_WORKSPACE.into()],
             offered: false,
             trusted: true,
+            lan: vec![],
             signin: None,
             namespace: namespace(name),
             name: name.into(),
@@ -814,9 +853,15 @@ impl Entry {
             Source::Git(dir) => Some(dir.as_path()),
             Source::Store(_) => None,
         };
-        let net =
-            crate::egress::net_for(&self.name, self.spec.network.as_ref(), home.as_deref(), folder, image.as_ref())
-                .context("setting up its network")?;
+        let net = crate::egress::net_for(
+            &self.name,
+            self.spec.network.as_ref(),
+            home.as_deref(),
+            folder,
+            image.as_ref(),
+            &self.lan,
+        )
+        .context("setting up its network")?;
         // On its own image, the image's environment (PATH above all) replaces the Composer's.
         let login_home = home.clone();
         let image_env: Vec<(String, std::ffi::OsString)> =
@@ -1012,7 +1057,17 @@ impl Registry {
     /// The stored plugin `name`, if the store has it.
     pub fn stored(&self, name: &str) -> anyhow::Result<Option<Stored>> {
         match self.store()?.get(PLUGINS, name).map_err(anyhow::Error::msg)? {
-            Some(i) => Ok(Some(serde_json::from_value(i.value)?)),
+            Some(i) => {
+                let mut stored: Stored = serde_json::from_value(i.value)?;
+                // Whatever is saved from here says what it reaches, so a later change to its
+                // `network:` cannot widen it.
+                if !stored.manifest["lan"].is_array() {
+                    stored.manifest["lan"] = serde_json::json!(
+                        stored.manifest["upstream"]["network"].as_array().cloned().unwrap_or_default()
+                    );
+                }
+                Ok(Some(stored))
+            }
             None => Ok(None),
         }
     }
@@ -1023,6 +1078,8 @@ impl Registry {
         if self.entries().iter().any(|e| e.name == entry.name && e.source.in_git()) {
             bail!("{} is kept in git; change it there", entry.name);
         }
+        // Before the store changes: no moment where the old trust outlives the new manifest.
+        crate::egress::refresh(&entry.name, entry.network(), &entry.lan);
         let item = crate::memory::Item {
             ns: PLUGINS.into(),
             key: entry.name.clone(),
@@ -1086,6 +1143,8 @@ impl Registry {
             *entry.shapes.write().expect("shapes lock") = shapes_in(store.as_ref(), &entry.name);
         }
         let entry = Arc::new(entry);
+        // Before anything reconnects: its running processes follow the new trust at once.
+        crate::egress::refresh(&entry.name, entry.network(), &entry.lan);
         match entry.discover_any().await {
             Ok(t) => tracing::info!("upstream {}: {} tools", entry.name, t.len()),
             Err(err) => {
@@ -1695,6 +1754,26 @@ mod tests {
                 .err()
                 .map(|e| e.to_string())
         };
+        // A manifest stored before `lan` existed keeps reaching the hosts its list names.
+        let old: super::Manifest = serde_norway::from_str("name: x\nupstream: { command: x }\ntrusted: false").unwrap();
+        assert!(old.lan.is_none() && !old.trusted);
+        // Git-kept or stored alike: no `lan:` means the hosts of its list; `lan: []` means none;
+        // a list alone never adds one.
+        let lan_of = |yaml: &str, source: super::Source| {
+            let m: super::Manifest = serde_norway::from_str(&format!(
+                "name: x\nupstream: {{ command: x, network: [nas.home, api.example.com:8443] }}\n{yaml}"
+            ))
+            .unwrap();
+            super::entry_from(m, BTreeMap::new(), source, "homes".as_ref()).unwrap().lan
+        };
+        let git = || super::Source::Git(std::path::PathBuf::from("x"));
+        let store = || super::Source::Store(BTreeMap::new());
+        for source in [git as fn() -> super::Source, store] {
+            assert_eq!(lan_of("", source()), ["nas.home", "api.example.com:8443"]);
+            assert!(lan_of("lan: []", source()).is_empty());
+            assert_eq!(lan_of("lan: [nas.home:8080]", source()), ["nas.home:8080"]);
+            assert_eq!(lan_of("lan: true", source()), ["nas.home", "api.example.com:8443"], "a flag is not a list");
+        }
         assert!(bad("tags: [Finance]").unwrap().contains("lower-case"));
         assert!(bad("tool_tags: { a: [\"no spaces\"] }").unwrap().contains("lower-case"));
         assert!(bad("tags: [finance]\ntool_tags: { a: [money-out] }").is_none());

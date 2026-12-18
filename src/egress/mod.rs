@@ -3,7 +3,9 @@
 //! its in-process HTTP clients use the proxy too. The proxy lets a connection through only if
 //! the plugin's `network:` list names the host; a plugin without a list is in learn mode: any
 //! public host is allowed and recorded, so the admin page can suggest the list. Private
-//! addresses (loopback, LAN, link-local, CGNAT) are refused unless a list names them.
+//! addresses (loopback, LAN, link-local, CGNAT) are refused to every server unless its
+//! `lan:` list, which only a full manager sets, names the host: `network:` never grants them,
+//! whatever the name or DNS says.
 
 pub mod jail;
 mod proxy;
@@ -97,18 +99,34 @@ impl Policy {
         }
     }
 
-    /// Whether a connection to `host:port`, which resolves to `addrs`, may go through.
-    pub fn decide(&self, host: &str, port: u16, addrs: &[IpAddr]) -> Result<(), String> {
+    /// Whether a connection to `host:port`, which resolves to `addrs`, may go through. A
+    /// `lan` entry naming the host allows it, private or not, on or off `network:`; without
+    /// one, no private address goes through.
+    pub fn decide(&self, lan: &[Pattern], host: &str, port: u16, addrs: &[IpAddr]) -> Result<(), String> {
+        if lan.iter().any(|p| p.matches(host, port)) {
+            return Ok(());
+        }
+        if addrs.iter().any(|a| private(*a)) {
+            return Err(format!("{host} is a private address; a full manager must name it under lan:"));
+        }
         match self {
-            Self::Allow(list) if list.iter().any(|p| p.matches(host, port)) => Ok(()),
             Self::Allow(list) if list.is_empty() => Err("this plugin has no network".into()),
-            Self::Allow(_) => Err(format!("{host}:{port} is not in this plugin's network list")),
-            Self::Learn if addrs.iter().any(|a| private(*a)) => {
-                Err(format!("{host} is a private address; name it under network: to allow it"))
+            Self::Allow(list) if !list.iter().any(|p| p.matches(host, port)) => {
+                Err(format!("{host}:{port} is not in this plugin's network list"))
             }
-            Self::Learn => Ok(()),
+            _ => Ok(()),
         }
     }
+}
+
+/// The `lan:` patterns of a manifest; entries that do not parse are ignored (`check` refuses them).
+pub fn lan_patterns(lan: &[String]) -> Vec<Pattern> {
+    lan.iter().filter_map(|h| Pattern::parse(h).ok()).collect()
+}
+
+/// A `lan:` list is hosts like a `network:` list.
+pub fn check_lan(lan: &[String]) -> Result<(), String> {
+    lan.iter().try_for_each(|h| Pattern::parse(h).map(|_| ()))
 }
 
 /// `COMPOSER_NETWORK_DEFAULT=deny` gives plugins without a `network:` list no network.
@@ -165,7 +183,8 @@ pub struct Egress {
     port: u16,
     /// Proxy password -> plugin, for clients on the TCP listener.
     tokens: RwLock<HashMap<String, String>>,
-    policies: RwLock<HashMap<String, Policy>>,
+    /// Each plugin's policy and the hosts it may reach on the private network (`lan:`).
+    policies: RwLock<HashMap<String, (Policy, Vec<Pattern>)>>,
     /// Paths a plugin's children must not see: the store and the other plugins' homes.
     hidden: Vec<PathBuf>,
     /// How jails start the forwarder: `<this binary> egress-shim`.
@@ -188,11 +207,20 @@ pub fn net_for(
     home: Option<&Path>,
     folder: Option<&Path>,
     image: Option<&crate::images::Image>,
+    lan: &[String],
 ) -> std::io::Result<composer_sdk::Net> {
     match current() {
-        Some(e) => e.net(name, Policy::of(spec), home, folder, image),
+        Some(e) => e.net(name, (Policy::of(spec), lan_patterns(lan)), home, folder, image),
         None if image.is_some() => Err(std::io::Error::other("a server with an image runs only on a Composer server")),
         None => Ok(composer_sdk::Net::open()),
+    }
+}
+
+/// Applies a changed server's policy and `lan:` to the connections it already has, at once: a
+/// server that just lost trust must not keep its old reach until it reconnects.
+pub fn refresh(name: &str, spec: Option<&NetworkSpec>, lan: &[String]) {
+    if let Some(e) = current() {
+        e.update(name, (Policy::of(spec), lan_patterns(lan)));
     }
 }
 
@@ -236,7 +264,7 @@ impl Egress {
     pub fn net(
         self: &Arc<Self>,
         plugin: &str,
-        policy: Policy,
+        policy: (Policy, Vec<Pattern>),
         home: Option<&Path>,
         folder: Option<&Path>,
         image: Option<&crate::images::Image>,
@@ -285,6 +313,13 @@ impl Egress {
         Ok(composer_sdk::Net { prefix, env, http, cwd })
     }
 
+    /// Replaces the policy of a plugin that already has one.
+    fn update(&self, plugin: &str, policy: (Policy, Vec<Pattern>)) {
+        if let Some(slot) = self.policies.write().expect("policies lock").get_mut(plugin) {
+            *slot = policy;
+        }
+    }
+
     fn token(&self, plugin: &str) -> String {
         let mut tokens = self.tokens.write().expect("tokens lock");
         if let Some((t, _)) = tokens.iter().find(|(_, p)| *p == plugin) {
@@ -309,8 +344,8 @@ impl Egress {
         self.tokens.read().expect("tokens lock").get(password).cloned()
     }
 
-    fn policy_of(&self, plugin: &str) -> Policy {
-        self.policies.read().expect("policies lock").get(plugin).cloned().unwrap_or(Policy::Allow(vec![]))
+    fn policy_of(&self, plugin: &str) -> (Policy, Vec<Pattern>) {
+        self.policies.read().expect("policies lock").get(plugin).cloned().unwrap_or((Policy::Allow(vec![]), vec![]))
     }
 
     /// Notes that `plugin` reached (or was refused) `host:port`.
@@ -368,15 +403,33 @@ pub fn suggest(seen: &BTreeMap<String, Seen>) -> Vec<String> {
     out
 }
 
-/// A summary for the admin page: the policy in force, what was seen and the suggested list.
-pub fn report(store: &dyn MemoryStore, plugin: &str, spec: Option<&NetworkSpec>) -> Value {
+/// The `lan:` entries for hosts refused as private addresses, for a full manager to review.
+pub fn suggest_lan(seen: &BTreeMap<String, Seen>) -> Vec<String> {
+    let refused: BTreeMap<String, Seen> = seen
+        .iter()
+        .filter(|(_, s)| s.reason.as_deref().is_some_and(|r| r.contains("private address")))
+        .map(|(hp, s)| (hp.clone(), Seen { count: s.denied + 1, denied: 0, ..s.clone() }))
+        .collect();
+    suggest(&refused)
+}
+
+/// A summary for the admin page: the policy in force, what was seen, the suggested list, the
+/// `lan:` hosts and, for a full manager, the private hosts that were refused.
+pub fn report(
+    store: &dyn MemoryStore,
+    plugin: &str,
+    spec: Option<&NetworkSpec>,
+    lan: &[String],
+    full_manager: bool,
+) -> Value {
     let seen = observed(store, plugin);
     let mode = match Policy::of(spec) {
         Policy::Learn => "learn",
         Policy::Allow(l) if l.is_empty() => "none",
         Policy::Allow(_) => "list",
     };
-    json!({"mode": mode, "network": spec, "seen": seen, "suggested": suggest(&seen)})
+    let lan_suggested = if full_manager { suggest_lan(&seen) } else { vec![] };
+    json!({"mode": mode, "network": spec, "seen": seen, "suggested": suggest(&seen), "lan": lan, "lanSuggested": lan_suggested})
 }
 
 /// Proxy settings every child gets; Node needs `NODE_USE_ENV_PROXY` to honour them.

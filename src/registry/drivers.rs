@@ -44,7 +44,7 @@ pub async fn detect(input: &str, image: Option<&str>) -> Detected {
         },
         None => None,
     };
-    let mut net = match crate::egress::net_for("_probe", None, None, None, image.as_ref()) {
+    let mut net = match crate::egress::net_for("_probe", None, None, None, image.as_ref(), &[]) {
         Ok(net) => net,
         Err(e) => return unknown(format!("cannot set up its network: {e}")),
     };

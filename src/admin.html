@@ -280,7 +280,7 @@
 
     <!-- Network -->
     <div class="page" data-view="network" hidden>
-      <div class="head"><div><h1>Network</h1><p class="lead">Plugins reach the network only through the Composer, from a jail that hides the store, other homes and /secrets. Without a list a plugin learns: public hosts pass and are recorded; private addresses need a list.</p></div></div>
+      <div class="head"><div><h1>Network</h1><p class="lead">Plugins reach the network only through the Composer, from a jail that hides the store, other homes and /secrets. Without a list a plugin learns: public hosts pass and are recorded; private addresses are refused unless a full manager names the host under lan.</p></div></div>
       <section class="box scroll"><table><thead><tr><th>Server</th><th>Mode</th><th>Hosts reached</th><th>Refused</th><th></th></tr></thead><tbody id="nw-rows"></tbody></table></section>
       <div class="err" id="nw-err"></div>
     </div>
@@ -739,6 +739,25 @@ function pasteBox(s) {
     h("div", { class: "muted" }, s.loginHelp || "This server needs a value to sign in."),
     ...rows.map(([n, i]) => h("label", { class: "field" }, n, i)), h("div", { class: "row" }, go), err);
 }
+// The private-network hosts a server may reach: only a full manager sets them.
+function lanRow(s, n, err) {
+  const lan = n.lan || [];
+  const note = (t) => h("div", { class: "muted", style: "font-size:13px" }, t);
+  if (!me.approver) return note(lan.length ? "Private hosts it may reach: " + lan.join(", ") : "Private addresses are blocked until an administrator allows a host.");
+  if (s.inGit) return note(lan.length ? "Private hosts (lan: in its manifest): " + lan.join(", ") : "Private addresses are blocked: add lan: to its manifest to allow a host.");
+  const input = h("input", { value: lan.join(", "), placeholder: "nas.home, s3.lab:9000", style: "flex:1;min-width:200px" });
+  const save = (hosts) => (ev) => busy(ev.target, err, async () => {
+    detail[s.name] = await api("PUT", `/servers/${encodeURIComponent(s.name)}/lan`, { lan: hosts() });
+    await loadServers();
+  });
+  const split = (t) => t.split(",").map((x) => x.trim()).filter(Boolean);
+  const more = (n.lanSuggested || []).filter((x) => !lan.includes(x));
+  return h("div", { style: "display:flex;flex-direction:column;gap:6px" },
+    h("div", { class: "row" }, h("span", { class: "muted" }, "Private hosts it may reach (lan)"), input, h("button", { onclick: save(() => split(input.value)) }, "Save")),
+    more.length ? h("div", { class: "row muted", style: "font-size:13px" }, "Refused private hosts: ", more.join(", "),
+      h("button", { onclick: save(() => [...lan, ...more]) }, "Allow these private hosts")) : "",
+    lan.length ? "" : note("Private addresses are blocked until an administrator allows a host."));
+}
 function networkBlock(s) {
   const n = s.network; if (!n) return "";
   const err = h("div", { class: "err" });
@@ -753,6 +772,7 @@ function networkBlock(s) {
       s.inGit ? h("span", { class: "muted" }, "kept in git: set network: under upstream:") : [
         n.suggested.length ? h("button", { class: "primary", onclick: set(n.suggested) }, "Allow only these") : "",
         h("button", { onclick: set("learn") }, "Learn"), h("button", { class: "danger", onclick: set("none") }, "No network")]),
+    lanRow(s, n, err),
     reached.length ? h("div", { style: "font-size:13px" }, reached.map(([host, v]) => h("span", { style: "margin-right:14px" }, host, h("span", { class: "muted" }, ` ×${v.count}`), v.denied ? h("span", { class: "err" }, ` refused ${v.denied}`) : ""))) : h("div", { class: "muted" }, "No connections seen yet."),
     err);
 }

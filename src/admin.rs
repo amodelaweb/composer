@@ -280,6 +280,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/leases/{id}/approve", post(approve_lease))
         .route("/admin/api/leases/{id}/revoke", post(revoke_lease))
         .route("/admin/api/servers/{name}/network", put(server_network))
+        .route("/admin/api/servers/{name}/lan", put(server_lan))
         .route("/admin/api/servers/{name}/access", put(server_access))
         .route("/admin/api/servers/{name}/offered", put(server_offered))
         .route("/admin/api/servers/{name}/trust", put(server_trust))
@@ -707,27 +708,27 @@ fn managed(a: &Admin, name: &str, p: &Principal) -> Result<Arc<Entry>, Failed> {
 }
 
 async fn server(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
-    Ok(Json(with_network(&a, &*managed(&a, &name, &p)?, &p.name)))
+    Ok(Json(with_network(&a, &*managed(&a, &name, &p)?, &p)))
 }
 
 /// `detail` plus where the server's processes went: its policy, the hosts seen, the list that
 /// would allow them.
-fn with_network(a: &Admin, e: &Entry, who: &str) -> Value {
-    let mut v = detail(e, who);
+fn with_network(a: &Admin, e: &Entry, p: &Principal) -> Value {
+    let mut v = detail(e, &p.name);
     if let Ok(store) = a.registry.store() {
-        v["network"] = crate::egress::report(store.as_ref(), &e.name, e.network());
+        v["network"] = crate::egress::report(store.as_ref(), &e.name, e.network(), &e.lan, a.manages(p));
     }
     v
 }
 
 /// Every server's network report, for the page's Network view in one request.
-async fn network(State(a): Adm) -> Reply {
+async fn network(State(a): Adm, Extension(p): Who) -> Reply {
     let store = a.registry.store().map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let reports: Vec<Value> = a
         .registry
         .entries()
         .iter()
-        .map(|e| json!({"name": e.name, "network": crate::egress::report(store.as_ref(), &e.name, e.network())}))
+        .map(|e| json!({"name": e.name, "network": crate::egress::report(store.as_ref(), &e.name, e.network(), &e.lan, a.manages(&p))}))
         .collect();
     Ok(Json(json!(reports)))
 }
@@ -772,8 +773,39 @@ async fn server_network(
     if !a.manages(&p) {
         plugin.manifest["trusted"] = json!(false);
     }
+    // Private hosts are for a full manager to allow: after anyone else's change there are none.
+    if !a.manages(&p) {
+        plugin.manifest["lan"] = json!([]);
+    }
     let e = a.registry.save(plugin).await.map_err(io)?;
-    Ok(Json(with_network(&a, &e, &p.name)))
+    Ok(Json(with_network(&a, &e, &p)))
+}
+
+#[derive(Deserialize)]
+struct ServerLan {
+    /// Hosts like a `network:` list's: the private ones it may reach.
+    lan: Vec<String>,
+}
+
+/// Sets the private hosts a server may reach: a full manager's call, after seeing what it runs.
+async fn server_lan(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(l): Json<ServerLan>) -> Reply {
+    if !a.manages(&p) {
+        return Err(fail(StatusCode::FORBIDDEN, "only a full manager lets a server reach the private network"));
+    }
+    let e = entry(&a, &name)?;
+    crate::egress::check_lan(&l.lan).map_err(|err| fail(StatusCode::BAD_REQUEST, err))?;
+    if e.source.in_git() {
+        let yaml = serde_norway::to_string(&json!({"lan": l.lan})).unwrap_or_default();
+        return Err(fail(StatusCode::CONFLICT, format!("{name} is kept in git: add to its manifest:\n{yaml}")));
+    }
+    let bad = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
+    let _held = a.catalog.lock().await;
+    let mut plugin =
+        a.registry.stored(&name).map_err(bad)?.ok_or_else(|| bad(anyhow::anyhow!("{name} is not stored")))?;
+    plugin.manifest["lan"] = json!(l.lan);
+    let fresh = a.registry.save(plugin).await.map_err(bad)?;
+    tracing::info!("{} lets {name} reach {:?}", p.name, l.lan);
+    Ok(Json(with_network(&a, &fresh, &p)))
 }
 
 /// Changes who a server is for. Switching between shared and personal credentials deletes the
@@ -802,7 +834,7 @@ async fn server_access(
     if fresh.personal != e.personal {
         forget_values(&a, &e);
     }
-    Ok(Json(with_network(&a, &fresh, &p.name)))
+    Ok(Json(with_network(&a, &fresh, &p)))
 }
 
 #[derive(Deserialize)]
@@ -829,7 +861,7 @@ async fn server_offered(State(a): Adm, Extension(p): Who, Path(name): Path<Strin
         a.registry.stored(&name).map_err(bad)?.ok_or_else(|| bad(anyhow::anyhow!("{name} is not stored")))?;
     plugin.manifest["offered"] = json!(o.offered);
     let fresh = a.registry.save(plugin).await.map_err(bad)?;
-    Ok(Json(with_network(&a, &fresh, &p.name)))
+    Ok(Json(with_network(&a, &fresh, &p)))
 }
 
 #[derive(Deserialize)]
@@ -851,7 +883,7 @@ async fn server_trust(State(a): Adm, Extension(p): Who, Path(name): Path<String>
     plugin.manifest["trusted"] = json!(t.trusted);
     let fresh = a.registry.save(plugin).await.map_err(bad)?;
     tracing::info!("{} {} {name}", p.name, if t.trusted { "trusted" } else { "untrusted" });
-    Ok(Json(with_network(&a, &fresh, &p.name)))
+    Ok(Json(with_network(&a, &fresh, &p)))
 }
 
 /// Stops `name` reading global values and the Composer's environment: someone else than a full
@@ -862,6 +894,7 @@ async fn untrust(a: &Admin, name: &str) -> Result<(), Failed> {
     let mut plugin =
         a.registry.stored(name).map_err(bad)?.ok_or_else(|| bad(anyhow::anyhow!("{name} is not stored")))?;
     plugin.manifest["trusted"] = json!(false);
+    plugin.manifest["lan"] = json!([]);
     a.registry.save(plugin).await.map_err(bad)?;
     Ok(())
 }
@@ -999,6 +1032,11 @@ impl Access {
     /// trusted when a full manager adds it: they chose what it runs.
     fn apply(&self, manifest: &mut Value) {
         manifest["trusted"] = json!(manifest["trusted"].as_bool().unwrap_or(true) && self.trusted);
+        // Private hosts: a full manager's change keeps them (a new server has none), anyone
+        // else's clears them.
+        if !self.trusted || !manifest["lan"].is_array() {
+            manifest["lan"] = json!([]);
+        }
         manifest["workspaces"] = json!(self.workspaces);
         manifest["credentials"] = json!(if self.personal { "personal" } else { "shared" });
     }
@@ -1601,7 +1639,7 @@ async fn set_secret(
             // manager, it is not trusted any more.
             if owner.is_none()
                 && let [e] = readers.as_slice()
-                && e.trusted
+                && (e.trusted || !e.lan.is_empty())
                 && level.server.is_some()
                 && !a.manages(&p)
             {
@@ -1744,14 +1782,14 @@ async fn server_tags(State(a): Adm, Extension(p): Who, Path(name): Path<String>,
     managed(&a, &name, &p)?;
     let retag = registry::Retag { tags: t.tags, tool_tags: t.tool_tags };
     a.registry.retag(&name, Some(retag)).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    Ok(Json(with_network(&a, &*entry(&a, &name)?, &p.name)))
+    Ok(Json(with_network(&a, &*entry(&a, &name)?, &p)))
 }
 
 /// Back to the manifest's tags.
 async fn reset_server_tags(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
     managed(&a, &name, &p)?;
     a.registry.retag(&name, None).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    Ok(Json(with_network(&a, &*entry(&a, &name)?, &p.name)))
+    Ok(Json(with_network(&a, &*entry(&a, &name)?, &p)))
 }
 
 /// The workspace's saved scripts: what they take and return, their tags, where they live.
@@ -2897,6 +2935,17 @@ mod tests {
         // An approver who sets a trusted server's own value steers it: it is not trusted any more.
         assert_eq!(put("dan", "/secrets/LV_REGION?server=lv-s3-adm".into(), "dan-v").await.0, 200);
         assert!(!entry("lv-s3-adm").trusted);
+        // The same value change clears the private hosts of a server a full manager gave some;
+        // a full manager's own value change keeps them.
+        let valued = add("lv-lanval", false, &["lab"], json!({"LV_LANVAL": ""}));
+        assert_eq!(as_(APPROVER, Method::POST, "/servers", Some(valued)).await.0, 200);
+        let lan = Some(json!({"lan": ["nas.home"]}));
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-lanval/lan", lan).await.0, 200);
+        assert_eq!(put(APPROVER, "/secrets/LV_LANVAL?server=lv-lanval".into(), "admin-v").await.0, 200);
+        assert_eq!(entry("lv-lanval").lan, ["nas.home"], "a full manager's value keeps it");
+        assert_eq!(put("dan", "/secrets/LV_LANVAL?server=lv-lanval".into(), "dan-v").await.0, 200);
+        assert!(entry("lv-lanval").lan.is_empty(), "an approver's value clears it");
+        assert!(!entry("lv-lanval").trusted);
 
         // Global: full managers only; trusted shared servers without their own, never a personal one.
         assert_eq!(put("dan", "/secrets/LV_GLOBAL".into(), "g").await.0, 403);
@@ -2947,6 +2996,43 @@ mod tests {
         assert_eq!(as_("dan", Method::PUT, "/servers/lv-dan/network", net()).await.0, 200);
         assert!(!entry("lv-dan").trusted);
         assert_eq!(value("lv-dan", None, "LV_GLOBAL").unwrap(), None);
+        // Private hosts: only a full manager sets them, on trusted or untrusted servers alike.
+        let lan = |hosts: Value| Some(json!({ "lan": hosts }));
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-dan/lan", lan(json!(["http://x"]))).await.0, 400);
+        assert_eq!(as_("dan", Method::PUT, "/servers/lv-dan/lan", lan(json!(["10.42.42.98"]))).await.0, 403);
+        assert!(entry("lv-dan").lan.is_empty());
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-dan/lan", lan(json!(["10.42.42.98"]))).await.0, 200);
+        assert_eq!(entry("lv-dan").lan, ["10.42.42.98"]);
+        assert!(!entry("lv-dan").trusted);
+        // A full manager's other changes keep it.
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-dan/network", net()).await.0, 200);
+        assert_eq!(entry("lv-dan").lan, ["10.42.42.98"]);
+        // Any change by an approver clears it: network, access.
+        assert_eq!(as_("dan", Method::PUT, "/servers/lv-dan/network", net()).await.0, 200);
+        assert!(entry("lv-dan").lan.is_empty());
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-dan/lan", lan(json!(["nas.home:8080"]))).await.0, 200);
+        assert_eq!(as_("dan", Method::PUT, "/servers/lv-dan/access", access()).await.0, 200);
+        assert!(entry("lv-dan").lan.is_empty());
+        // The page reports the hosts.
+        let (_, body) = as_(APPROVER, Method::GET, "/servers/lv-dan", None).await;
+        assert_eq!(body["network"]["lan"], json!([]), "{body}");
+        // A manifest from before `lan:` reaches the hosts of its list until a full manager edits
+        // it; the first admin save writes that out, so a later list change cannot widen it.
+        let old = |network: Value| crate::registry::Stored {
+            manifest: json!({"name": "lv-old", "workspaces": ["lab"], "upstream": {"command": "true", "network": network}}),
+            ..Default::default()
+        };
+        registry.save(old(json!(["nas.home"]))).await.unwrap();
+        assert_eq!(entry("lv-old").lan, ["nas.home"]);
+        let wider = Some(json!({"network": ["nas.home", "other.example.com"]}));
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-old/network", wider).await.0, 200);
+        assert_eq!(entry("lv-old").lan, ["nas.home"], "written out explicitly, then kept");
+        assert_eq!(registry.stored("lv-old").unwrap().unwrap().manifest["lan"], json!(["nas.home"]));
+        // Explicit `lan: []` with a network list reaches nothing private.
+        let mut explicit = old(json!(["nas.home"]));
+        explicit.manifest["lan"] = json!([]);
+        registry.save(explicit).await.unwrap();
+        assert!(entry("lv-old").lan.is_empty());
 
         // An approver replacing what a full manager set up keeps none of its shared values.
         let admins = add("lv-rep", false, &["lab"], json!({"LV_REP_KEY": "admin-v"}));
