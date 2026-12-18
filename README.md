@@ -202,6 +202,12 @@ connected server changes. `composer lint` checks every script against what is co
 and typechecks it with TypeScript against the live tool schemas, so a misspelled method or
 a wrong argument fails before anything runs.
 
+`execute` typechecks a snippet the same way and returns type errors without running it,
+each with its fix: `Number(x)` for a number held in a string, `date.getTime()` for date
+arithmetic, `?.` for a value that may be missing, and a pointer to `search` for the real
+parameter and result types. The agent is never told to switch the check off: it is the
+tools' contract, and the error names what to change.
+
 Scripts are typed so they compose. `params` (or `input`, a JSON Schema for nested
 arguments) says what a script takes and `output` what it returns. Callers see both as
 TypeScript: `scripts.followups(args: { pattern: string }): Promise<{ checked: number; … }>`
