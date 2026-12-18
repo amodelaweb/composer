@@ -45,6 +45,8 @@
   .muted { color: var(--muted); font-size: 12px; }
   .err { color: var(--ciruela); white-space: pre-wrap; font-size: 13px; }
   .err:empty { display: none; }
+  #add-err, #found-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre.log { margin: 0; padding: 10px 12px; max-height: 260px; overflow: auto; background: var(--negro); color: #fff; font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
   .tag { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 12px; background: var(--agua); color: var(--pino); white-space: nowrap; }
   .tag.gray { background: var(--g1); color: var(--negro); } .tag.rosa { background: var(--rosa); color: var(--ciruela); } .tag.mid { background: var(--g2); color: var(--pino); }
   .tags { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -594,6 +596,27 @@ function mix(s) {
   return parts.join(" · ") || "—";
 }
 let detail = {};
+const brief = (t) => { const l = String(t || "").split("\n")[0].trim(); return l.length > 70 ? l.slice(0, 67) + "..." : l; };
+// What the server printed and how its starts went: kept in memory, gone when Composer restarts.
+function logCard(name) {
+  const when = (at) => new Date(at).toLocaleString();
+  const body = h("div", { style: "padding:12px 14px;display:flex;flex-direction:column;gap:10px" });
+  const err = h("div", { class: "err" });
+  let text = "";
+  const load = async () => {
+    const log = await api("GET", `/servers/${encodeURIComponent(name)}/log`);
+    const attempts = log.attempts.slice().reverse().map((a) => h("div", { style: `color:${a.ok ? "var(--pino)" : "var(--ciruela)"}` }, `${when(a.at)}  ${a.ok ? "started" : "failed"}: ${a.outcome}`));
+    text = log.lines.map((l) => `${new Date(l.at).toLocaleTimeString()}  ${l.text}`).join("\n");
+    body.replaceChildren(...(log.attempts.length || log.lines.length
+      ? [h("div", { class: "muted" }, "Starts, newest first"), h("div", {}, attempts), h("div", { class: "muted" }, "What it printed (secrets hidden)"), h("pre", { class: "log" }, text || "Nothing printed.")]
+      : [h("p", { class: "muted" }, "Nothing yet: it has not started since the Composer did.")]));
+  };
+  const refresh = h("button", {}, "Refresh"), copy = h("button", {}, "Copy");
+  refresh.onclick = () => busy(refresh, err, load);
+  copy.onclick = () => busy(copy, err, async () => { await navigator.clipboard.writeText(text); });
+  load().catch((e) => { err.textContent = e.message; });
+  return h("div", { class: "card" }, h("div", { class: "row", style: "padding:10px 14px" }, h("b", { style: "font-weight:500" }, "Log"), h("span", { class: "grow" }), refresh, copy), body, err);
+}
 function renderServers() {
   const tools = state.servers.reduce((n, s) => n + (s.tools || 0), 0), up = state.servers.filter((s) => s.connected).length;
   $("sv-lead").textContent = `${up} of ${state.servers.length} connected in ${decodeURIComponent(ws())}, ${tools} tools. Open one to classify its tools, tag them and set where it may reach.`;
@@ -618,7 +641,8 @@ function renderServers() {
     }
     const open = state.openServer === s.name;
     const problems = [];
-    if (!s.connected) problems.push("down");
+    // Down: why, in a few words: the last thing it printed, else the first line of the reason.
+    if (!s.connected) problems.push("down" + (brief(s.lastOutput || s.error) ? ": " + brief(s.lastOutput || s.error) : ""));
     if (s.signIn) problems.push("sign-in expired"); else if ((s.missing || []).length) problems.push("needs " + s.missing.join(", "));
     const attention = (s.unpinned || 0) + (s.changed || 0) + (s.unclassified || 0);
     if (s.connected && attention) problems.push(`${attention} to review`);
@@ -656,7 +680,7 @@ function serverDetail(s) {
   const head = h("div", { class: "row" }, h("label", { class: "muted row" }, "Server tags ", tagsIn),
     s.retagged ? h("span", { class: "muted" }, "set here") : s.inGit ? h("span", { class: "muted" }, "saving overrides git") : "",
     h("span", { class: "grow" }), signIn, h("button", { class: "danger", onclick: () => removeServer(s.name) }, "Remove"));
-  let table = h("p", { class: "muted", style: "padding:12px" }, s.connected ? "No tools." : s.error || "Not connected.");
+  let table = h("p", { class: "muted", style: "padding:12px;white-space:pre-wrap" }, s.connected ? "No tools." : s.error || "Not connected.");
   if (s.connected && (s.toolList || []).length) {
     table = h("table", { class: "sub" }, h("thead", {}, h("tr", {}, h("th", {}, "Tool"), h("th", {}, "Risk"), h("th", {}, "Pin"), h("th", {}, "Own tags"), h("th", {}, "Found by"))),
       h("tbody", {}, s.toolList.map((t) => {
@@ -685,7 +709,7 @@ function serverDetail(s) {
     await loadServers();
   });
   if (reset) reset.onclick = () => busy(reset, err, async () => { detail[s.name] = await api("DELETE", `/servers/${encodeURIComponent(s.name)}/tags`); await loadServers(); });
-  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, accessBlock(s), trustBlock(s), offerBlock(s), networkBlock(s));
+  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, accessBlock(s), trustBlock(s), offerBlock(s), networkBlock(s), logCard(s.name));
 }
 // Trust lets a shared server read global values and Composer's environment. Given only here, by
 // an approver of default, after seeing what it runs; any change by someone else takes it away.
@@ -1103,7 +1127,7 @@ function envRow(name = "", value = "") {
 $("env-add").onclick = () => envRow();
 
 $("detect").onclick = () => busy($("detect"), $("add-err"), async () => {
-  $("found").hidden = true;
+  $("found").hidden = true; detected = null;
   const input = $("input").value.trim();
   detected = await api("POST", "/detect", { input, image: $("image").value.trim() || undefined });
   if (detected.kind === "unknown") throw new Error(detected.detail);
@@ -1130,6 +1154,14 @@ $("detect").onclick = () => busy($("detect"), $("add-err"), async () => {
   if (stdio && detected.auth === "token") envRow();
 });
 
+// What was detected belongs to the input it was detected from: editing either field drops it.
+for (const id of ["input", "image"]) $(id).addEventListener("input", () => {
+  if (!detected) return;
+  detected = null;
+  $("found").hidden = true;
+  $("add-err").textContent = "Changed: press Detect again.";
+});
+
 $("add").onclick = () => busy($("add"), $("add-err"), async () => {
   const body = { name: $("name").value.trim(), upstream: detected.upstream, replace: $("replace").checked, ...addAccess.value() };
   if (!$("token-box").hidden && $("key").value) body.token = $("key").value;
@@ -1154,7 +1186,14 @@ $("add").onclick = () => busy($("add"), $("add-err"), async () => {
     $("add-err").textContent = "Finish signing in in the new tab.";
     return;
   }
-  const server = await api("POST", "/servers", body);
+  // A personal server that failed to start is saved all the same: the next Add replaces it.
+  const server = await api("POST", "/servers", body).catch((e) => { if (e.message.includes("\nIts output:")) $("replace").checked = true; throw e; });
+  if (!server.connected) {
+    // Added, not running: keep the form, with why, and let the next Add replace it.
+    detail[server.name] = server; $("replace").checked = true;
+    await Promise.all([loadServers(), loadSecrets()]);
+    throw new Error(`${server.name} was added but did not start. Fix what it says below, then press Add again.\n\n${server.error || ""}`);
+  }
   $("found").hidden = true; $("add-panel").hidden = true; $("input").value = ""; $("key").value = "";
   detail[server.name] = server; state.openServer = server.name;
   await Promise.all([loadServers(), loadSecrets()]);
