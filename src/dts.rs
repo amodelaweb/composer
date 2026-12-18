@@ -70,6 +70,28 @@ declare const time: {
   format(at: Instant | undefined, tz: string, format?: string): string;
 };
 /** Keeps only `fields` (dotted paths like "due.date") of an object, or of each item of an array. */
+/** A file the Composer keeps for you (`files.uploadUrl` to receive one from the user or the shell, `files.put`/`fetch` from a script). `scope`: "session" (this MCP session when the client keeps one, else yours alone; hours), "user" (you, days; default) or "workspace" (everyone in it, until deleted). Bytes never pass through the model: read them with `text`, stream them with `downloadUrl`, or send them on with `putTo`. */
+type FileInfo = { id: string; name: string; mime: string; size: number; sha256: string; scope: "session" | "user" | "workspace"; createdAt: number; expiresAt: number | null };
+type FileOpts = { scope?: "session" | "user" | "workspace"; ttlMinutes?: number; mime?: string };
+declare const files: {
+  /** A one-use URL (15 min) to push a file to: `curl -T path 'url'`. The file's `id` is known now and works once the upload ends. */
+  uploadUrl(args: { name: string } & FileOpts): Promise<{ id: string; url: string; curl: string; note: string }>;
+  /** Stores bytes you hold (max ~25 MB in a sandbox; use `fetch` or `uploadUrl` for more). */
+  put(args: { name: string; base64?: string; text?: string } & FileOpts): Promise<FileInfo>;
+  /** Downloads a public http(s) URL into a file (no redirects; private addresses refused). */
+  fetch(args: { url: string; name?: string; headers?: Record<string, string> } & FileOpts): Promise<FileInfo>;
+  list(): Promise<FileInfo[]>;
+  get(args: { id: string }): Promise<FileInfo>;
+  delete(args: { id: string }): Promise<{ deleted: true }>;
+  /** A URL that streams the file from the Composer (default 15 min, at most 24 h): `curl -o name 'url'`. */
+  downloadUrl(args: { id: string; ttlMinutes?: number }): Promise<{ url: string; curl: string; expiresInMinutes: number }>;
+  /** The file as text; a PDF is extracted. `maxChars` defaults to 20000. */
+  text(args: { id: string; maxChars?: number }): Promise<{ text: string; chars: number; truncated: boolean; name: string; mime: string }>;
+  /** The bytes of a file up to 1 MB, base64. */
+  read(args: { id: string }): Promise<{ base64: string; name: string; mime: string }>;
+  /** Sends a file to an allowed host (a presigned S3 URL): only when the operator listed it in COMPOSER_FILES_PUT_HOSTS. */
+  putTo(args: { id: string; url: string; method?: "PUT" | "POST"; headers?: Record<string, string> }): Promise<{ status: number; bytes: number; body: string }>;
+};
 declare function pick(value: unknown, fields: string[]): any;
 /** Calls `fn` until it succeeds, at most `tries` (3) times, waiting `delayMs` (500) times `factor` (2) more each retry. */
 declare function retry<T>(fn: (attempt: number) => Promise<T> | T, opts?: { tries?: number; delayMs?: number; factor?: number }): Promise<T>;

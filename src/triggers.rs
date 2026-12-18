@@ -1144,6 +1144,11 @@ mod end_to_end {
             judge: Arc::new(crate::judge::Judge::new(Default::default()).unwrap()),
             bus: bus.clone(),
             limits: crate::runtime::Limits::default(),
+            files: crate::files::Files::new(
+                dir.join("files"),
+                "https://composer.test",
+                crate::files::Config::from_env(),
+            ),
         };
         (Triggers::new(dir.join("triggers"), composer, bus.clone(), store), bus)
     }

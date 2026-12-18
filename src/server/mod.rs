@@ -87,6 +87,8 @@ struct RunExtra {
     approved: Option<Planned>,
     /// Writes left waiting for a human.
     pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// The MCP session making the call, which `session`-scoped files belong to.
+    session: Option<String>,
 }
 
 /// Runs paused on a question for a client that answers by retrying (protocol 2026-07-28).
@@ -141,6 +143,8 @@ pub struct Composer {
     pub bus: Arc<crate::events::Bus>,
     /// What each run may use, set at deploy time.
     pub limits: runtime::Limits,
+    /// Backs `files.*` in snippets and the upload and download URLs.
+    pub files: Arc<crate::files::Files>,
 }
 
 impl Composer {
@@ -309,6 +313,8 @@ impl Composer {
             Ok(l) => l,
             Err(e) => return failed(e),
         };
+        let mut extra = extra;
+        extra.session = session_id(&ctx);
         let planned = extra.planned.clone();
         let bridge = self.bridge(&workspace, ask, allowed, may_approve, client.clone(), limits, extra);
         let snippet = code.clone();
@@ -437,7 +443,7 @@ impl Composer {
         limits: runtime::Limits,
         extra: RunExtra,
     ) -> runtime::Bridge {
-        let RunExtra { planned, lease, approved, pending } = extra;
+        let RunExtra { planned, lease, approved, pending, session } = extra;
         let admin_url = self.admin_url.clone();
         let mut namespaces: Vec<(String, Vec<(String, String)>)> = self
             .registry
@@ -460,6 +466,17 @@ impl Composer {
             namespaces
                 .push(("judge".into(), crate::judge::VERBS.iter().map(|v| (v.to_string(), v.to_string())).collect()));
         }
+        let mut file_verbs: Vec<&str> = crate::files::VERBS.to_vec();
+        if !self.files.config.put_hosts.is_empty() {
+            file_verbs.push(crate::files::PUT_TO);
+        }
+        namespaces.push(("files".into(), file_verbs.iter().map(|v| (v.to_string(), v.to_string())).collect()));
+        let files = self.files.clone();
+        let file_who = crate::files::Who {
+            workspace: workspace.to_string(),
+            owner: client.clone().unwrap_or_else(|| "agent".into()),
+            session,
+        };
         namespaces.push(("events".into(), vec![("emit".into(), "emit".into())]));
         let bus = self.bus.clone();
         let (store, writer) = (self.store.clone(), client.clone().unwrap_or_else(|| "agent".into()));
@@ -517,6 +534,13 @@ impl Composer {
                     if ns == "memory" {
                         let out = memory::call(store.as_ref(), &ws, tool, &args, &writer)?;
                         crate::policy::flows::carry(store.as_ref(), &ws, tool, &args, &out, &read)?;
+                        return Ok(out);
+                    }
+                    // Files are the Composer's own too. What a file was made from follows it, so
+                    // it cannot carry data past the flows that guard what a run may write.
+                    if ns == "files" {
+                        let out = handle.block_on(files.call(&file_who, tool, &args))?;
+                        crate::policy::flows::carry_file(store.as_ref(), tool, &args, &out, &read)?;
                         return Ok(out);
                     }
                     if allowed.as_ref().is_some_and(|a| !a.contains(&(ns.to_string(), tool.to_string()))) {
@@ -864,6 +888,7 @@ fn plan_write(
     let name = format!("{ns}.{}", registry::js_name(tool));
     let write = match ns {
         "memory" => matches!(tool, "put" | "delete"),
+        "files" => matches!(tool, "put" | "fetch" | "delete" | "putTo"),
         "events" => true,
         "judge" => false,
         _ => {
@@ -880,7 +905,7 @@ fn plan_write(
     if !write {
         return Ok(None);
     }
-    if ns != "memory" && allowed.is_some_and(|a| !a.contains(&(ns.to_string(), tool.to_string()))) {
+    if !matches!(ns, "memory" | "files") && allowed.is_some_and(|a| !a.contains(&(ns.to_string(), tool.to_string()))) {
         return Err(format!("denied: {name} is not in this script's uses"));
     }
     Ok(Some(json!({"tool": name, "args": args})))
@@ -1106,6 +1131,13 @@ fn require(ctx: &RequestContext<RoleServer>, scope: &str) -> Result<Principal, S
         Some(p) => Err(format!("{} lacks the {scope} scope", p.name)),
         None => Err("not authenticated".into()),
     }
+}
+
+/// The MCP session of the request, which only its own client holds. Clients on the stateless
+/// protocol (2026-07-28) have none.
+fn session_id(ctx: &RequestContext<RoleServer>) -> Option<String> {
+    let parts = ctx.extensions.get::<http::request::Parts>()?;
+    parts.headers.get("mcp-session-id")?.to_str().ok().map(str::to_string)
 }
 
 fn channel(ctx: &RequestContext<RoleServer>) -> Channel {
@@ -2243,6 +2275,11 @@ mod wire {
                     judge: judge.clone(),
                     bus: bus.clone(),
                     limits: crate::runtime::Limits::default(),
+                    files: crate::files::Files::new(
+                        std::env::temp_dir().join(format!("composer-test-files-{}", std::process::id())),
+                        "https://composer.test",
+                        crate::files::Config::from_env(),
+                    ),
                 })
             },
             LocalSessionManager::default().into(),
@@ -3112,6 +3149,36 @@ mod wire {
         assert_eq!(found["result"], json!([{"due": "friday"}, 1]));
         let refused = execute(&client, r#"async () => memory.get({ ns: "_proposals", key: "x" })"#).await;
         assert!(refused["error"].as_str().unwrap().contains("reserved"), "{refused}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snippets_keep_files_per_session_and_hand_out_urls() {
+        let url = server().await;
+        let (client, _) = connect(url, ProtocolVersion::LATEST, false).await;
+        let out = execute(
+            &client,
+            r#"async () => {
+                const f = await files.put({ name: "note.txt", text: "hello from a script", scope: "session" });
+                const t = await files.text({ id: f.id });
+                const d = await files.downloadUrl({ id: f.id });
+                const up = await files.uploadUrl({ name: "scan.pdf" });
+                return { f, text: t.text, down: d.url.startsWith("https://composer.test/files/"), up: up.url.startsWith("https://composer.test/files/"), n: (await files.list()).length };
+            }"#,
+        )
+        .await;
+        assert!(out.get("error").is_none(), "{out}");
+        assert_eq!(out["result"]["text"], "hello from a script");
+        assert_eq!(
+            (&out["result"]["down"], &out["result"]["up"], &out["result"]["n"]),
+            (&json!(true), &json!(true), &json!(1))
+        );
+        let id = out["result"]["f"]["id"].as_str().unwrap().to_string();
+        // Stateless clients have no session: `session` still bounds the file's life, by its owner.
+        let again = execute(&client, &format!(r#"async () => files.get({{ id: "{id}" }})"#)).await;
+        assert_eq!(again["result"]["scope"], "session", "{again}");
+        // The sandbox's own check: a wrong argument is a type error before anything runs.
+        let bad = execute(&client, r#"async () => files.text({ id: 3 })"#).await;
+        assert!(bad.to_string().contains("type error") || bad["error"].is_string(), "{bad}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -63,6 +63,39 @@ pub fn carry(
     Ok(())
 }
 
+/// The same for `files.<verb>(args)`, which returned `out`: a file made in a run that had read
+/// something keeps those sources, and whoever opens it takes them on.
+pub fn carry_file(
+    store: &dyn MemoryStore,
+    verb: &str,
+    args: &serde_json::Value,
+    out: &serde_json::Value,
+    read: &Mutex<Sources>,
+) -> Result<(), String> {
+    let key = |id: &serde_json::Value| id.as_str().map(|id| format!("file {id}"));
+    let mut read = read.lock().expect("read lock");
+    match verb {
+        "put" | "fetch" => {
+            if let (Some(k), false) = (key(&out["id"]), read.is_empty()) {
+                let value = serde_json::to_value(&*read).map_err(|e| e.to_string())?;
+                store.put(&Item { ns: CARRIED.into(), key: k, value, by: "composer".into(), updated_at: now_ms() })?;
+            }
+        }
+        "delete" => {
+            if let Some(k) = key(&args["id"]) {
+                store.delete(CARRIED, &k)?;
+            }
+        }
+        "get" | "text" | "read" | "downloadUrl" | "putTo" => {
+            if let Some(item) = key(&args["id"]).map(|k| store.get(CARRIED, &k)).transpose()?.flatten() {
+                add(&mut read, serde_json::from_value::<Sources>(item.value).unwrap_or_default());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Records that the run read `tool` of `ns`.
 pub fn note(read: &Mutex<Sources>, ns: &str, tool: &str) {
     add(&mut read.lock().expect("read lock"), [(ns.to_string(), tool.to_string())]);
@@ -206,5 +239,24 @@ mod tests {
         assert!(again.remove("research", &rule.id).is_err(), "another workspace cannot remove it");
         again.remove("default", &rule.id).unwrap();
         assert!(again.check("default", &gh, "linear", "create_issue").is_err());
+    }
+
+    #[test]
+    fn a_file_keeps_what_the_run_that_made_it_had_read() {
+        use std::sync::Mutex;
+
+        use serde_json::json;
+        let store = crate::memory::open("memory").unwrap();
+        let mail: Mutex<super::Sources> = Mutex::default();
+        super::note(&mail, "gmail", "get_message");
+        super::carry_file(store.as_ref(), "put", &json!({}), &json!({"id": "f_1"}), &mail).unwrap();
+        // Another run opens the file and has read from gmail too, whatever it reads from there.
+        let later: Mutex<super::Sources> = Mutex::default();
+        super::carry_file(store.as_ref(), "text", &json!({"id": "f_1"}), &json!({}), &later).unwrap();
+        assert_eq!(later.lock().unwrap().len(), 1);
+        super::carry_file(store.as_ref(), "delete", &json!({"id": "f_1"}), &json!({}), &later).unwrap();
+        let after: Mutex<super::Sources> = Mutex::default();
+        super::carry_file(store.as_ref(), "text", &json!({"id": "f_1"}), &json!({}), &after).unwrap();
+        assert!(after.lock().unwrap().is_empty(), "a deleted file carries nothing");
     }
 }

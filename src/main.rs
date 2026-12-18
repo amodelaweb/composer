@@ -5,6 +5,7 @@ mod cron;
 mod dts;
 mod egress;
 mod events;
+mod files;
 mod images;
 mod import;
 mod issuer;
@@ -241,6 +242,22 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     }
     // Where `connect` links point: the public URL behind a proxy, else the bind address.
     let admin_url = format!("{}/admin", auth.resource().map_or_else(|| format!("http://{addr}"), str::to_string));
+    // Files callers upload and scripts keep (`files.*`): bytes on disk, URLs that stream them.
+    let files = files::Files::new(
+        std::env::var("COMPOSER_FILES").unwrap_or_else(|_| "files".into()),
+        auth.resource().map_or_else(|| format!("http://{addr}"), str::to_string),
+        files::Config::from_env(),
+    );
+    {
+        let files = files.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(600));
+            loop {
+                every.tick().await;
+                files.sweep();
+            }
+        });
+    }
     // One Composer, shared by every MCP session and by the triggers.
     let composer = server::Composer {
         run_log,
@@ -255,6 +272,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         judge,
         bus: bus.clone(),
         limits,
+        files: files.clone(),
     };
     // Triggers: schedules, webhooks and upstream events that run scripts and wake agents.
     let triggers = triggers::Triggers::new(triggers::dir(plugins), composer.clone(), bus, store.clone());
@@ -320,6 +338,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         .merge(triggers::router(triggers))
         .merge(well_known)
         .merge(health)
+        .merge(files::router(files))
         .merge(admin_api)
         .merge(admin::public(admin))
         .merge(issuer);
