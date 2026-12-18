@@ -684,7 +684,7 @@ function serverDetail(s) {
   if (s.connected && (s.toolList || []).length) {
     table = h("table", { class: "sub" }, h("thead", {}, h("tr", {}, h("th", {}, "Tool"), h("th", {}, "Risk"), h("th", {}, "Pin"), h("th", {}, "Own tags"), h("th", {}, "Found by"))),
       h("tbody", {}, s.toolList.map((t) => {
-        const sel = h("select", { "data-tool": t.name, "aria-label": "Risk of " + t.name }, ["read", "write-soft", "write-hard"].map((c) => h("option", { value: c }, c)));
+        const sel = h("select", { "data-tool": t.name, "aria-label": "Risk of " + t.name, disabled: s.inGit }, ["read", "write-soft", "write-hard"].map((c) => h("option", { value: c }, c)));
         sel.value = t.risk === "unclassified" ? t.suggested : t.risk;
         return h("tr", {},
           h("td", {}, h("div", { style: "font-weight:500" }, t.name), h("div", { class: "muted" }, (t.description || "").slice(0, 160))),
@@ -709,7 +709,7 @@ function serverDetail(s) {
     await loadServers();
   });
   if (reset) reset.onclick = () => busy(reset, err, async () => { detail[s.name] = await api("DELETE", `/servers/${encodeURIComponent(s.name)}/tags`); await loadServers(); });
-  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, s.connected ? pin : ""), err, accessBlock(s), trustBlock(s), offerBlock(s), networkBlock(s), logCard(s.name));
+  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, !s.connected ? "" : s.inGit ? h("span", { class: "muted" }, "Risk and pins are kept in git: set risk: in its manifest, then run composer pin") : pin), err, accessBlock(s), trustBlock(s), offerBlock(s), networkBlock(s), logCard(s.name));
 }
 // Trust lets a shared server read global values and Composer's environment. Given only here, by
 // an approver of default, after seeing what it runs; any change by someone else takes it away.
