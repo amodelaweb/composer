@@ -230,7 +230,7 @@ The script decides what an event is worth. It can drop it. It can act through th
 approval rules (with no human present, writes that need approval wait as proposals). Or it
 can wake the agent with `events.emit({ name: "pr.review", data: { title, url }, id })`.
 Payloads are checked against the declared fields like `judge` answers, so an agent gets a
-small shaped event, never a raw webhook body. Webhooks arrive at `POST /hooks/<name>` and
+small shaped event, never a raw webhook body. Webhooks arrive at `POST /hooks/whk_<random id>` (shown with the trigger) and
 must carry the secret as a bearer token, a GitHub `X-Hub-Signature-256`, or a Standard
 Webhooks signature. Upstream events are pulled with `events/poll` from servers that offer
 them, and the cursor is saved so a restart misses nothing. `{ triggers }` in `search`
@@ -296,7 +296,7 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_RUN_RESULT_MB` | `16` | largest result a run may hand back |
 | `COMPOSER_UNSAFE_NO_SANDBOX` | unset | `1` runs snippets without an OS sandbox (development only) |
 | `COMPOSER_TRIGGERS` | `$COMPOSER_PLUGINS/triggers` | trigger files in git (reloaded when they or their scripts change) |
-| `COMPOSER_WORKSPACE` | `default` | the workspace CLI commands act in |
+| `COMPOSER_WORKSPACE` | `default` | the workspace the `lint`, `scripts` and `stats` commands act in |
 | `COMPOSER_ADAPTER_<NAME>` | none | URL of a sign-in adapter, e.g. `COMPOSER_ADAPTER_RELAY=http://127.0.0.1:8791` (see [docs/adapters.md](docs/adapters.md)) |
 | `COMPOSER_HOMES` | `homes` | where each plugin gets its private home (its `files:`, its caches) |
 | `COMPOSER_IMAGES` | `images` | where the images servers run in are kept, flattened, one folder per digest |
@@ -412,9 +412,10 @@ directly and need a preconfigured client.
 
 ### Workspaces
 
-Teams share one Composer without seeing each other's work. `/mcp` serves the `default`
-workspace, where the scopes above apply. `/w/<name>/mcp` serves another workspace, where
-only its members act:
+Teams share one Composer without seeing each other's work. There is one endpoint, `/mcp`:
+who signs in decides the workspace, not the URL. Someone with a role in `default` (static
+tokens, admins) works there, where the scopes above apply; anyone else works in the workspace
+they belong to (their own home, if they have several). Only a workspace's members act in it:
 
 ```yaml
 # auth.yaml
@@ -446,11 +447,11 @@ admins:
   member sign in with their own account (the admin page's **My sign-ins**); their key or
   grant is used only for their calls and never falls back to a shared one.
 - **Scripts and triggers** go in `scripts/<workspace>/` and `triggers/<workspace>/`; files
-  at the top belong to `default`. Webhooks are `/w/<workspace>/hooks/<name>`.
+  at the top belong to `default`. Webhooks have no sign-in: each trigger gets a random public address, `/hooks/whk_<24 characters>`, shown in its listing, and its secret authenticates the call.
 - **Memory, proposals, events and the run log** are kept per workspace. Only the
   workspace's approvers see and decide its proposals.
-- **CLI:** `COMPOSER_WORKSPACE=research composer lint` (also `scripts`, `stats`,
-  `proposals`, `approve`, `reject`).
+- **CLI:** `COMPOSER_WORKSPACE=research composer lint` (also `scripts` and `stats`). `proposals`,
+  `approve` and `reject` act in the approver token's own workspace.
 
 ## Safety
 

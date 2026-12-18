@@ -2213,11 +2213,14 @@ mod wire {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // As the front door does: the workspace comes from the path.
+        // The front door picks the workspace from who the caller is. Here one caller plays
+        // two people: `/mcp` is `default`'s, `/as/<workspace>/mcp` another workspace's.
         let scoped = axum::Router::new().nest_service("/mcp", mcp);
-        let app = scoped.clone().nest("/w/{ws}", scoped).layer(axum::middleware::from_fn(
+        let app = scoped.clone().nest("/as/{ws}", scoped).layer(axum::middleware::from_fn(
             move |mut req: axum::extract::Request, next: axum::middleware::Next| {
-                let workspace = crate::auth::workspace_in_path(req.uri().path()).to_string();
+                let path = req.uri().path();
+                let workspace = path.strip_prefix("/as/").and_then(|r| r.split('/').next()).unwrap_or("default");
+                let workspace = workspace.to_string();
                 req.extensions_mut().insert(crate::auth::Principal { workspace, ..principal.clone() });
                 next.run(req)
             },
@@ -2329,7 +2332,7 @@ mod wire {
     async fn workspaces_keep_connections_scripts_memory_approvals_and_events_apart() {
         use rmcp::model::{ClientRequest, CustomRequest, ServerResult};
         let url = server().await;
-        let research_url = url.replace("/mcp", "/w/research/mcp");
+        let research_url = url.replace("/mcp", "/as/research/mcp");
         let (home, _) = connect_with(url, ProtocolVersion::LATEST, true, false).await;
         let (lab, _) = connect_with(research_url, ProtocolVersion::LATEST, true, false).await;
 

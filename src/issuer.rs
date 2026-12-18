@@ -649,7 +649,7 @@ mod tests {
         auth.set_issuer(issuer.clone());
         tokio::spawn(async move { axum::serve(l, router(issuer)).await.unwrap() });
         assert_eq!(
-            auth.metadata("default")["authorization_servers"],
+            auth.metadata()["authorization_servers"],
             json!([base]),
             "clients are sent here, not to the provider"
         );

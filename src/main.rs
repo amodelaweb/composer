@@ -274,8 +274,7 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         .route("/graphql", axum::routing::post(graphql))
         .with_state((catalog, library.clone()))
         .layer(middleware::from_fn_with_state((auth.clone(), &["search"][..]), authenticate));
-    let metadata = auth.metadata(auth::DEFAULT_WORKSPACE);
-    let for_workspace = auth.clone();
+    let metadata = auth.metadata();
     let well_known = axum::Router::new()
         .route(
             "/.well-known/oauth-protected-resource",
@@ -288,13 +287,6 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         .route(
             "/.well-known/oauth-protected-resource/mcp",
             axum::routing::get(move || async move { axum::Json(metadata) }),
-        )
-        // And for each workspace's `/w/<name>/mcp`.
-        .route(
-            "/.well-known/oauth-protected-resource/w/{ws}/mcp",
-            axum::routing::get(move |axum::extract::Path(ws): axum::extract::Path<String>| async move {
-                axum::Json(for_workspace.metadata(&ws))
-            }),
         );
     // Liveness only: upstream detail stays behind auth (`{ upstreams }` in search).
     let health = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
@@ -321,11 +313,11 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         }
         _ => axum::Router::new(),
     };
-    // Workspace endpoints: the same routes under `/w/<name>`; `authenticate` reads the name.
-    let scoped = mcp.merge(graphql).merge(approvals).merge(triggers::router(triggers));
-    let app = scoped
-        .clone()
-        .nest("/w/{ws}", scoped)
+    // One set of routes: `authenticate` picks the workspace from who the caller is.
+    let app = mcp
+        .merge(graphql)
+        .merge(approvals)
+        .merge(triggers::router(triggers))
         .merge(well_known)
         .merge(health)
         .merge(admin_api)
@@ -551,7 +543,7 @@ type Reply = (StatusCode, axum::Json<serde_json::Value>);
 type Who = axum::Extension<auth::Principal>;
 type Id = axum::extract::Path<std::collections::HashMap<String, String>>;
 
-/// The `{id}` of a route that may sit under `/w/{ws}`.
+/// The `{id}` of a route.
 fn id_of(axum::extract::Path(p): Id) -> String {
     p.get("id").cloned().unwrap_or_default()
 }
@@ -597,9 +589,7 @@ async fn reject(State(r): Reg, who: Who, id: Id) -> Reply {
 fn approver_client() -> anyhow::Result<(reqwest::Client, String, String)> {
     let token = std::env::var("COMPOSER_APPROVER_TOKEN").context("set COMPOSER_APPROVER_TOKEN")?;
     let addr = std::env::var("COMPOSER_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into());
-    // COMPOSER_WORKSPACE picks another workspace's queue.
-    let prefix = std::env::var("COMPOSER_WORKSPACE").map(|w| auth::prefix(&w)).unwrap_or_default();
-    Ok((reqwest::Client::new(), format!("http://{addr}{prefix}/approvals"), format!("Bearer {token}")))
+    Ok((reqwest::Client::new(), format!("http://{addr}/approvals"), format!("Bearer {token}")))
 }
 
 async fn proposals() -> anyhow::Result<()> {
@@ -705,10 +695,9 @@ async fn authenticate(
     next: Next,
 ) -> Response {
     let bearer = req.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path(), |u| u.path());
-    let workspace = auth::workspace_in_path(path).to_string();
+    // The workspace is who the caller is, not a part of the URL.
     let principal = match bearer {
-        Some(b) => auth.authenticate_in(b.trim(), &workspace).await,
+        Some(b) => auth.authenticate_home(b.trim()).await,
         None => Err("missing bearer token".into()),
     };
     match principal {
@@ -728,7 +717,7 @@ async fn authenticate(
         Err(e) if e.starts_with("no workspace ") => (StatusCode::NOT_FOUND, e).into_response(),
         Err(e) => {
             tracing::info!("rejected request: {e}");
-            (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, auth.challenge(&workspace))], "unauthorized").into_response()
+            (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, auth.challenge())], "unauthorized").into_response()
         }
     }
 }
