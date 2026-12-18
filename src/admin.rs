@@ -232,6 +232,7 @@ fn workspace_managed(method: &axum::http::Method, path: &str) -> bool {
         ("POST", ["detect"])
             | ("GET" | "POST", ["servers"])
             | ("GET" | "DELETE", ["servers", _])
+            | ("GET", ["servers", _, "log"])
             | ("POST", ["servers", _, "review"])
             | ("PUT" | "DELETE", ["servers", _, "tags"])
             | ("PUT", ["servers", _, "network" | "access"])
@@ -254,6 +255,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/detect", post(detect_kind))
         .route("/admin/api/servers", get(servers).post(add_server))
         .route("/admin/api/servers/{name}", get(server).delete(remove_server))
+        .route("/admin/api/servers/{name}/log", get(server_log))
         .route("/admin/api/servers/{name}/review", post(review))
         .route("/admin/api/servers/{name}/sign-in", post(sign_in_again))
         .route("/admin/api/servers/{name}/signin-link", post(signin_link))
@@ -469,6 +471,8 @@ fn summary(e: &Entry, who: &str) -> Value {
         "version": *e.version.read().expect("version lock"),
         "connected": tools.is_ok(),
         "error": tools.as_ref().err(),
+        // The last thing it printed when `who` started it, if it is down.
+        "lastOutput": tools.is_err().then(|| e.output_of(who).tail(1)).filter(|t| !t.is_empty()),
         "tools": list.len(),
         "unpinned": count(policy::Pin::Unpinned),
         "changed": count(policy::Pin::Changed),
@@ -503,6 +507,10 @@ fn summary(e: &Entry, who: &str) -> Value {
 
 fn detail(e: &Entry, who: &str) -> Value {
     let mut v = summary(e, who);
+    // Why it is down, with what it printed when `who` started it: no other person's.
+    if let Err(reason) = e.snapshot() {
+        v["error"] = json!(e.output_of(who).explain(&reason, composer_extensions::probe::TAIL));
+    }
     // What it runs, for deciding whether to trust it.
     v["runs"] = e.runs();
     v["toolList"] = e
@@ -767,6 +775,13 @@ fn managed(a: &Admin, name: &str, p: &Principal) -> Result<Arc<Entry>, Failed> {
 
 async fn server(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
     Ok(Json(with_network(&a, &*managed(&a, &name, &p)?, &p)))
+}
+
+/// How `name` started and what it printed, as the caller's own starts: on a personal server
+/// each person reads only theirs. Redacted when stored.
+async fn server_log(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
+    let output = managed(&a, &name, &p)?.output_of(&p.name);
+    Ok(Json(json!({"attempts": output.attempts(), "lines": output.lines()})))
 }
 
 /// `detail` plus where the server's processes went: its policy, the hosts seen, the list that
@@ -1536,7 +1551,10 @@ async fn install(a: &Admin, add: Adding) -> anyhow::Result<Arc<Entry>> {
     if e.personal
         && let Some(o) = owner
     {
-        e.discover(Some(o)).await?;
+        let tail = composer_extensions::probe::TAIL;
+        e.discover(Some(o))
+            .await
+            .map_err(|err| anyhow::anyhow!(e.output(Some(o)).explain(&format!("{err:#}"), tail)))?;
     }
     Ok(e)
 }
@@ -2590,6 +2608,113 @@ mod tests {
                 .0,
             403
         );
+    }
+
+    /// A server that cannot start says why to whoever adds it, from what it printed; a value it
+    /// prints of its own is never shown, and a personal server's output is its person's alone.
+    #[tokio::test]
+    async fn a_server_that_will_not_start_says_why() {
+        const MEMBER: &str = "member-token";
+        let hash = |t: &str| hex::encode(crate::auth::hash_token(t));
+        let config: AuthConfig = serde_norway::from_str(&format!(
+            "tokens:\n  - {{ name: caro, hash: \"sha256:{}\", scopes: [] }}\n  - {{ name: dan, hash: \"sha256:{}\", scopes: [] }}\nworkspaces:\n  lab:\n    members:\n      - {{ token: caro, role: approver }}\n      - {{ token: dan, role: approver }}\n",
+            hash("caro-token"),
+            hash("dan-token")
+        ))
+        .unwrap();
+        let auth = Arc::new(Auth::from_config(config, Some(MEMBER.into()), Some(APPROVER.into())).unwrap());
+        let registry = stored_registry();
+        let base = serve(api(Arc::new(Admin::new(registry, shared_secrets(), auth)))).await;
+        let as_ = |token: &'static str, method: reqwest::Method, path: &str, body: Option<Value>| {
+            let mut req = reqwest::Client::new().request(method, format!("{base}/admin/api{path}")).bearer_auth(token);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            async move {
+                let res = req.send().await.unwrap();
+                (res.status().as_u16(), res.json::<Value>().await.unwrap_or_default())
+            }
+        };
+        use reqwest::Method;
+        let crash = |script: &str| json!({"command": "sh", "args": ["-c", script]});
+        let add = |name: &str, personal: bool, ws: &[&str], script: &str, env: Value| json!({"name": name, "upstream": crash(script), "personal": personal, "workspaces": ws, "env": env});
+        let text = |v: &Value| v.to_string();
+
+        // Shared: the add answers with the reason and the process's last words; the list has
+        // the reason alone; the log has both the attempt and the lines.
+        let (status, added) = as_(
+            "caro-token",
+            Method::POST,
+            "/servers",
+            Some(add("lg-boom", false, &["lab"], "echo 'cannot run cargo: gone' >&2; exit 1", json!({}))),
+        )
+        .await;
+        assert_eq!(status, 200, "{added}");
+        let error = added["error"].as_str().unwrap();
+        assert!(error.contains("\nIts output:\ncannot run cargo: gone"), "{error}");
+        let (_, listed) = as_("caro-token", Method::GET, "/servers", None).await;
+        let row = listed.as_array().unwrap().iter().find(|s| s["name"] == "lg-boom").unwrap();
+        assert!(!row["error"].as_str().unwrap().contains("Its output"), "the list names the reason only: {row}");
+        assert_eq!(row["lastOutput"], "cannot run cargo: gone", "{row}");
+        let (status, log) = as_("caro-token", Method::GET, "/servers/lg-boom/log", None).await;
+        assert_eq!(status, 200, "{log}");
+        assert_eq!(log["lines"][0]["text"], "cannot run cargo: gone", "{log}");
+        assert_eq!((log["attempts"][0]["ok"].as_bool(), log["attempts"].as_array().unwrap().len()), (Some(false), 1));
+        assert!(log["attempts"][0]["outcome"].as_str().unwrap().len() > 3, "{log}");
+
+        // A value the server prints is hidden in the add's answer, the detail and the log.
+        let leaky = add(
+            "lg-leak",
+            false,
+            &["lab"],
+            "echo \"key=$LG_KEY\" >&2; echo \"again $LG_KEY\" >&2; exit 1",
+            json!({"LG_KEY": "hunter2-hunter2"}),
+        );
+        let (status, added) = as_("caro-token", Method::POST, "/servers", Some(leaky)).await;
+        assert_eq!(status, 200, "{added}");
+        let (_, detail) = as_("caro-token", Method::GET, "/servers/lg-leak", None).await;
+        let (_, log) = as_("caro-token", Method::GET, "/servers/lg-leak/log", None).await;
+        for shown in [&added, &detail, &log] {
+            assert!(!text(shown).contains("hunter2"), "{shown}");
+        }
+        assert!(text(&log).contains("again ***"), "{log}");
+
+        // Outside her reach it is not there.
+        assert_eq!(
+            as_(APPROVER, Method::POST, "/servers", Some(add("lg-def", false, &["default"], "exit 1", json!({}))))
+                .await
+                .0,
+            200
+        );
+        assert_eq!(as_("caro-token", Method::GET, "/servers/lg-def/log", None).await.0, 404);
+        assert_eq!(as_(APPROVER, Method::GET, "/servers/lg-def/log", None).await.0, 200);
+        assert_eq!(as_(MEMBER, Method::GET, "/servers/lg-boom/log", None).await.0, 403);
+
+        // Personal: each person's start is theirs; the other approver's log is empty, and the
+        // add of a person whose own start fails carries the output.
+        let (status, mine) = as_(
+            "caro-token",
+            Method::POST,
+            "/servers",
+            Some(add(
+                "lg-me",
+                true,
+                &["lab"],
+                "echo caro-$((40+2)) >&2; exit 1",
+                json!({"LG_ME_KEY": "caro-own-value"}),
+            )),
+        )
+        .await;
+        assert_eq!(status, 400, "{mine}");
+        assert!(mine["error"].as_str().unwrap().contains("Its output:\ncaro-42"), "{mine}");
+        let (_, caro) = as_("caro-token", Method::GET, "/servers/lg-me/log", None).await;
+        assert_eq!(caro["lines"][0]["text"], "caro-42", "{caro}");
+        let (status, dan) = as_("dan-token", Method::GET, "/servers/lg-me/log", None).await;
+        assert_eq!((status, &dan["lines"], &dan["attempts"]), (200, &json!([]), &json!([])), "{dan}");
+        let (_, dan_detail) = as_("dan-token", Method::GET, "/servers/lg-me", None).await;
+        assert!(!text(&dan_detail).contains("caro-42"), "{dan_detail}");
+        let (_, full) = as_(APPROVER, Method::GET, "/servers/lg-me/log", None).await;
+        assert!(!text(&full).contains("caro-42"), "a full manager reads their own buffer too: {full}");
     }
 
     /// An approver of lab alone adds and manages lab's servers, their secrets, tags and flows,

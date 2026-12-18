@@ -17,6 +17,13 @@ const OPENAPI_PATHS: [&str; 6] =
 /// A command it has to start to find out runs through `net`, jailed like any plugin.
 pub async fn detect(input: &str, drivers: &[std::sync::Arc<dyn Driver>], net: &composer_sdk::Net) -> Detected {
     let input = input.trim();
+    if installs_a_program(input) {
+        return Detected {
+            kind: "unknown".into(),
+            detail: "that installs a program; it does not run one. Give the command that starts the server (`npx -y <package>`, `uvx <package>`), or an image with its own command.".into(),
+            ..Default::default()
+        };
+    }
     if is_url(input)
         && let Err(e) = Url::parse(input)
     {
@@ -32,6 +39,24 @@ pub async fn detect(input: &str, drivers: &[std::sync::Arc<dyn Driver>], net: &c
         detail: format!("{input} answered neither as MCP (Streamable HTTP or SSE) nor with an OpenAPI document"),
         ..Default::default()
     }
+}
+
+/// A package manager's install line (`cargo install x`, `sudo apt install y`, `$ npm i z`).
+fn installs_a_program(input: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    let mut words = lower.split_whitespace().skip_while(|w| matches!(*w, "$" | "sudo"));
+    let (Some(tool), verb) = (words.next(), words.next()) else { return false };
+    let tool = tool.strip_prefix('$').unwrap_or(tool);
+    let verbs: &[&str] = match tool {
+        "cargo" => &["install", "add"],
+        "npm" => &["install", "i", "add"],
+        "pnpm" => &["add", "install"],
+        "yarn" => &["add"],
+        "pip" | "pip3" | "go" | "brew" | "apt" | "apt-get" => &["install"],
+        "uv" => return verb == Some("pip") && words.next() == Some("install"),
+        _ => return false,
+    };
+    verb.is_some_and(|v| verbs.contains(&v))
 }
 
 pub(crate) fn is_url(input: &str) -> bool {
@@ -242,6 +267,35 @@ async fn first_chunk(mut res: reqwest::Response) -> String {
     }
 }
 
+/// Lines of a server's output shown with an error.
+pub const TAIL: usize = 15;
+
+/// Keeps what `stderr` prints in `output`, and forwards each line to the Composer's own
+/// stderr as an inherited one would show. Ends when the process closes it.
+pub(crate) async fn capture(stderr: tokio::process::ChildStderr, output: std::sync::Arc<composer_sdk::Output>) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+    let mut reader = tokio::io::BufReader::new(stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        // A line is cut where it passes 64 KiB, so a flood without newlines cannot fill memory.
+        match (&mut reader).take(64 * 1024).read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&buf);
+        eprintln!("{}", line.trim_end());
+        output.line(&line);
+    }
+}
+
+/// Lets `capture` read what the process printed before it ended.
+pub(crate) async fn settle(reader: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(r) = reader {
+        let _ = tokio::time::timeout(Duration::from_secs(1), r).await;
+    }
+}
+
 /// A command line: started once, no secrets, to see whether it speaks MCP over stdio.
 pub(crate) async fn mcp_command(input: &str, net: &composer_sdk::Net) -> Detected {
     let words = split(input);
@@ -250,21 +304,29 @@ pub(crate) async fn mcp_command(input: &str, net: &composer_sdk::Net) -> Detecte
     };
     let upstream = json!({"command": cmd, "args": args});
     let mut command = net.command(cmd);
-    command.args(args).stderr(std::process::Stdio::null());
+    command.args(args);
     // The host's, unless the jail set them (a server on its own image has its own PATH).
     for k in ["PATH", "HOME", "TMPDIR"] {
         if let Some(v) = std::env::var_os(k).filter(|_| !net.env.iter().any(|(n, _)| n == k)) {
             command.env(k, v);
         }
     }
+    let output = std::sync::Arc::new(composer_sdk::Output::default());
+    let (reader, o) = (std::sync::Mutex::new(None), output.clone());
     let probe = async {
-        let client = ().serve(rmcp::transport::TokioChildProcess::new(command)?).await?;
+        let (transport, stderr) =
+            rmcp::transport::TokioChildProcess::builder(command).stderr(std::process::Stdio::piped()).spawn()?;
+        *reader.lock().expect("reader lock") = stderr.map(|s| tokio::spawn(capture(s, o)));
+        let client = ().serve(transport).await?;
         let name = client.peer_info().and_then(|i| i.server_info.as_ref().map(|s| s.name.clone()));
         let tools = client.list_all_tools().await?;
         let _ = client.cancel().await;
         anyhow::Ok((name, tools.len()))
     };
-    match tokio::time::timeout(Duration::from_secs(60), probe).await {
+    let result = tokio::time::timeout(Duration::from_secs(60), probe).await;
+    let reader = reader.lock().expect("reader lock").take();
+    settle(reader).await;
+    match result {
         Ok(Ok((name, n))) => Detected {
             kind: "stdio".into(),
             auth: "none".into(),
@@ -278,8 +340,11 @@ pub(crate) async fn mcp_command(input: &str, net: &composer_sdk::Net) -> Detecte
             kind: "stdio".into(),
             auth: "token".into(),
             upstream,
-            detail: format!(
-                "the command did not start as an MCP server without secrets ({e:#}); add the variables it needs and try again"
+            detail: output.explain(
+                &format!(
+                    "the command did not start as an MCP server without secrets ({e:#}). Fill in the variables it needs in the form below and press Add: they are used when it first starts"
+                ),
+                TAIL,
             ),
             ..Default::default()
         },
@@ -287,7 +352,7 @@ pub(crate) async fn mcp_command(input: &str, net: &composer_sdk::Net) -> Detecte
             kind: "stdio".into(),
             auth: "none".into(),
             upstream,
-            detail: "the command did not answer within 60 s".into(),
+            detail: output.explain("the command did not answer within 60 s", TAIL),
             ..Default::default()
         },
     }
@@ -457,5 +522,49 @@ mod tests {
             param("Bearer resource_metadata=https://h/m, x=1", "resource_metadata").as_deref(),
             Some("https://h/m")
         );
+    }
+
+    #[tokio::test]
+    async fn an_install_line_is_not_a_server_and_a_crash_shows_its_output() {
+        let installs = [
+            "cargo install foo",
+            "cargo add foo",
+            "npm install x",
+            "npm i x",
+            "NPM add x",
+            "pnpm add x",
+            "pnpm install x",
+            "yarn add x",
+            "pip install x",
+            "pip3 install x",
+            "uv pip install x",
+            "go install x@latest",
+            "brew install x",
+            "apt install x",
+            "apt-get install x",
+            "sudo apt install x",
+            "$ sudo cargo install x",
+            "$ npm install x",
+        ];
+        for line in installs {
+            let found = detect(line).await;
+            assert_eq!(found.kind, "unknown", "{line}");
+            assert!(
+                found.detail.starts_with("that installs a program; it does not run one"),
+                "{line}: {}",
+                found.detail
+            );
+        }
+        for line in ["npx -y x", "uvx x", "cargo run", "npm run x", "uv run x", "pip list", "go run x", "yarn start"] {
+            assert!(!super::installs_a_program(line), "{line}");
+        }
+        let found = detect(r#"sh -c "echo 'boom: no such thing' >&2; exit 3""#).await;
+        assert_eq!(found.kind, "stdio");
+        assert!(
+            found.detail.contains("Fill in the variables it needs in the form below and press Add"),
+            "{}",
+            found.detail
+        );
+        assert!(found.detail.contains("Its output:\nboom: no such thing"), "{}", found.detail);
     }
 }

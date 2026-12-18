@@ -83,6 +83,8 @@ pub struct Setup<'a> {
     pub call_timeout: std::time::Duration,
     /// Its way to the network: child processes and HTTP clients.
     pub net: Net,
+    /// Where a stdio child's stderr and the start's outcome are kept.
+    pub output: Arc<crate::Output>,
 }
 
 pub struct Connected {

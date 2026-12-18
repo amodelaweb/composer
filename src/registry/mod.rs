@@ -174,6 +174,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
         version: RwLock::new(None),
         conns: Default::default(),
         refused: Default::default(),
+        logs: Default::default(),
     })
 }
 
@@ -508,6 +509,9 @@ pub struct Entry {
     conns: std::sync::Mutex<HashMap<String, ConnSlot>>,
     /// Who answers this upstream's questions while its calls run.
     asker: Arc<AskerSlot>,
+    /// What it printed and how its starts went, by whose credentials it ran with (as `conns`).
+    /// In memory only: gone when the Composer restarts.
+    logs: std::sync::Mutex<HashMap<String, Arc<composer_sdk::Output>>>,
     /// Whose OAuth grant was refused (same keys as `conns`): they must sign in again; retries
     /// cannot fix it.
     refused: std::sync::Mutex<BTreeSet<String>>,
@@ -791,6 +795,7 @@ impl Entry {
             version: RwLock::new(None),
             conns: Default::default(),
             refused: Default::default(),
+            logs: Default::default(),
             personal: false,
             asker: Arc::default(),
             homes: PathBuf::from("homes"),
@@ -820,7 +825,39 @@ impl Entry {
         self.discover(Some(&owner)).await
     }
 
+    /// The output of the server as run with `owner`'s credentials.
+    pub fn output(&self, owner: Option<&str>) -> Arc<composer_sdk::Output> {
+        self.logs.lock().expect("logs lock").entry(key_of(owner)).or_default().clone()
+    }
+
+    /// Whose output `who` may read: their own on a personal server, the shared one otherwise.
+    pub fn output_of(&self, who: &str) -> Arc<composer_sdk::Output> {
+        self.output(self.personal.then_some(who))
+    }
+
+    /// Every value this server may read for `owner`, for hiding from what it prints.
+    fn secret_values(&self, owner: Option<&str>, token: Option<&str>) -> Vec<String> {
+        self.reads().iter().filter_map(|n| self.value(owner, n)).chain(token.map(str::to_string)).collect()
+    }
+
+    /// Starts (or restarts) the server for `owner`, keeping how it went where people can read it.
     async fn connect(&self, owner: Option<&str>) -> anyhow::Result<Conn> {
+        let output = self.output(owner);
+        output.hide(self.secret_values(owner, None));
+        match self.start(owner, &output).await {
+            Ok(conn) => {
+                output.attempt(Ok(self.snapshot().map_or(0, |t| t.len())));
+                Ok(conn)
+            }
+            Err(e) => {
+                let reason = output.redact(&format!("{e:#}"));
+                output.attempt(Err(&reason));
+                Err(anyhow::anyhow!(reason))
+            }
+        }
+    }
+
+    async fn start(&self, owner: Option<&str>, output: &Arc<composer_sdk::Output>) -> anyhow::Result<Conn> {
         if self.personal && owner.is_none() {
             bail!("{} uses personal credentials: connect it as a signed-in person", self.name);
         }
@@ -834,6 +871,7 @@ impl Entry {
         }
         let driver = drivers::for_config(&config)?;
         let (token, expires) = self.token(owner).await?;
+        output.hide(self.secret_values(owner, token.as_deref()));
         // A home of its own: the server's is hidden from jailed processes, and tools that read
         // their session from a file get it written there.
         let jailed = crate::egress::current().is_some();
@@ -898,6 +936,7 @@ impl Entry {
             asker: self.asker.clone(),
             call_timeout,
             net,
+            output: output.clone(),
         };
         let connected = driver.connect(&config, setup).await?;
         let (tools, unknown) = contract::apply(connected.tools, &self.contract);

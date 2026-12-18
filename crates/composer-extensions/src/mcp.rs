@@ -1,7 +1,7 @@
 //! The MCP driver: Streamable HTTP (`url`), the legacy HTTP+SSE transport (`url` with
 //! `transport: sse`) and stdio servers (`command`, `args`).
 
-use std::sync::Arc;
+use std::{process::Stdio, sync::Arc};
 
 use anyhow::{Context as _, bail};
 use futures::future::BoxFuture;
@@ -133,7 +133,15 @@ impl Driver for Mcp {
                 (None, Some(cmd)) => {
                     let mut command = setup.net.command(cmd);
                     command.args(&c.args).envs((setup.env)());
-                    serve(Forwarder::new(setup.plugin, setup.asker.clone()), TokioChildProcess::new(command)?).await?
+                    let (transport, stderr) = TokioChildProcess::builder(command).stderr(Stdio::piped()).spawn()?;
+                    let reader = stderr.map(|s| tokio::spawn(detect::capture(s, setup.output.clone())));
+                    match serve(Forwarder::new(setup.plugin, setup.asker.clone()), transport).await {
+                        Ok(client) => client,
+                        Err(e) => {
+                            detect::settle(reader).await;
+                            return Err(e);
+                        }
+                    }
                 }
                 (None, None) => bail!("an MCP upstream needs url or command"),
             };
@@ -360,6 +368,7 @@ mod tests {
             asker: std::sync::Arc::new(super::NoAsker),
             call_timeout: std::time::Duration::from_secs(5),
             net: composer_sdk::Net::open(),
+            output: Default::default(),
         };
         let c = Mcp.connect(&config, setup).await.unwrap_or_else(|e| panic!("{e:#}"));
         assert!(c.tools.iter().any(|t| t.name == "ping"));
@@ -387,6 +396,7 @@ mod tests {
                 asker: std::sync::Arc::new(super::NoAsker),
                 call_timeout: std::time::Duration::from_secs(5),
                 net: composer_sdk::Net::open(),
+                output: Default::default(),
             };
             let c = Mcp.connect(&config, setup).await.unwrap_or_else(|e| panic!("modern_only={modern_only}: {e:#}"));
             assert_eq!(c.tools.iter().map(|t| t.name.to_string()).collect::<Vec<_>>(), ["ping", "slow"]);
@@ -407,6 +417,7 @@ mod tests {
             asker: std::sync::Arc::new(super::NoAsker),
             call_timeout: std::time::Duration::from_secs(1),
             net: composer_sdk::Net::open(),
+            output: Default::default(),
         };
         let c = Mcp.connect(&config, setup).await.unwrap();
         match c.session.invoke("slow", json!({})).await {

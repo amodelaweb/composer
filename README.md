@@ -472,6 +472,22 @@ Composer logs what a schema leaves out when it connects (a required field it doe
 a page size with no maximum, tools with no output schema). A `contract` is part of the
 definition a pin approves, so changing it asks for review again.
 
+### When a server is down
+
+Open the server on the Servers page: its row says why in a few words (`down: cannot run cargo`)
+and its **Log** card shows how each start went (the last 10) and what the process printed on
+stderr (the last 200 lines, each cut at 500 characters), including the egress shim's own
+messages. Adding a server that fails to start, and Detect on a command, show the same output
+under the error, so a workspace approver does not need the host's logs. The lines still go to
+the Composer's stderr as before.
+
+Every value the server may read (its variables, token, and the shared, workspace and global
+values it can reach) is replaced by `***` before anything is stored or returned, as is
+whatever follows `Bearer ` or `token=`, `password=`, `secret=`, `api_key=`; values shorter than
+6 characters are left alone. On a server with personal credentials each person sees only their
+own starts and output, never another person's, managers included. The log is in memory: it is
+empty after the Composer restarts, until the server starts again.
+
 Your own plugins live in `plugins/`, which this repo ignores: keep that folder in a
 private repo. `composer add [todoist | ./folder | git-url#subdir]` installs a plugin from
 the command line and shows what it will run before it does.
