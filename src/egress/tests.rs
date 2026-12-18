@@ -14,27 +14,27 @@ fn lists_name_hosts_wildcards_and_ports() {
         "git.example.com:9418".into(),
     ])));
     let public = [ip("93.184.215.14")];
-    assert_eq!(p.decide("api.rappi.com", 443, &public), Ok(()));
-    assert_eq!(p.decide("files.pythonhosted.org", 443, &public), Ok(()));
-    assert!(p.decide("pythonhosted.org", 443, &public).is_err(), "a wildcard covers subdomains only");
-    assert!(p.decide("api.rappi.com", 8443, &public).is_err(), "no port: 80 and 443 only");
-    assert_eq!(p.decide("git.example.com", 9418, &public), Ok(()));
+    assert_eq!(p.decide(true, "api.rappi.com", 443, &public), Ok(()));
+    assert_eq!(p.decide(true, "files.pythonhosted.org", 443, &public), Ok(()));
+    assert!(p.decide(true, "pythonhosted.org", 443, &public).is_err(), "a wildcard covers subdomains only");
+    assert!(p.decide(true, "api.rappi.com", 8443, &public).is_err(), "no port: 80 and 443 only");
+    assert_eq!(p.decide(true, "git.example.com", 9418, &public), Ok(()));
     assert_eq!(
-        p.decide("evil.example", 443, &public).unwrap_err(),
+        p.decide(true, "evil.example", 443, &public).unwrap_err(),
         "evil.example:443 is not in this plugin's network list"
     );
     // A listed name may resolve to a private address: the list is the human's decision.
     let lan = Policy::of(Some(&NetworkSpec::Hosts(vec!["nas.home".into()])));
-    assert_eq!(lan.decide("nas.home", 443, &[ip("10.0.0.5")]), Ok(()));
+    assert_eq!(lan.decide(true, "nas.home", 443, &[ip("10.0.0.5")]), Ok(()));
     let none = Policy::of(Some(&NetworkSpec::Word("none".into())));
-    assert_eq!(none.decide("api.rappi.com", 443, &public).unwrap_err(), "this plugin has no network");
+    assert_eq!(none.decide(true, "api.rappi.com", 443, &public).unwrap_err(), "this plugin has no network");
 }
 
 #[test]
 fn learn_mode_allows_public_hosts_and_never_private_ones() {
     let learn = Policy::of(None);
     assert_eq!(learn, Policy::Learn);
-    assert_eq!(learn.decide("pypi.org", 443, &[ip("151.101.0.223")]), Ok(()));
+    assert_eq!(learn.decide(true, "pypi.org", 443, &[ip("151.101.0.223")]), Ok(()));
     for addr in [
         "127.0.0.1",
         "10.42.42.98",
@@ -49,9 +49,39 @@ fn learn_mode_allows_public_hosts_and_never_private_ones() {
         "0.0.0.0",
     ] {
         assert!(private(ip(addr)), "{addr} is private");
-        assert!(learn.decide("sneaky.example", 80, &[ip("8.8.8.8"), ip(addr)]).is_err(), "{addr}");
+        assert!(learn.decide(true, "sneaky.example", 80, &[ip("8.8.8.8"), ip(addr)]).is_err(), "{addr}");
     }
     assert!(!private(ip("8.8.8.8")) && !private(ip("2606:4700::1111")));
+}
+
+#[test]
+fn a_list_an_approver_set_never_reaches_a_private_address() {
+    let lan = [ip("10.42.42.98")];
+    let public = [ip("93.184.215.14")];
+    let listed = |h: &str| Policy::of(Some(&NetworkSpec::Hosts(vec![h.into()])));
+    // Learning: refused either way.
+    assert!(Policy::Learn.decide(false, "nomad.lab", 4646, &lan).is_err());
+    // Listed, resolving to the LAN, IP literal, IPv4-mapped: refused without `lan` (an approver's list), allowed with it (a full manager's).
+    for (name, addr) in [("nomad.lab", "10.42.42.98"), ("10.42.42.98", "10.42.42.98"), ("m.lab", "::ffff:10.0.0.1")] {
+        let p = listed(name);
+        assert!(p.decide(false, name, 443, &[ip(addr)]).unwrap_err().contains("administrator"), "{name}");
+        assert_eq!(p.decide(true, name, 443, &[ip(addr)]), Ok(()), "{name}");
+    }
+    // A public answer mixed with a private one is private.
+    assert!(listed("x.example").decide(false, "x.example", 443, &[ip("8.8.8.8"), ip("100.64.0.1")]).is_err());
+    assert_eq!(listed("api.example.com").decide(false, "api.example.com", 443, &public), Ok(()));
+    // Learning is refused even with `lan`.
+    assert!(Policy::Learn.decide(true, "x.example", 443, &lan).is_err());
+}
+
+#[test]
+fn private_names_are_spotted() {
+    let spec = |h: &str| NetworkSpec::Hosts(vec!["api.example.com".into(), h.into()]);
+    for bad in ["10.42.42.98", "127.1", "localhost", "*.local", "nas.lan:8080", "db.internal", "169.254.169.254"] {
+        assert_eq!(Policy::names_lan(&spec(bad)).as_deref(), Some(bad), "{bad}");
+    }
+    assert_eq!(Policy::names_lan(&spec("*.example.com")), None);
+    assert_eq!(Policy::names_lan(&NetworkSpec::Word("learn".into())), None);
 }
 
 #[test]
@@ -76,7 +106,7 @@ fn suggestions_keep_what_went_through() {
     ]
     .into_iter()
     .collect();
-    assert_eq!(suggest(&observed), ["example.com:8080", "files.pythonhosted.org", "github.com", "pypi.org"]);
+    assert_eq!(suggest(&observed, true), ["example.com:8080", "files.pythonhosted.org", "github.com", "pypi.org"]);
 }
 
 mod live {
@@ -115,13 +145,13 @@ mod live {
         let port = origin().await;
 
         // Learning never reaches the Composer's own machine.
-        let learner = e.net("proxy-learner", Policy::Learn, None, None, None).unwrap();
+        let learner = e.net("proxy-learner", (Policy::Learn, true), None, None, None).unwrap();
         let r = learner.http.get(format!("http://127.0.0.1:{port}/")).send().await.unwrap();
         assert_eq!(r.status(), 403);
         assert!(r.text().await.unwrap().contains("private address"));
 
         // A listed host goes through, by the name listed only.
-        let lister = e.net("proxy-lister", listed(&format!("localhost:{port}")), None, None, None).unwrap();
+        let lister = e.net("proxy-lister", (listed(&format!("localhost:{port}")), true), None, None, None).unwrap();
         let r = lister.http.get(format!("http://localhost:{port}/x?y=1")).send().await.unwrap();
         assert_eq!((r.status().as_u16(), r.text().await.unwrap()), (200, "hello".to_string()));
         let r = lister.http.get(format!("http://127.0.0.1:{port}/")).send().await.unwrap();
@@ -130,7 +160,7 @@ mod live {
         let seen = observed(store.as_ref(), "proxy-lister");
         assert_eq!(seen[&format!("localhost:{port}")].count, 1);
         assert_eq!(seen[&format!("127.0.0.1:{port}")].denied, 1, "{seen:?}");
-        assert_eq!(suggest(&seen), [format!("localhost:{port}")]);
+        assert_eq!(suggest(&seen, true), [format!("localhost:{port}")]);
 
         // Without the plugin's password the proxy does not serve.
         let stranger = reqwest::Client::builder()
@@ -138,6 +168,33 @@ mod live {
             .build()
             .unwrap();
         assert_eq!(stranger.get(format!("http://localhost:{port}/")).send().await.unwrap().status(), 407);
+    }
+
+    #[tokio::test]
+    async fn trust_decides_who_reaches_the_lan_and_a_change_applies_at_once() {
+        let e = Egress::new(None, Jail::Off, vec![], vec![]).await.unwrap();
+        let port = origin().await;
+        let by_name = format!("http://localhost:{port}/");
+        let by_ip = format!("http://127.0.0.1:{port}/");
+        let list = || listed(&format!("localhost:{port}"));
+        let status = |net: &composer_sdk::Net, url: &str| {
+            let (c, url) = (net.http.clone(), url.to_string());
+            async move { c.get(url).send().await.unwrap().status().as_u16() }
+        };
+        let untrusted = e.net("lan-untrusted", (list(), false), None, None, None).unwrap();
+        assert_eq!(status(&untrusted, &by_name).await, 403, "a listed name that resolves to the LAN");
+        let learner = e.net("lan-learner", (Policy::Learn, false), None, None, None).unwrap();
+        assert_eq!(status(&learner, &by_ip).await, 403);
+        let ip_listed = e.net("lan-ip", (listed(&format!("127.0.0.1:{port}")), false), None, None, None).unwrap();
+        assert_eq!(status(&ip_listed, &by_ip).await, 403, "an IP literal on its list");
+        // A redirect from a public-looking listed host to the LAN is a new connection, decided anew.
+        let trusted = e.net("lan-trusted", (list(), true), None, None, None).unwrap();
+        assert_eq!(status(&trusted, &by_name).await, 200);
+        // A non-manager's edit takes `lan` away from a connected server: the very next connection is refused.
+        e.update("lan-trusted", (list(), false));
+        assert_eq!(status(&trusted, &by_name).await, 403);
+        e.update("lan-trusted", (list(), true));
+        assert_eq!(status(&trusted, &by_name).await, 200);
     }
 
     /// The jails this platform has: Seatbelt on macOS; bubblewrap on Linux, and gVisor where
@@ -190,7 +247,7 @@ mod live {
             std::fs::create_dir_all(&data).unwrap();
             std::fs::write(data.join("composer.db"), "secret").unwrap();
             let e = Egress::new(None, jail.clone(), vec![data.clone()], test_shim()).await.unwrap();
-            let mut net = e.net(&name, listed(&format!("localhost:{port}")), Some(&home), None, None).unwrap();
+            let mut net = e.net(&name, (listed(&format!("localhost:{port}")), true), Some(&home), None, None).unwrap();
             net.env.push(("COMPOSER_EGRESS_SHIM".into(), "1".into()));
             let script = format!(
                 "curl -s -m 10 http://localhost:{port}/via-proxy; echo; \
@@ -242,7 +299,8 @@ mod live {
         image.workdir = Some("/etc".into());
         let port = origin().await;
         let e = Egress::new(None, Jail::Gvisor(runsc), vec![], test_shim()).await.unwrap();
-        let mut net = e.net("imaged", listed(&format!("localhost:{port}")), Some(&home), None, Some(&image)).unwrap();
+        let mut net =
+            e.net("imaged", (listed(&format!("localhost:{port}")), true), Some(&home), None, Some(&image)).unwrap();
         net.env.push(("COMPOSER_EGRESS_SHIM".into(), "1".into()));
         let script = format!(
             "pwd; busybox | head -1; wget -qO- http://localhost:{port}/via-proxy; echo; echo kept > {home}/note",

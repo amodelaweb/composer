@@ -137,6 +137,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
         personal,
         offered: m.offered,
         trusted: m.trusted || matches!(source, Source::Git(_)),
+        lan: m.lan || matches!(source, Source::Git(_)),
         tags: m.tags,
         tool_tags: m.tool_tags,
         contract: m.contract,
@@ -245,6 +246,11 @@ pub struct Manifest {
     /// managers added servers before workspace approvers could).
     #[serde(default = "trusted_by_default")]
     pub trusted: bool,
+    /// A full manager set its `network:` list, so it may name private hosts (the LAN). False
+    /// once a workspace approver changed the server. Absent: true (servers stored before this
+    /// reached the LAN as their list said).
+    #[serde(default = "trusted_by_default")]
+    pub lan: bool,
     /// How a human signs in when the service has no API login: a sign-in adapter and its
     /// settings, which only the adapter reads (see `signin.rs`).
     pub signin: Option<crate::signin::SigninSpec>,
@@ -437,6 +443,8 @@ pub struct Entry {
     pub offered: bool,
     /// May read global values and the Composer's environment (see `Manifest::trusted`).
     pub trusted: bool,
+    /// May reach private addresses its network list names (see `Manifest::lan`).
+    pub lan: bool,
     /// How a human signs in through an adapter, if the service has no API login.
     pub signin: Option<crate::signin::SigninSpec>,
     pub namespace: String,
@@ -731,6 +739,7 @@ impl Entry {
             workspaces: vec![crate::auth::DEFAULT_WORKSPACE.into()],
             offered: false,
             trusted: true,
+            lan: true,
             signin: None,
             namespace: namespace(name),
             name: name.into(),
@@ -814,9 +823,15 @@ impl Entry {
             Source::Git(dir) => Some(dir.as_path()),
             Source::Store(_) => None,
         };
-        let net =
-            crate::egress::net_for(&self.name, self.spec.network.as_ref(), home.as_deref(), folder, image.as_ref())
-                .context("setting up its network")?;
+        let net = crate::egress::net_for(
+            &self.name,
+            self.spec.network.as_ref(),
+            home.as_deref(),
+            folder,
+            image.as_ref(),
+            self.lan,
+        )
+        .context("setting up its network")?;
         // On its own image, the image's environment (PATH above all) replaces the Composer's.
         let login_home = home.clone();
         let image_env: Vec<(String, std::ffi::OsString)> =
@@ -1023,6 +1038,8 @@ impl Registry {
         if self.entries().iter().any(|e| e.name == entry.name && e.source.in_git()) {
             bail!("{} is kept in git; change it there", entry.name);
         }
+        // Before the store changes: no moment where the old trust outlives the new manifest.
+        crate::egress::refresh(&entry.name, entry.network(), entry.lan);
         let item = crate::memory::Item {
             ns: PLUGINS.into(),
             key: entry.name.clone(),
@@ -1086,6 +1103,8 @@ impl Registry {
             *entry.shapes.write().expect("shapes lock") = shapes_in(store.as_ref(), &entry.name);
         }
         let entry = Arc::new(entry);
+        // Before anything reconnects: its running processes follow the new trust at once.
+        crate::egress::refresh(&entry.name, entry.network(), entry.lan);
         match entry.discover_any().await {
             Ok(t) => tracing::info!("upstream {}: {} tools", entry.name, t.len()),
             Err(err) => {
@@ -1695,6 +1714,9 @@ mod tests {
                 .err()
                 .map(|e| e.to_string())
         };
+        // A manifest stored before `lan` existed keeps reaching the hosts its list names.
+        let old: super::Manifest = serde_norway::from_str("name: x\nupstream: { command: x }\ntrusted: false").unwrap();
+        assert!(old.lan && !old.trusted);
         assert!(bad("tags: [Finance]").unwrap().contains("lower-case"));
         assert!(bad("tool_tags: { a: [\"no spaces\"] }").unwrap().contains("lower-case"));
         assert!(bad("tags: [finance]\ntool_tags: { a: [money-out] }").is_none());

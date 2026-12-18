@@ -715,7 +715,7 @@ async fn server(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> R
 fn with_network(a: &Admin, e: &Entry, who: &str) -> Value {
     let mut v = detail(e, who);
     if let Ok(store) = a.registry.store() {
-        v["network"] = crate::egress::report(store.as_ref(), &e.name, e.network());
+        v["network"] = crate::egress::report(store.as_ref(), &e.name, e.network(), e.lan);
     }
     v
 }
@@ -727,7 +727,7 @@ async fn network(State(a): Adm) -> Reply {
         .registry
         .entries()
         .iter()
-        .map(|e| json!({"name": e.name, "network": crate::egress::report(store.as_ref(), &e.name, e.network())}))
+        .map(|e| json!({"name": e.name, "network": crate::egress::report(store.as_ref(), &e.name, e.network(), e.lan)}))
         .collect();
     Ok(Json(json!(reports)))
 }
@@ -748,6 +748,10 @@ async fn server_network(
     let bad = |err: String| fail(StatusCode::BAD_REQUEST, err);
     if let Some(spec) = &n.network {
         spec.check().map_err(bad)?;
+        // Names resolve anywhere, so the proxy is the real guard; this tells the approver early.
+        if let Some(h) = crate::egress::Policy::names_lan(spec).filter(|_| !a.manages(&p)) {
+            return Err(bad(format!("network: {h} is a private address; only a full manager may name those")));
+        }
     }
     if e.source.in_git() {
         let yaml = serde_norway::to_string(&json!({"network": n.network})).unwrap_or_default();
@@ -772,6 +776,8 @@ async fn server_network(
     if !a.manages(&p) {
         plugin.manifest["trusted"] = json!(false);
     }
+    // Private hosts on the list are for a full manager to allow: anyone else's list never has them.
+    plugin.manifest["lan"] = json!(a.manages(&p));
     let e = a.registry.save(plugin).await.map_err(io)?;
     Ok(Json(with_network(&a, &e, &p.name)))
 }
@@ -862,6 +868,7 @@ async fn untrust(a: &Admin, name: &str) -> Result<(), Failed> {
     let mut plugin =
         a.registry.stored(name).map_err(bad)?.ok_or_else(|| bad(anyhow::anyhow!("{name} is not stored")))?;
     plugin.manifest["trusted"] = json!(false);
+    plugin.manifest["lan"] = json!(false);
     a.registry.save(plugin).await.map_err(bad)?;
     Ok(())
 }
@@ -999,6 +1006,7 @@ impl Access {
     /// trusted when a full manager adds it: they chose what it runs.
     fn apply(&self, manifest: &mut Value) {
         manifest["trusted"] = json!(manifest["trusted"].as_bool().unwrap_or(true) && self.trusted);
+        manifest["lan"] = json!(manifest["lan"].as_bool().unwrap_or(true) && self.trusted);
         manifest["workspaces"] = json!(self.workspaces);
         manifest["credentials"] = json!(if self.personal { "personal" } else { "shared" });
     }
@@ -2947,6 +2955,21 @@ mod tests {
         assert_eq!(as_("dan", Method::PUT, "/servers/lv-dan/network", net()).await.0, 200);
         assert!(!entry("lv-dan").trusted);
         assert_eq!(value("lv-dan", None, "LV_GLOBAL").unwrap(), None);
+        // An approver never names a private host; a full manager may.
+        for bad in ["10.42.42.98", "localhost", "*.local"] {
+            let list = Some(json!({"network": ["api.example.com", bad]}));
+            let (status, body) = as_("dan", Method::PUT, "/servers/lv-dan/network", list).await;
+            assert_eq!(status, 400, "{bad}: {body}");
+            assert!(body.to_string().contains("private"), "{body}");
+        }
+        let lan = Some(json!({"network": ["10.42.42.98"]}));
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-dan/network", lan).await.0, 200);
+        assert!(!entry("lv-dan").trusted, "a full manager's list does not trust it");
+        assert!(entry("lv-dan").lan, "but it lets the untrusted server reach that host");
+        // An approver's later edit takes that away at once.
+        let net = Some(json!({"network": ["api.example.com"]}));
+        assert_eq!(as_("dan", Method::PUT, "/servers/lv-dan/network", net).await.0, 200);
+        assert!(!entry("lv-dan").lan);
 
         // An approver replacing what a full manager set up keeps none of its shared values.
         let admins = add("lv-rep", false, &["lab"], json!({"LV_REP_KEY": "admin-v"}));

@@ -753,6 +753,7 @@ function networkBlock(s) {
       s.inGit ? h("span", { class: "muted" }, "kept in git: set network: under upstream:") : [
         n.suggested.length ? h("button", { class: "primary", onclick: set(n.suggested) }, "Allow only these") : "",
         h("button", { onclick: set("learn") }, "Learn"), h("button", { class: "danger", onclick: set("none") }, "No network")]),
+    n.lan ? "" : h("div", { class: "muted", style: "font-size:13px" }, "Private addresses are blocked until an administrator allows a host."),
     reached.length ? h("div", { style: "font-size:13px" }, reached.map(([host, v]) => h("span", { style: "margin-right:14px" }, host, h("span", { class: "muted" }, ` ×${v.count}`), v.denied ? h("span", { class: "err" }, ` refused ${v.denied}`) : ""))) : h("div", { class: "muted" }, "No connections seen yet."),
     err);
 }
