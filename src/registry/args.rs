@@ -4,16 +4,21 @@
 
 use serde_json::{Map, Value};
 
-pub fn check(tool: &str, schema: &Map<String, Value>, args: &Value) -> Result<(), String> {
-    let empty = Map::new();
-    let obj = match args {
-        Value::Object(o) => o,
-        Value::Null => &empty,
+/// Cleans `args` for `schema` and checks them, so a wrong call fails here, with the field and the
+/// limit named, and not after a round trip to the upstream. A `null` for a field that does not
+/// accept `null` means "not set" and is dropped: upstreams validating with zod refuse it.
+pub fn prepare(tool: &str, schema: &Map<String, Value>, args: &Value) -> Result<Value, String> {
+    let mut args = match args {
+        Value::Object(_) => args.clone(),
+        Value::Null => Value::Object(Map::new()),
         _ => return Err(format!("{tool}: takes one object argument")),
     };
+    strip_nulls(&Value::Object(schema.clone()), &mut args, 0);
+    let Value::Object(obj) = &args else { unreachable!("an object above") };
+    let empty = Map::new();
     let props = schema.get("properties").and_then(Value::as_object).unwrap_or(&empty);
     let required = schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-    let missing: Vec<&str> = required.filter(|k| obj.get(*k).is_none_or(Value::is_null)).collect();
+    let missing: Vec<&str> = required.filter(|k| !obj.contains_key(*k)).collect();
     if !missing.is_empty() {
         return Err(format!("{tool}: missing {}", missing.join(", ")));
     }
@@ -27,22 +32,53 @@ pub fn check(tool: &str, schema: &Map<String, Value>, args: &Value) -> Result<()
             let hint = closest(key, props.keys()).map(|k| format!(" (did you mean {k}?)")).unwrap_or_default();
             return Err(format!("{tool}: unknown argument {key}{hint}"));
         };
-        if value.is_null() {
-            continue;
+        walk(prop, value, key, 0).map_err(|e| format!("{tool}: {e}"))?;
+    }
+    Ok(args)
+}
+
+/// Drops the `null` fields (and, inside lists, the fields of each item) the schema does not
+/// allow to be `null`.
+fn strip_nulls(schema: &Value, v: &mut Value, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    match v {
+        Value::Object(obj) => {
+            let Some(props) = schema.get("properties").and_then(Value::as_object) else { return };
+            obj.retain(|k, x| !(x.is_null() && props.get(k).is_some_and(|p| !allows_null(p))));
+            for (k, x) in obj.iter_mut() {
+                if let Some(p) = props.get(k) {
+                    strip_nulls(p, x, depth + 1);
+                }
+            }
         }
-        if let Some(types) = types_of(prop)
-            && !types.iter().any(|t| fits(t, value))
-        {
-            return Err(format!("{tool}: {key} must be {}", types.join(" or ")));
+        Value::Array(items) => {
+            if let Some(item) = schema.get("items") {
+                items.iter_mut().for_each(|x| strip_nulls(item, x, depth + 1));
+            }
         }
-        if let Some(choices) = prop.get("enum").and_then(Value::as_array)
-            && !choices.contains(value)
-        {
-            let list: Vec<String> = choices.iter().map(Value::to_string).collect();
-            return Err(format!("{tool}: {key} must be one of {}", list.join(", ")));
+        _ => {}
+    }
+}
+
+/// Whether `null` is a value `prop` accepts. A schema that says nothing about type accepts it.
+fn allows_null(prop: &Value) -> bool {
+    if let Some(types) = types_of(prop) {
+        return types.iter().any(|t| t == "null");
+    }
+    if prop.get("const").is_some_and(Value::is_null) {
+        return true;
+    }
+    if let Some(choices) = prop.get("enum").and_then(Value::as_array) {
+        return choices.iter().any(Value::is_null);
+    }
+    for k in ["anyOf", "oneOf"] {
+        if let Some(variants) = prop.get(k).and_then(Value::as_array) {
+            return variants.iter().any(allows_null);
         }
     }
-    Ok(())
+    prop.get("properties").is_none()
 }
 
 /// Whether `v` has the shape `schema` declares, all the way down: types, required and unknown
@@ -82,6 +118,7 @@ fn walk(schema: &Value, v: &Value, at: &str, depth: usize) -> Result<(), String>
     if !types.is_empty() && !types.iter().any(|t| fits(t, v)) {
         return Err(format!("{here} must be {}, not {}", types.join(" or "), kind(v)));
     }
+    bounds(schema, v, here)?;
     match v {
         Value::Array(items) => {
             if let Some(item) = schema.get("items") {
@@ -113,6 +150,42 @@ fn walk(schema: &Value, v: &Value, at: &str, depth: usize) -> Result<(), String>
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// The numeric, length and item-count limits a schema declares, which TypeScript cannot say.
+fn bounds(schema: &Value, v: &Value, here: &str) -> Result<(), String> {
+    let limit = |k: &str| schema.get(k).filter(|l| l.is_number());
+    let size = match v {
+        Value::Number(n) => {
+            let x = n.as_f64().unwrap_or_default();
+            if let Some(m) = limit("minimum")
+                && x < m.as_f64().unwrap_or_default()
+            {
+                return Err(format!("{here} must be at least {m} (got {v})"));
+            }
+            if let Some(m) = limit("maximum")
+                && x > m.as_f64().unwrap_or_default()
+            {
+                return Err(format!("{here} must be at most {m} (got {v})"));
+            }
+            return Ok(());
+        }
+        Value::String(s) => (s.chars().count(), "minLength", "maxLength", "characters"),
+        Value::Array(a) => (a.len(), "minItems", "maxItems", "items"),
+        _ => return Ok(()),
+    };
+    let (n, min, max, unit) = size;
+    if let Some(m) = limit(min).and_then(Value::as_u64)
+        && (n as u64) < m
+    {
+        return Err(format!("{here} must have at least {m} {unit} (got {n})"));
+    }
+    if let Some(m) = limit(max).and_then(Value::as_u64)
+        && (n as u64) > m
+    {
+        return Err(format!("{here} must have at most {m} {unit} (got {n})"));
     }
     Ok(())
 }
@@ -175,7 +248,7 @@ fn distance(a: &str, b: &str) -> usize {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{check, conforms};
+    use super::{conforms, prepare};
 
     #[test]
     fn values_are_checked_all_the_way_down() {
@@ -237,25 +310,55 @@ mod tests {
     #[test]
     fn catches_what_a_typechecker_would() {
         let s = schema(json!({}));
-        assert!(check("t", &s, &json!({"startDate": "today", "limit": 5, "labels": null})).is_ok());
-        assert_eq!(check("t", &s, &json!({})).unwrap_err(), "t: missing startDate");
+        assert!(prepare("t", &s, &json!({"startDate": "today", "limit": 5, "labels": null})).is_ok());
+        assert_eq!(prepare("t", &s, &json!({})).unwrap_err(), "t: missing startDate");
         assert_eq!(
-            check("t", &s, &json!({"startDate": "x", "limt": 5})).unwrap_err(),
+            prepare("t", &s, &json!({"startDate": "x", "limt": 5})).unwrap_err(),
             "t: unknown argument limt (did you mean limit?)"
         );
-        assert_eq!(check("t", &s, &json!({"startDate": "x", "limit": "5"})).unwrap_err(), "t: limit must be integer");
-        assert!(
-            check("t", &s, &json!({"startDate": "x", "overdueOption": "all"})).unwrap_err().contains("must be one of")
+        assert_eq!(
+            prepare("t", &s, &json!({"startDate": "x", "limit": "5"})).unwrap_err(),
+            "t: limit must be integer, not string"
         );
-        assert!(check("t", &s, &json!({"startDate": "x", "labels": ["a"]})).is_ok());
-        assert_eq!(check("t", &s, &json!([1])).unwrap_err(), "t: takes one object argument");
+        assert!(
+            prepare("t", &s, &json!({"startDate": "x", "overdueOption": "all"}))
+                .unwrap_err()
+                .contains("must be one of")
+        );
+        assert!(prepare("t", &s, &json!({"startDate": "x", "labels": ["a"]})).is_ok());
+        assert_eq!(prepare("t", &s, &json!([1])).unwrap_err(), "t: takes one object argument");
     }
 
     #[test]
     fn open_schemas_accept_extras() {
         let s = schema(json!({"additionalProperties": true}));
-        assert!(check("t", &s, &json!({"startDate": "x", "anything": 1})).is_ok());
+        assert!(prepare("t", &s, &json!({"startDate": "x", "anything": 1})).is_ok());
         let loose = json!({"type": "object"}).as_object().unwrap().clone();
-        assert!(check("t", &loose, &json!({"anything": 1})).is_ok());
+        assert!(prepare("t", &loose, &json!({"anything": 1})).is_ok());
+    }
+
+    #[test]
+    fn nulls_are_dropped_and_limits_enforced_before_the_upstream_sees_them() {
+        let s = json!({"type": "object", "required": ["workspaceId"], "properties": {
+            "workspaceId": {"type": "string", "minLength": 1},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            "cursor": {"type": "string"},
+            "parent": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "ids": {"type": "array", "maxItems": 2, "items": {"type": "string"}}
+        }})
+        .as_object()
+        .unwrap()
+        .clone();
+        let ok = prepare("t", &s, &json!({"workspaceId": "w", "cursor": null, "parent": null, "limit": 100})).unwrap();
+        assert_eq!(ok, json!({"workspaceId": "w", "parent": null, "limit": 100}));
+        let bad = |v: Value| prepare("t", &s, &v).unwrap_err();
+        assert_eq!(bad(json!({"workspaceId": "w", "limit": 500})), "t: limit must be at most 100 (got 500)");
+        assert_eq!(bad(json!({"workspaceId": "w", "limit": 0})), "t: limit must be at least 1 (got 0)");
+        assert_eq!(bad(json!({"workspaceId": null})), "t: missing workspaceId");
+        assert_eq!(bad(json!({"workspaceId": ""})), "t: workspaceId must have at least 1 characters (got 0)");
+        assert_eq!(
+            bad(json!({"workspaceId": "w", "ids": ["a", "b", "c"]})),
+            "t: ids must have at most 2 items (got 3)"
+        );
     }
 }

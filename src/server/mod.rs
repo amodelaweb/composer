@@ -872,7 +872,7 @@ fn plan_write(
                 return Ok(None);
             }
             if let Some(def) = e.snapshot().ok().and_then(|t| t.into_iter().find(|t| t.name == tool)) {
-                registry::args::check(&name, &def.input_schema, args)?;
+                registry::args::prepare(&name, &def.input_schema, args)?;
             }
             true
         }

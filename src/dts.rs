@@ -182,9 +182,18 @@ fn interface_body(s: &Value, indent: &str) -> String {
         if let Some(d) = v.get("default") {
             notes.push(format!("@default {d}"));
         }
-        for (field, label) in [("format", "format"), ("minimum", "min"), ("maximum", "max"), ("pattern", "pattern")] {
+        for (field, label) in [
+            ("format", "format:"),
+            ("pattern", "pattern:"),
+            ("minimum", "@minimum"),
+            ("maximum", "@maximum"),
+            ("minLength", "@minLength"),
+            ("maxLength", "@maxLength"),
+            ("minItems", "@minItems"),
+            ("maxItems", "@maxItems"),
+        ] {
             if let Some(x) = v.get(field) {
-                notes.push(format!("{label}: {}", x.as_str().map_or(x.to_string(), str::to_string)));
+                notes.push(format!("{label} {}", x.as_str().map_or(x.to_string(), str::to_string)));
             }
         }
         out.push_str(&doc(&notes.join(" "), &format!("{indent}  ")));
@@ -310,7 +319,7 @@ mod tests {
         t.output_schema = Some(Arc::new(json!({"type": "object", "properties": {"tasks": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}}}}}}).as_object().unwrap().clone()));
         assert_eq!(
             tool_typescript("todoist", &t, None),
-            "namespace todoist {\n  interface findTasksInput {\n    /** @default 10 min: 1 */\n    limit?: number;\n    /** Words to look for */\n    query: string;\n  }\n  interface findTasksOutput {\n    tasks?: Array<{ id?: string }>;\n  }\n}\n/** Find tasks. More text. */\ntodoist.findTasks(args: todoist.findTasksInput): Promise<todoist.findTasksOutput>;"
+            "namespace todoist {\n  interface findTasksInput {\n    /** @default 10 @minimum 1 */\n    limit?: number;\n    /** Words to look for */\n    query: string;\n  }\n  interface findTasksOutput {\n    tasks?: Array<{ id?: string }>;\n  }\n}\n/** Find tasks. More text. */\ntodoist.findTasks(args: todoist.findTasksInput): Promise<todoist.findTasksOutput>;"
         );
     }
 

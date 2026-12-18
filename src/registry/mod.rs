@@ -2,6 +2,7 @@
 //! routes every call through the policy gate.
 
 pub mod args;
+pub mod contract;
 pub mod drivers;
 pub mod install;
 pub mod oauth;
@@ -102,6 +103,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
         anyhow::bail!("plugin {}: workspace {bad:?} is not a valid name", m.name);
     }
     crate::tags::check(&m.tags).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
+    contract::check(&m.contract).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
     if let Some(n) = &m.upstream.network {
         n.check().map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
     }
@@ -137,6 +139,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
         trusted: m.trusted || matches!(source, Source::Git(_)),
         tags: m.tags,
         tool_tags: m.tool_tags,
+        contract: m.contract,
         retag: RwLock::new(None),
         shapes: RwLock::default(),
         workspaces: m.workspaces,
@@ -251,6 +254,11 @@ pub struct Manifest {
     /// More tags for single tools, by upstream name: `{ expense_create: [money-out] }`.
     #[serde(default)]
     pub tool_tags: BTreeMap<String, Vec<String>>,
+    /// What a tool needs that its upstream's schema does not say, by upstream name, merged into
+    /// its input schema: `{ find-tasks: { required: [workspaceId], properties: { limit: { maximum: 100 } } } }`.
+    /// Part of the definition a pin approves, so a change asks for review again.
+    #[serde(default)]
+    pub contract: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
@@ -444,6 +452,8 @@ pub struct Entry {
     /// The manifest's `tags` (the whole server) and `tool_tags` (by upstream tool name).
     pub tags: Vec<String>,
     pub tool_tags: BTreeMap<String, Vec<String>>,
+    /// The manifest's `contract`: patches to tools' input schemas, by upstream name.
+    pub contract: BTreeMap<String, Value>,
     /// Tags set in the admin page, which replace the manifest's; git servers too.
     pub retag: RwLock<Option<Retag>>,
     /// What its tools without an output schema returned so far, by tool (`crate::shapes`).
@@ -572,7 +582,7 @@ impl Entry {
             .into_iter()
             .find(|t| t.name == tool)
             .ok_or_else(|| format!("{}.{tool} does not exist", self.namespace))?;
-        args::check(&format!("{}.{}", self.namespace, js_name(tool)), &def.input_schema, &args)?;
+        let args = args::prepare(&format!("{}.{}", self.namespace, js_name(tool)), &def.input_schema, &args)?;
         match gate(&def) {
             Decision::Allow => {}
             Decision::Approve(reason) => return Ok(Outcome::Pending(reason)),
@@ -719,6 +729,7 @@ impl Entry {
             provides_calls: BTreeMap::new(),
             tags: Vec::new(),
             tool_tags: BTreeMap::new(),
+            contract: BTreeMap::new(),
             retag: RwLock::new(None),
             shapes: RwLock::default(),
             spec,
@@ -829,7 +840,15 @@ impl Entry {
             net,
         };
         let connected = driver.connect(&config, setup).await?;
-        *self.tools.write().expect("tools lock") = Ok(connected.tools);
+        let (tools, unknown) = contract::apply(connected.tools, &self.contract);
+        for name in unknown {
+            tracing::warn!("upstream {}: `contract` names {name}, which it has no tool for", self.name);
+        }
+        let notes = contract::audit(&self.namespace, &tools);
+        if !notes.is_empty() {
+            tracing::warn!("upstream {}: its schemas leave out:\n  {}", self.name, notes.join("\n  "));
+        }
+        *self.tools.write().expect("tools lock") = Ok(tools);
         *self.version.write().expect("version lock") = connected.version;
         Ok(Conn { session: Arc::from(connected.session), expires })
     }
