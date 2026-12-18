@@ -31,7 +31,7 @@ Each row was checked against the source.
 | Area | Today | Status |
 |---|---|---|
 | Sandbox | Child process under `sandbox-exec` or bubblewrap, empty environment, no network, no writes | Refuses to start without an OS sandbox (`COMPOSER_UNSAFE_NO_SANDBOX=1` for development) |
-| Host calls | Script calls were synchronous, so `Promise.all` ran one call at a time | Calls return real promises, up to 8 in flight per run |
+| Host calls | Script calls were synchronous, so `Promise.all` ran one call at a time | Calls return real promises, up to 16 in flight per run (`COMPOSER_RUN_PARALLEL`) |
 | Upstream calls | Each upstream held its connection lock for the whole call | Lock held only to connect; calls overlap unless a different human would answer an upstream question |
 | Auto-write cap | Checked before the call and recorded after it, so overlapping writes could all pass | Reserved before the call, released if the write does not happen |
 | Protocols | Closed `Backend` enum (`registry/mod.rs`): MCP, OpenAPI, CLI | `Driver` and `Session` traits (`registry/driver.rs`); MCP, OpenAPI and CLI are drivers, and detection asks each in turn |
