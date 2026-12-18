@@ -49,7 +49,7 @@ What happens on the way in:
 1. The script is **dry-run** now: reads run, writes are only planned. The result is
    `dryRunResult`; a script that throws fails the call.
 2. If the plan holds writes, the human is asked once, in the chat, to approve exactly those.
-   The reply lists `approvedWrites`. A chat that cannot ask leaves them in `waitForApproval`.
+   The reply lists `approvedWrites`. A chat that cannot ask lists them in `waitForApproval`: the writes the human did not approve. Each still passes the usual gate when it runs, so a listed soft write may run.
 3. The server runs the script at its time, unattended. Approved writes run once each per run.
    A write the human did not approve goes through the normal gate: it runs if its tool runs
    on its own, and otherwise waits as a proposal.
