@@ -356,6 +356,24 @@ For a tool that reads its session from a file, `files:` under `upstream:` writes
 home of the upstream's own (`COMPOSER_HOMES`, default `homes/<name>`), with `{{ NAME }}`
 replaced by the secret: e.g. `files: { .rappi-config.json: '{"token": "{{ RAPPI_TOKEN }}"}' }`.
 
+**Argument contract.** Calls are checked against the tool's schema before they reach the
+upstream: a `null` for a field that does not accept one is dropped (zod upstreams refuse it),
+and `minimum`, `maximum`, `minLength`, `maxLength`, `minItems` and `maxItems` are enforced, so
+`limit: 500` fails at once with `limit must be at most 100 (got 500)`. The TypeScript the agent
+reads carries the same limits as `@maximum` tags. When an upstream is stricter than its own
+schema, say so once in the manifest and the TypeScript and the checks follow:
+
+```yaml
+contract:
+  find-tasks:
+    required: [workspaceId]
+    properties: { limit: { maximum: 100 } }
+```
+
+Composer logs what a schema leaves out when it connects (a required field it does not declare,
+a page size with no maximum, tools with no output schema). A `contract` is part of the
+definition a pin approves, so changing it asks for review again.
+
 Your own plugins live in `plugins/`, which this repo ignores: keep that folder in a
 private repo. `composer add [todoist | ./folder | git-url#subdir]` installs a plugin from
 the command line and shows what it will run before it does.
