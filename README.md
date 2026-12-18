@@ -114,6 +114,42 @@ account and returns `{ items, errors, partial }`; a dead account shows up in `er
 instead of failing the call. `mail.work.list(...)` reads one account. Plugins map their
 own tools onto these contracts with a small adapter.
 
+**Files tools return land in the file store.** A tool that returns a file (a court PDF, an
+attachment) does not hand the script its bytes: Composer keeps the file in the same store as
+`files.*`, for the caller, and the script gets `{ id, name, mime, size, sha256, ... }`. The agent
+then reads it with `files.text`, downloads it with `files.downloadUrl`, removes it with
+`files.delete`, or passes the id to any parameter typed `FileHandle`. `composer add s3` adds a
+private S3-compatible bucket (RustFS, MinIO, Cloudflare R2, AWS S3) whose `put` takes an id:
+
+```js
+async () => {
+  const pdf = await court.download({ id: "36c1dd2e" });            // { id: "f_...", name, mime, size }
+  return await s3.put({ file: pdf.id, key: `court/${pdf.name}` });
+}
+```
+
+`s3.get({ key })` brings an object back into the store. A file passes from one server to
+another's write only along a flow an admin allowed (`court -> s3`). In a CLI plugin,
+`output: file` makes a command return the file it writes to `$COMPOSER_OUT`, and a parameter
+`{ type: blob }` named by `stdin:` feeds a stored file to the command:
+
+```yaml
+cli:
+  - name: download
+    output: file
+    argv: [sh, -c, 'curl -sf "https://example.com/doc/$1" -o "$COMPOSER_OUT"; echo "{\"name\": \"$1.pdf\"}"', sh, "{id}"]
+    params: { id: {} }
+  - name: upload
+    stdin: file
+    argv: [aws, s3, cp, "-", "s3://bucket/{key}"]
+    params: { file: { type: blob }, key: {} }
+```
+
+Other drivers return a file by writing it into `$COMPOSER_OUTBOX` (each plugin has its own, in
+its home) and answering `{"$file": "<path>", "name": ..., "type": ...}`; Composer takes files
+from that folder only. A file a tool returned counts against its owner's quota and lives for
+7 days, like one from `files.put`.
+
 **Hand untrusted text to a small model** with `judge`, so the main model reads a few verdicts
 instead of every document. The script filters on the host, and a cheap or local model reads
 each remaining item:
@@ -397,6 +433,7 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | `COMPOSER_WORKSPACE` | `default` | the workspace the `lint`, `scripts` and `stats` commands act in |
 | `COMPOSER_ADAPTER_<NAME>` | none | URL of a sign-in adapter, e.g. `COMPOSER_ADAPTER_RELAY=http://127.0.0.1:8791` (see [docs/adapters.md](docs/adapters.md)) |
 | `COMPOSER_HOMES` | `homes` | where each plugin gets its private home (its `files:`, its caches) |
+| `COMPOSER_OUTBOX` | `$TMPDIR/composer-outbox` | where extensions write files they return (a plugin writes into `.outbox` in its home) |
 | `COMPOSER_IMAGES` | `images` | where the images servers run in are kept, flattened, one folder per digest |
 | `COMPOSER_CRANE` | `crane` | the `crane` binary that pulls them (the container image has it) |
 | `COMPOSER_PLUGIN_JAIL` | auto | jail for plugin processes: `gvisor`, `bwrap`, `seatbelt` or `off`; auto picks the strongest that works and refuses to start without one (unless `COMPOSER_UNSAFE_NO_SANDBOX=1`) |
@@ -692,8 +729,8 @@ uses that key like a built-in one (`upstream: { echo: { greeting: hello } }`). I
 pins, risk classes, argument checks, approvals and the run log like any other. Composer restarts
 an extension that exits, and connections reopen on their next call.
 
-An extension runs as Composer's user with an empty environment (PATH, HOME, TMPDIR and its
-socket). It sees only the configuration and token of the plugins that use it, never the secret
+An extension runs as Composer's user with an empty environment (PATH, HOME, TMPDIR, its
+socket and `COMPOSER_OUTBOX`, where it writes files it returns). It sees only the configuration and token of the plugins that use it, never the secret
 store. Install only extensions you trust. The Go module `sdk/go` holds the generated API, and
 `examples/extensions/go/echo` is a complete extension.
 
@@ -730,6 +767,6 @@ src/
   triggers.rs    schedules, webhooks and upstream events that run scripts
   memory/        SQLite (FTS5), files and in-memory stores
   telemetry/     run log and stats
-official/        official plugins (Todoist, Gmail), built into the binary
+official/        official plugins (Todoist, Gmail, S3), built into the binary
 plugins/         your private plugins, scripts and auth.yaml (ignored)
 ```

@@ -2181,6 +2181,17 @@ mod wire {
                 "name: old-mail\nupstream:\n  cli:\n    - name: inbox\n      argv: [/bin/sh, -c, 'echo \"HTTP 401 unauthorized\" >&2; exit 1']\nrisk: { inbox: read }\nprovides:\n  - { capability: mail, account: old, adapter: mail.js, calls: { list: [inbox] } }\n",
                 "({ async list(args, up) { return await up.inbox({}); } })\n",
             ),
+            // A tool that returns a file, and one that takes a file on stdin.
+            (
+                "maker",
+                "name: maker\nupstream:\n  cli:\n    - name: make\n      output: file\n      argv: [/bin/sh, -c, 'printf %s \"$1\" > \"$COMPOSER_OUT\"; echo \"{\\\"name\\\": \\\"n.txt\\\", \\\"type\\\": \\\"text/plain\\\"}\"', sh, '{text}']\n      params: { text: {} }\nrisk: { make: read }\n",
+                "",
+            ),
+            (
+                "box",
+                "name: box\nupstream:\n  cli:\n    - name: upload\n      stdin: file\n      argv: [/bin/sh, -c, 'n=$(wc -c | tr -d \" \"); echo \"{\\\"key\\\": \\\"$1\\\", \\\"size\\\": $n}\"', sh, '{key}']\n      params: { file: { type: blob }, key: {} }\nrisk: { upload: write-soft }\nautonomy: { upload: auto }\n",
+                "",
+            ),
         ];
         for (name, manifest, adapter) in plugins {
             std::fs::create_dir_all(dir.join(name)).unwrap();
@@ -2243,7 +2254,14 @@ mod wire {
             std::fs::write(dir.join("scripts").join(file), text).unwrap();
         }
 
-        let registry = Arc::new(Registry::read(&dir, "homes".into()).unwrap().connect_all().await);
+        let mut registry = Registry::read(&dir, "homes".into()).unwrap().connect_all().await;
+        // One store, so a file a tool returned is the one `files.*` reads.
+        let files =
+            crate::files::Files::new(dir.join("files"), "https://composer.test", crate::files::Config::from_env());
+        registry.files = Some(files.clone());
+        // A file passes from maker to box only along a flow an admin allowed.
+        registry.flows.allow("default", "maker", "box", "admin").unwrap();
+        let registry = Arc::new(registry);
         let store = crate::memory::open("memory").unwrap();
         let library = crate::scripts::Library::new(dir.join("scripts"), store.clone());
         let run_log = Arc::new(RunLog::new(store.clone()));
@@ -2275,11 +2293,7 @@ mod wire {
                     judge: judge.clone(),
                     bus: bus.clone(),
                     limits: crate::runtime::Limits::default(),
-                    files: crate::files::Files::new(
-                        std::env::temp_dir().join(format!("composer-test-files-{}", std::process::id())),
-                        "https://composer.test",
-                        crate::files::Config::from_env(),
-                    ),
+                    files: files.clone(),
                 })
             },
             LocalSessionManager::default().into(),
@@ -3211,6 +3225,32 @@ mod wire {
         assert!(r["cross"].as_str().unwrap().contains("belongs to another account"));
         assert_eq!(r["accounts"], json!(["work", "school", "old"]));
         assert_eq!(r["caps"], json!(["list"]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_a_tool_returns_lands_in_the_file_store() {
+        let (url, _) = server_as(&["search", "execute"]).await;
+        let (client, _) = connect(url, ProtocolVersion::V_2025_06_18, false).await;
+        let out = execute(
+            &client,
+            "async () => { const f = await maker.make({ text: 'hello' }); const t = await files.text({ id: f.id }); const up = await box.upload({ file: f.id, key: 'a/n.txt' }); const again = await box.upload({ file: f, key: 'b' }); return [f.name, f.size, f.mime, /^f_/.test(f.id), t.text, up, again.size, (await files.list()).some((x) => x.id === f.id)]; }",
+        )
+        .await;
+        assert_eq!(
+            out["result"],
+            json!(["n.txt", 5, "text/plain", true, "hello", {"key": "a/n.txt", "size": 5}, 5, true]),
+            "{out}"
+        );
+        let forged = execute(
+            &client,
+            "async () => await box.upload({ file: 'f_' + '0'.repeat(24), key: 'x' }).catch((e) => String(e))",
+        )
+        .await;
+        assert!(forged["result"].as_str().unwrap().contains("no file"), "{forged}");
+        let path =
+            execute(&client, "async () => await box.upload({ file: '/etc/hosts', key: 'x' }).catch((e) => String(e))")
+                .await;
+        assert!(path["result"].as_str().unwrap().contains("not a file id"), "{path}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

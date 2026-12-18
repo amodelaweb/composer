@@ -3,6 +3,7 @@
 .env
 .env.*
 runs.jsonl
+/homes/
 .direnv/
 
 # Private: your plugins and saved rules live in their own repo, cloned here.

@@ -21,6 +21,7 @@ pub type Official = (&'static str, &'static str, &'static [(&'static str, &'stat
 /// name, manifest, and the adapter files it names.
 pub const OFFICIAL: &[Official] = &[
     ("gmail", include_str!("../../official/gmail/manifest.yaml"), &[]),
+    ("s3", include_str!("../../official/s3/manifest.yaml"), &[]),
     (
         "todoist",
         include_str!("../../official/todoist/manifest.yaml"),
@@ -357,7 +358,8 @@ mod tests {
                 assert!(m.risk.contains_key(tool), "{name}: autonomy for unclassified tool {tool}");
             }
         }
-        let gmail: Manifest = serde_norway::from_str(OFFICIAL[0].1).unwrap();
+        let gmail = OFFICIAL.iter().find(|(n, _, _)| *n == "gmail").unwrap();
+        let gmail: Manifest = serde_norway::from_str(gmail.1).unwrap();
         let g = grants(&gmail);
         assert!(g.contains(&"trash_message: always".to_string()));
         assert!(!g.iter().any(|x| x.starts_with("send_message") || x.starts_with("reply")));

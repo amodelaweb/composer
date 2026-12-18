@@ -198,6 +198,23 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     registry.flows = policy::flows::Flows::with_store(store.clone()).map_err(anyhow::Error::msg)?;
     // Autonomy agents asked for at the start of a task.
     registry.leases = policy::leases::Leases::with_store(store.clone()).map_err(anyhow::Error::msg)?;
+    // Files callers upload, scripts keep and tools return (`files.*`): bytes on disk, URLs that stream them.
+    let files = files::Files::new(
+        std::env::var("COMPOSER_FILES").unwrap_or_else(|_| "files".into()),
+        auth.resource().map_or_else(|| format!("http://{addr}"), str::to_string),
+        files::Config::from_env(),
+    );
+    {
+        let files = files.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(600));
+            loop {
+                every.tick().await;
+                files.sweep();
+            }
+        });
+    }
+    registry.files = Some(files.clone());
     let registry = Arc::new(registry);
     let library = scripts::Library::new(scripts_dir(plugins), store.clone());
     // A workspace name anything still refers to is never handed out as a new person's home.
@@ -242,22 +259,6 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     }
     // Where `connect` links point: the public URL behind a proxy, else the bind address.
     let admin_url = format!("{}/admin", auth.resource().map_or_else(|| format!("http://{addr}"), str::to_string));
-    // Files callers upload and scripts keep (`files.*`): bytes on disk, URLs that stream them.
-    let files = files::Files::new(
-        std::env::var("COMPOSER_FILES").unwrap_or_else(|_| "files".into()),
-        auth.resource().map_or_else(|| format!("http://{addr}"), str::to_string),
-        files::Config::from_env(),
-    );
-    {
-        let files = files.clone();
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(std::time::Duration::from_secs(600));
-            loop {
-                every.tick().await;
-                files.sweep();
-            }
-        });
-    }
     // One Composer, shared by every MCP session and by the triggers.
     let composer = server::Composer {
         run_log,

@@ -327,6 +327,80 @@ impl Files {
         self.commit(meta, bytes.len() as u64, hex::encode(Sha256::digest(bytes)))
     }
 
+    /// Keeps the file a tool returned (`{"$file": path, name?, type?}`) for `who`, like
+    /// `files.put`: the result then carries the file's id, name, mime, size and hash instead of
+    /// the path. Only files written into one of `outboxes` are taken, so a result can never
+    /// name any other file on the host.
+    pub fn adopt(&self, who: &Who, result: Value, outboxes: &[PathBuf]) -> Result<Value, String> {
+        let Value::Object(mut out) = result else { return Ok(result) };
+        let Some(given) = out.remove(composer_sdk::FILE_KEY) else { return Ok(Value::Object(out)) };
+        let file = PathBuf::from(given.as_str().ok_or("a returned file must be a path")?);
+        let dirs: Vec<PathBuf> = outboxes.iter().filter_map(|d| d.canonicalize().ok()).collect();
+        let file = file.canonicalize().map_err(|e| format!("returned file: {e}"))?;
+        if !file.parent().is_some_and(|p| dirs.iter().any(|o| o == p)) || !file.is_file() {
+            return Err("refused a returned file outside the outbox".into());
+        }
+        let size = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
+        if size > self.config.max_bytes {
+            let _ = std::fs::remove_file(&file);
+            return Err(format!("the returned file is over {} MB (COMPOSER_FILE_MAX_MB)", self.config.max_bytes >> 20));
+        }
+        let text = |k: &str| out.get(k).and_then(Value::as_str).map(str::to_string);
+        let name =
+            text("name").or_else(|| file.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+        let meta = self.plan(who, &name, text("type").as_deref(), &json!({}))?;
+        let (mut hash, mut buf) = (Sha256::new(), vec![0u8; 64 * 1024]);
+        let mut reader = std::fs::File::open(&file).map_err(|e| e.to_string())?;
+        loop {
+            match std::io::Read::read(&mut reader, &mut buf).map_err(|e| e.to_string())? {
+                0 => break,
+                n => hash.update(&buf[..n]),
+            }
+        }
+        let kept = self.bin(&meta.id);
+        if std::fs::rename(&file, &kept).is_err() {
+            // Another file system: copy, then drop the original.
+            let copied = std::fs::copy(&file, &kept);
+            let _ = std::fs::remove_file(&file);
+            copied.map_err(|e| format!("keeping the returned file: {e}"))?;
+        }
+        let meta = self.commit(meta, size, hex::encode(hash.finalize()))?;
+        out.remove("type");
+        if let Value::Object(summary) = meta.summary() {
+            out.extend(summary);
+        }
+        Ok(Value::Object(out))
+    }
+
+    /// Fills every `format: blob` argument (a file id, or an object with one) with the path of
+    /// a copy of that file in `into`, the plugin's outbox, which a jailed plugin can see while
+    /// the store is hidden from it. The copies are returned for the caller to remove.
+    pub fn resolve(
+        &self,
+        who: &Who,
+        schema: &serde_json::Map<String, Value>,
+        args: &mut Value,
+        into: &std::path::Path,
+    ) -> Result<Vec<PathBuf>, String> {
+        let mut copies = Vec::new();
+        let Some(props) = schema.get("properties").and_then(Value::as_object) else { return Ok(copies) };
+        for (key, prop) in props {
+            if prop.get("format").and_then(Value::as_str) != Some(composer_sdk::BLOB_FORMAT) {
+                continue;
+            }
+            let Some(v) = args.get_mut(key).filter(|v| !v.is_null()) else { continue };
+            let id = v.get("id").unwrap_or(v).as_str().unwrap_or_default();
+            let meta = self.meta(who, id).map_err(|e| format!("{key}: {e}; pass a file id from files.* or a tool"))?;
+            let copy = composer_sdk::outbox_file_in(into).map_err(|e| format!("{key}: outbox: {e}"))?;
+            if std::fs::hard_link(self.bin(&meta.id), &copy).is_err() {
+                std::fs::copy(self.bin(&meta.id), &copy).map_err(|e| format!("{key}: copying the file: {e}"))?;
+            }
+            *v = json!(copy.to_string_lossy());
+            copies.push(copy);
+        }
+        Ok(copies)
+    }
+
     fn ticket(&self, grant: Grant, minutes: u64) -> Result<String, String> {
         let token = random_hex(24)?;
         let expires_ms = now_ms() + minutes * 60_000;
@@ -669,6 +743,51 @@ mod tests {
         let bare = put(&who("ana", None), "session").await.unwrap();
         assert!(f.meta(&ana, bare["id"].as_str().unwrap()).is_ok(), "no session: the owner's, for hours");
         assert!(f.meta(&bo, bare["id"].as_str().unwrap()).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_returned_file_is_kept_and_passes_back_by_id() {
+        let dir = tempdir("adopt");
+        let (f, outbox) = (files(&dir.join("store"), "http://x"), dir.join("outbox"));
+        let (ana, bo) = (who("ana", None), who("bo", None));
+        let returned = |text: &str| {
+            let path = composer_sdk::outbox_file_in(&outbox).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let boxes = [outbox.clone()];
+        let out = f
+            .adopt(
+                &ana,
+                json!({"$file": returned("pdf"), "name": "a.pdf", "type": "application/pdf", "new": true}),
+                &boxes,
+            )
+            .unwrap();
+        assert_eq!(
+            (out["name"].as_str(), out["mime"].as_str(), out["size"].as_u64(), out["new"].as_bool()),
+            (Some("a.pdf"), Some("application/pdf"), Some(3), Some(true))
+        );
+        assert!(out.get("$file").is_none() && out.get("type").is_none());
+        let id = out["id"].as_str().unwrap();
+        assert_eq!(f.call(&ana, "text", &json!({"id": id})).await.unwrap()["text"], "pdf");
+
+        let schema = json!({"properties": {"file": {"type": "string", "format": "blob"}, "path": {"type": "string"}}});
+        let schema = schema.as_object().unwrap();
+        let mut args = json!({"file": out, "path": "x/a.pdf"});
+        let copies = f.resolve(&ana, schema, &mut args, &outbox).unwrap();
+        assert_eq!(args, json!({"file": copies[0].to_string_lossy(), "path": "x/a.pdf"}));
+        assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), "pdf");
+        let mut theirs = json!({"file": id});
+        assert!(f.resolve(&bo, schema, &mut theirs, &outbox).unwrap_err().contains("no file"));
+        let mut path = json!({"file": "/etc/hosts"});
+        assert!(f.resolve(&ana, schema, &mut path, &outbox).unwrap_err().contains("not a file id"));
+
+        // Only the outbox: a result naming any other file is refused, and it stays where it was.
+        let elsewhere = dir.join("secret");
+        std::fs::write(&elsewhere, "x").unwrap();
+        let err = f.adopt(&ana, json!({"$file": elsewhere.to_string_lossy()}), &boxes).unwrap_err();
+        assert_eq!(err, "refused a returned file outside the outbox");
+        assert!(elsewhere.exists());
     }
 
     #[tokio::test]

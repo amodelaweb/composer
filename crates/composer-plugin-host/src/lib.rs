@@ -199,6 +199,8 @@ async fn spawn(
         .env_clear()
         .envs(BASE_ENV.iter().filter_map(|k| std::env::var_os(k).map(|v| (k.to_string(), v))))
         .env("COMPOSER_PLUGIN_SOCKET", &socket)
+        // Where the extension writes files it returns (`$file`).
+        .env("COMPOSER_OUTBOX", composer_sdk::outbox())
         .stdin(Stdio::null())
         .kill_on_drop(true);
     let mut child = cmd.spawn().with_context(|| format!("starting {}", program.display()))?;

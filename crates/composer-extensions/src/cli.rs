@@ -20,11 +20,16 @@ pub struct CliCommand {
     pub argv: Vec<String>,
     #[serde(default)]
     pub params: BTreeMap<String, CliParam>,
+    /// A `blob` parameter whose file is fed to the command's standard input.
+    pub stdin: Option<String>,
+    /// `file`: the command writes a file to `$COMPOSER_OUT`, and the call returns it, and Composer keeps it in its file store.
+    pub output: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CliParam {
-    /// string, integer, number or boolean.
+    /// string, integer, number, boolean, or blob (a file id from the file store; the command
+    /// gets a local path).
     #[serde(rename = "type", default = "string_type")]
     pub ty: String,
     pub description: Option<String>,
@@ -46,7 +51,11 @@ pub fn tools(commands: &[CliCommand]) -> Vec<Tool> {
                 .params
                 .iter()
                 .map(|(k, p)| {
-                    let mut s = json!({"type": p.ty});
+                    let mut s = if p.ty == "blob" {
+                        json!({"type": "string", "format": composer_sdk::BLOB_FORMAT})
+                    } else {
+                        json!({"type": p.ty})
+                    };
                     if let Some(d) = &p.description {
                         s["description"] = json!(d);
                     }
@@ -83,6 +92,8 @@ pub fn argv(cmd: &CliCommand, args: &Value) -> Result<Vec<String>, String> {
             ("integer", Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
             ("number", Value::Number(n)) => n.to_string(),
             ("boolean", Value::Bool(b)) => b.to_string(),
+            // Composer has already turned the file id into a local path.
+            ("blob", Value::String(s)) => s.clone(),
             _ => return Err(format!("{}: {name} must be a {}", cmd.name, p.ty)),
         };
         if let Some(choices) = &p.choices
@@ -134,11 +145,31 @@ pub async fn run(
 ) -> Result<Value, String> {
     let argv = argv(cmd, args)?;
     let (program, rest) = argv.split_first().ok_or_else(|| format!("{}: empty argv", cmd.name))?;
+    // A blob parameter arrives as a local path (Composer turned the file id into one); its file
+    // is opened here and handed over as standard input, so the jail needs no view of it.
+    let stdin = match cmd.stdin.as_ref().and_then(|p| args.get(p)).and_then(Value::as_str) {
+        Some(path) => {
+            Stdio::from(std::fs::File::open(path).map_err(|e| format!("{}: reading the file: {e}", cmd.name))?)
+        }
+        None => Stdio::null(),
+    };
+    // The plugin's own outbox (in its home, the one place a jailed command may write), else the global one.
+    let outbox = env
+        .iter()
+        .find(|(k, _)| k == "COMPOSER_OUTBOX")
+        .map_or_else(composer_sdk::outbox, |(_, v)| std::path::PathBuf::from(v));
+    let out_file = match cmd.output {
+        Some(_) => {
+            Some(OutFile(composer_sdk::outbox_file_in(&outbox).map_err(|e| format!("{}: outbox: {e}", cmd.name))?))
+        }
+        None => None,
+    };
     let mut child = net
         .command(program)
         .args(rest)
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null())
+        .envs(out_file.iter().map(|f| ("COMPOSER_OUT", f.0.as_os_str())))
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -164,15 +195,59 @@ pub async fn run(
         return Err(format!("{}: exited with {status}: {first}", cmd.name));
     }
     let text = String::from_utf8_lossy(&stdout).trim_end().to_string();
-    Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    let mut value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    // Only `output: file` hands a file on; a command cannot name one by printing the key.
+    if let Value::Object(o) = &mut value {
+        o.remove(composer_sdk::FILE_KEY);
+    }
+    let Some(file) = out_file else { return Ok(value) };
+    if std::fs::metadata(&file.0).map_or(true, |m| m.len() == 0) {
+        return Err(format!("{}: wrote no file to $COMPOSER_OUT", cmd.name));
+    }
+    // What the command printed describes the file (`name`, `type`); the path is set here only.
+    let mut out = match value {
+        Value::Object(o) => o,
+        Value::String(s) if s.is_empty() => Map::new(),
+        other => Map::from_iter([("output".to_string(), other)]),
+    };
+    out.insert(composer_sdk::FILE_KEY.into(), json!(file.keep()));
+    Ok(Value::Object(out))
+}
+
+/// A file in the outbox, removed unless the call succeeds and hands it on.
+struct OutFile(std::path::PathBuf);
+
+impl OutFile {
+    fn keep(mut self) -> String {
+        std::mem::take(&mut self.0).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for OutFile {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 }
 
 /// The CLI driver: `cli: [{name, argv, params}]`.
 pub struct Cli;
 
 fn commands_of(config: &composer_sdk::Config) -> anyhow::Result<Vec<CliCommand>> {
-    serde_json::from_value(config.get("cli").cloned().unwrap_or_default())
-        .map_err(|e| anyhow::anyhow!("reading `cli`: {e}"))
+    let commands: Vec<CliCommand> = serde_json::from_value(config.get("cli").cloned().unwrap_or_default())
+        .map_err(|e| anyhow::anyhow!("reading `cli`: {e}"))?;
+    for c in &commands {
+        if let Some(p) = &c.stdin
+            && c.params.get(p).is_none_or(|p| p.ty != "blob")
+        {
+            anyhow::bail!("{}: stdin must name a blob parameter, not {p}", c.name);
+        }
+        if let Some(o) = c.output.as_deref().filter(|o| *o != "file") {
+            anyhow::bail!("{}: output must be file, not {o}", c.name);
+        }
+    }
+    Ok(commands)
 }
 
 impl composer_sdk::Driver for Cli {
@@ -312,5 +387,46 @@ params:
         // The upstream's `timeout` bounds each run.
         let slow: CliCommand = serde_norway::from_str("name: slow\nargv: [/bin/sleep, '5']").unwrap();
         assert_eq!(run(&slow, &json!({}), &Net::open(), &[], second).await.unwrap_err(), "slow: timed out after 1s");
+    }
+
+    #[tokio::test]
+    async fn hands_files_on_through_the_outbox_and_stdin() {
+        let t = Duration::from_secs(5);
+        let make: CliCommand = serde_norway::from_str(
+            "name: make\noutput: file\nargv: [/bin/sh, -c, 'printf hello > \"$COMPOSER_OUT\"; echo {\\\"name\\\": \\\"a.txt\\\"}']",
+        )
+        .unwrap();
+        let out = run(&make, &json!({}), &Net::open(), &[], t).await.unwrap();
+        let path = out[composer_sdk::FILE_KEY].as_str().unwrap().to_string();
+        assert!(path.starts_with(composer_sdk::outbox().to_str().unwrap()));
+        assert_eq!((out["name"].as_str(), std::fs::read_to_string(&path).unwrap().as_str()), (Some("a.txt"), "hello"));
+
+        let count: CliCommand = serde_norway::from_str(
+            "name: count\nstdin: file\nargv: [/usr/bin/wc, -c]\nparams: { file: { type: blob } }",
+        )
+        .unwrap();
+        assert_eq!(tools(std::slice::from_ref(&count))[0].input_schema["properties"]["file"]["format"], "blob");
+        assert_eq!(run(&count, &json!({"file": path}), &Net::open(), &[], t).await.unwrap(), json!(5));
+        std::fs::remove_file(&path).unwrap();
+
+        // A command cannot name a file by printing the key, and `output: file` must write one.
+        let forged: CliCommand =
+            serde_norway::from_str("name: forged\nargv: [/bin/echo, '{\"$file\": \"/etc/hosts\"}']").unwrap();
+        assert_eq!(run(&forged, &json!({}), &Net::open(), &[], t).await.unwrap(), json!({}));
+        let empty: CliCommand = serde_norway::from_str("name: empty\noutput: file\nargv: [/usr/bin/true]").unwrap();
+        assert_eq!(
+            run(&empty, &json!({}), &Net::open(), &[], t).await.unwrap_err(),
+            "empty: wrote no file to $COMPOSER_OUT"
+        );
+    }
+
+    #[test]
+    fn stdin_must_name_a_blob_parameter() {
+        let config =
+            |cmd: serde_json::Value| serde_json::from_value::<composer_sdk::Config>(json!({"cli": [cmd]})).unwrap();
+        let bad = config(json!({"name": "x", "argv": ["cat"], "stdin": "f", "params": {"f": {}}}));
+        assert!(super::commands_of(&bad).unwrap_err().to_string().contains("stdin must name a blob parameter"));
+        let bad = config(json!({"name": "x", "argv": ["cat"], "output": "stream"}));
+        assert!(super::commands_of(&bad).unwrap_err().to_string().contains("output must be file"));
     }
 }
