@@ -629,9 +629,17 @@ impl Entry {
         tool: &str,
         args: Value,
         ask: Option<Arc<AskFn>>,
+        files: (Option<&crate::files::Files>, &str),
         gate: impl FnOnce(&Tool) -> Decision,
     ) -> Result<Outcome, String> {
         let owner = self.owner(who)?;
+        let (files, workspace) = files;
+        // Files belong to the caller, as `files.*` in a script run by the same caller does.
+        let file_who = crate::files::Who {
+            workspace: workspace.to_string(),
+            owner: who.unwrap_or("agent").to_string(),
+            session: None,
+        };
         let _turn = self.asker.enter(ask).await;
         let session = self.session(owner).await.map_err(|e| format!("{}: {e}", self.name))?;
         let def = self
@@ -639,15 +647,36 @@ impl Entry {
             .into_iter()
             .find(|t| t.name == tool)
             .ok_or_else(|| format!("{}.{tool} does not exist", self.namespace))?;
-        let args = args::prepare(&format!("{}.{}", self.namespace, js_name(tool)), &def.input_schema, &args)?;
+        let label = format!("{}.{}", self.namespace, js_name(tool));
+        let mut args = args::prepare(&label, &def.input_schema, &args)?;
         match gate(&def) {
             Decision::Allow => {}
             Decision::Approve(reason) => return Ok(Outcome::Pending(reason)),
             Decision::Deny(reason) => return Err(reason),
         }
-
-        match session.invoke(tool, args).await {
-            Ok(v) => Ok(Outcome::Done(v)),
+        // File ids become local paths only now, after the gate judged the ids: copies in
+        // the plugin's outbox, which it can see, removed when the call is over.
+        let outbox = Self::outbox_of(&self.home_dir(owner).map_err(|e| format!("{label}: {e}"))?);
+        let no_store = || format!("{label}: this Composer keeps no files");
+        let copies = match files {
+            Some(f) => {
+                f.resolve(&file_who, &def.input_schema, &mut args, &outbox).map_err(|e| format!("{label}: {e}"))?
+            }
+            None if args::has_file(&def.input_schema, &args) => return Err(no_store()),
+            None => vec![],
+        };
+        let result = session.invoke(tool, args).await;
+        for copy in copies {
+            let _ = std::fs::remove_file(copy);
+        }
+        match result {
+            Ok(v) if v.get(composer_sdk::FILE_KEY).is_none() => Ok(Outcome::Done(v)),
+            Ok(v) => {
+                let f = files.ok_or_else(no_store)?;
+                // A plugin writes into its own outbox; an extension into the global one.
+                let kept = f.adopt(&file_who, v, &[outbox, composer_sdk::outbox()]);
+                Ok(Outcome::Done(kept.map_err(|e| format!("{label}: {e}"))?))
+            }
             Err(driver::Failure::Transport(e)) => {
                 self.forget(owner, &session).await;
                 Err(format!("{}.{tool}: {e}", self.namespace))
@@ -877,17 +906,16 @@ impl Entry {
         let jailed = crate::egress::current().is_some();
         // Absolute: children start in it, so a relative HOME would point inside itself.
         // Each person's own on a personal server: its files and login hold their session.
-        let dir = match owner {
-            None => self.homes.join(&self.name),
-            Some(o) => self.homes.join(&self.name).join(format!("u-{}", &hex::encode(Sha256::digest(o))[..16])),
-        };
-        let home = (jailed || !self.spec.files.is_empty() || self.spec.login.is_some())
-            .then(|| std::path::absolute(dir))
-            .transpose()?;
+        let dir = self.home_dir(owner)?;
+        let home = (jailed || !self.spec.files.is_empty() || self.spec.login.is_some()).then(|| dir.clone());
         if let Some(h) = &home {
             std::fs::create_dir_all(h).with_context(|| format!("creating {}", h.display()))?;
             crate::signin::write_files(h, &self.spec.files, |k| self.value(owner, k))?;
         }
+        // Where its processes write the files they return, and where a file handed to one of its
+        // tools is put for the call: inside its home, the one place a jailed process may write.
+        let outbox = Self::outbox_of(&dir);
+        std::fs::create_dir_all(&outbox).with_context(|| format!("creating {}", outbox.display()))?;
         let folder = match &self.source {
             Source::Git(dir) => Some(dir.as_path()),
             Source::Store(_) => None,
@@ -921,6 +949,8 @@ impl Entry {
                     env.retain(|(k, _)| k != "HOME");
                     env.push(("HOME".into(), h.clone().into_os_string()));
                 }
+                env.retain(|(k, _)| k != "COMPOSER_OUTBOX");
+                env.push(("COMPOSER_OUTBOX".into(), outbox.clone().into_os_string()));
                 env
             }) as driver::ChildEnv
         };
@@ -950,6 +980,20 @@ impl Entry {
         *self.tools.write().expect("tools lock") = Ok(tools);
         *self.version.write().expect("version lock") = connected.version;
         Ok(Conn { session: Arc::from(connected.session), expires })
+    }
+
+    /// The plugin's home on this host (absolute: children start in it), or each person's own on
+    /// a personal server, since its files and login hold their session.
+    fn home_dir(&self, owner: Option<&str>) -> anyhow::Result<PathBuf> {
+        let dir = match owner {
+            None => self.homes.join(&self.name),
+            Some(o) => self.homes.join(&self.name).join(format!("u-{}", &hex::encode(Sha256::digest(o))[..16])),
+        };
+        Ok(std::path::absolute(dir)?)
+    }
+
+    fn outbox_of(home: &Path) -> PathBuf {
+        home.join(".outbox")
     }
 
     /// Bearer token for HTTP kinds, and when it expires.
@@ -1011,6 +1055,9 @@ pub struct Registry {
     pub leases: crate::policy::leases::Leases,
     /// Custom tags people define per workspace.
     pub tags: crate::tags::Tags,
+    /// The file store (`files.*`): files tools return are kept there, and `format: blob`
+    /// arguments take its ids. None in a CLI or test registry, which then refuses both.
+    pub files: Option<Arc<crate::files::Files>>,
     /// Where the plugins added at runtime are kept; none in a git-only registry (CLI, tests).
     store: Option<Arc<dyn crate::memory::MemoryStore>>,
     /// Where upstreams with `files`, a `login` or a jail get their homes (`COMPOSER_HOMES`).
@@ -1032,6 +1079,7 @@ impl Registry {
             flows: Default::default(),
             leases: Default::default(),
             tags: Default::default(),
+            files: None,
             store: None,
             homes: PathBuf::from("homes"),
         }
@@ -1354,7 +1402,7 @@ impl Registry {
         };
         let gate =
             |def: &Tool| policy::decide(&entry.name, def, &risk, entry.pin_of(def), rule.as_ref(), &args, recent);
-        let outcome = entry.call(who, tool, args.clone(), ask, gate).await;
+        let outcome = entry.call(who, tool, args.clone(), ask, (self.files.as_deref(), workspace), gate).await;
         if let Some((_, at)) = reserved
             && !matches!(outcome, Ok(Outcome::Done(_)))
         {
@@ -1431,7 +1479,10 @@ impl Registry {
                 },
             };
             // On a personal server, the write runs as the person whose run proposed it.
-            match entry.call(p.by.as_deref(), &p.tool, p.args.clone(), None, gate).await? {
+            match entry
+                .call(p.by.as_deref(), &p.tool, p.args.clone(), None, (self.files.as_deref(), workspace), gate)
+                .await?
+            {
                 Outcome::Done(v) => Ok(v),
                 Outcome::Pending(_) => Err("unreachable: approved call asked for approval".to_string()),
             }

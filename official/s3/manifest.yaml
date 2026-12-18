@@ -1,0 +1,99 @@
+name: s3
+description: >-
+  A private S3-compatible bucket (RustFS, MinIO, Cloudflare R2, AWS S3). put copies a file from
+  the file store (an id from files.* or from any tool that returned a file) to a key; get
+  brings an object back into the file store.
+requires:
+  env:
+    - { name: S3_BUCKET, help: "bucket name" }
+    - { name: AWS_ENDPOINT_URL, help: "the store's S3 URL, e.g. https://s3.example.com (R2: https://<account id>.r2.cloudflarestorage.com)" }
+    - { name: AWS_ACCESS_KEY_ID, help: "an access key scoped to the bucket, read and write" }
+    - { name: AWS_SECRET_ACCESS_KEY, help: "the same key's secret" }
+upstream:
+  env: [S3_BUCKET, AWS_ENDPOINT_URL, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION]
+  # The aws CLI on the host, else fetched once with uvx; the first call may take a while.
+  timeout: 120
+  # Keys are letters, digits, spaces, `.`, `_`, `-` and `/`, never `..` or a leading `/`.
+  # Path-style addressing: self-hosted stores (RustFS, MinIO) serve no bucket subdomains.
+  cli:
+    - name: put
+      description: Upload a file to key, replacing any object already there. Returns { key }.
+      stdin: file
+      argv:
+        - sh
+        - -c
+        - |
+          set -eu
+          case $1 in ''|/*|*..*|*[!A-Za-z0-9._/\ -]*) echo "bad key: $1" >&2; exit 2;; esac
+          aws() { if command -v aws >/dev/null; then command aws "$@"; else uvx -q --from awscli aws "$@"; fi; }
+          export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1} AWS_CONFIG_FILE=$(mktemp)
+          trap 'rm -f "$AWS_CONFIG_FILE"' EXIT
+          printf '[default]\ns3 =\n  addressing_style = path\n' > "$AWS_CONFIG_FILE"
+          aws s3 cp - "s3://$S3_BUCKET/$1" --only-show-errors
+          printf '{"key":"%s"}\n' "$1"
+        - sh
+        - "{key}"
+      params:
+        file: { type: blob, description: "a file id (f_...) from files.* or from a tool that returned a file" }
+        key: { description: "object key, e.g. samai/11001032500020250009400/auto.pdf" }
+    - name: get
+      description: Download the object at key into the file store. Returns the file's { id, name, mime, size }.
+      output: file
+      argv:
+        - sh
+        - -c
+        - |
+          set -eu
+          case $1 in ''|/*|*..*|*[!A-Za-z0-9._/\ -]*) echo "bad key: $1" >&2; exit 2;; esac
+          aws() { if command -v aws >/dev/null; then command aws "$@"; else uvx -q --from awscli aws "$@"; fi; }
+          export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1} AWS_CONFIG_FILE=$(mktemp)
+          trap 'rm -f "$AWS_CONFIG_FILE"' EXIT
+          printf '[default]\ns3 =\n  addressing_style = path\n' > "$AWS_CONFIG_FILE"
+          aws s3 cp "s3://$S3_BUCKET/$1" "$COMPOSER_OUT" --only-show-errors
+          printf '{"name":"%s","key":"%s"}\n' "$(basename "$1")" "$1"
+        - sh
+        - "{key}"
+      params:
+        key: {}
+    - name: list
+      description: Objects under a prefix (at most 1000). Returns [{ key, size, modified }].
+      argv:
+        - sh
+        - -c
+        - |
+          set -eu
+          case ${1-} in /*|*..*|*[!A-Za-z0-9._/\ -]*) echo "bad prefix: $1" >&2; exit 2;; esac
+          aws() { if command -v aws >/dev/null; then command aws "$@"; else uvx -q --from awscli aws "$@"; fi; }
+          export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1} AWS_CONFIG_FILE=$(mktemp)
+          trap 'rm -f "$AWS_CONFIG_FILE"' EXIT
+          printf '[default]\ns3 =\n  addressing_style = path\n' > "$AWS_CONFIG_FILE"
+          aws s3api list-objects-v2 --bucket "$S3_BUCKET" ${1:+--prefix "$1"} --max-items 1000 --output json \
+            --query 'Contents[].{key: Key, size: Size, modified: LastModified}'
+        - sh
+        - "{prefix}"
+      params:
+        prefix: { optional: true, description: "only keys starting with this" }
+    - name: delete
+      description: Delete the object at key.
+      argv:
+        - sh
+        - -c
+        - |
+          set -eu
+          case $1 in ''|/*|*..*|*[!A-Za-z0-9._/\ -]*) echo "bad key: $1" >&2; exit 2;; esac
+          aws() { if command -v aws >/dev/null; then command aws "$@"; else uvx -q --from awscli aws "$@"; fi; }
+          export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1} AWS_CONFIG_FILE=$(mktemp)
+          trap 'rm -f "$AWS_CONFIG_FILE"' EXIT
+          printf '[default]\ns3 =\n  addressing_style = path\n' > "$AWS_CONFIG_FILE"
+          aws s3 rm "s3://$S3_BUCKET/$1" --only-show-errors
+          printf '{"key":"%s"}\n' "$1"
+        - sh
+        - "{key}"
+      params:
+        key: {}
+risk:
+  get: read
+  list: read
+  # Replaces an object with the same key.
+  put: write-soft
+  delete: write-hard

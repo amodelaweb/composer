@@ -7,6 +7,16 @@ use serde_json::{Map, Value};
 /// Cleans `args` for `schema` and checks them, so a wrong call fails here, with the field and the
 /// limit named, and not after a round trip to the upstream. A `null` for a field that does not
 /// accept `null` means "not set" and is dropped: upstreams validating with zod refuse it.
+/// Whether `args` give any `format: blob` parameter (a file id) of `schema`.
+pub fn has_file(schema: &Map<String, Value>, args: &Value) -> bool {
+    schema.get("properties").and_then(Value::as_object).is_some_and(|props| {
+        props.iter().any(|(k, p)| {
+            p.get("format").and_then(Value::as_str) == Some(composer_sdk::BLOB_FORMAT)
+                && args.get(k).is_some_and(|v| !v.is_null())
+        })
+    })
+}
+
 pub fn prepare(tool: &str, schema: &Map<String, Value>, args: &Value) -> Result<Value, String> {
     let mut args = match args {
         Value::Object(_) => args.clone(),
@@ -32,6 +42,10 @@ pub fn prepare(tool: &str, schema: &Map<String, Value>, args: &Value) -> Result<
             let hint = closest(key, props.keys()).map(|k| format!(" (did you mean {k}?)")).unwrap_or_default();
             return Err(format!("{tool}: unknown argument {key}{hint}"));
         };
+        // A file (its id, or an object with one) is checked when it becomes a path.
+        if prop.get("format").and_then(Value::as_str) == Some(composer_sdk::BLOB_FORMAT) {
+            continue;
+        }
         walk(prop, value, key, 0).map_err(|e| format!("{tool}: {e}"))?;
     }
     Ok(args)

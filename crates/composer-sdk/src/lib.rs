@@ -16,6 +16,36 @@ pub use output::Output;
 /// The MCP events extension (`events/poll`, `events/stream`).
 pub const EVENTS_EXTENSION: &str = "io.modelcontextprotocol/events";
 
+/// Files pass between tools by id, never as bytes in a script. A driver hands one to Composer
+/// by writing it into [`outbox`] and returning `{"$file": "<path>", ...}`; Composer keeps the
+/// file in its file store and gives the script `{id, name, mime, size, ...}` in its place. A
+/// parameter whose schema has `"format": "blob"` takes such an id; the driver gets a local path.
+pub const FILE_KEY: &str = "$file";
+pub const BLOB_FORMAT: &str = "blob";
+
+/// The folder drivers write returned files into: `COMPOSER_OUTBOX`, else `<tmp>/composer-outbox`.
+/// Composer takes `$file` paths from here only, so a result cannot name any other file.
+pub fn outbox() -> std::path::PathBuf {
+    std::env::var_os("COMPOSER_OUTBOX")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("composer-outbox"))
+}
+
+/// A fresh, unguessable path in [`outbox`] (created, only this user may enter it).
+pub fn outbox_file() -> std::io::Result<std::path::PathBuf> {
+    outbox_file_in(&outbox())
+}
+
+/// A fresh, unguessable path in `dir`, a plugin's own outbox (created, only this user may enter it).
+pub fn outbox_file_in(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::{io::Read, os::unix::fs::PermissionsExt};
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let mut buf = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(dir.join(buf.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
 /// A question for the human, with the JSON Schema of the answer wanted.
 #[derive(Debug, Clone)]
 pub struct Question {

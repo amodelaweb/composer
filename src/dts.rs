@@ -35,6 +35,8 @@ declare const judge: {
 declare const events: {
   emit(args: { name: string; data: Record<string, unknown>; id?: string }): Promise<{ emitted: boolean }>;
 };
+/** A file in the file store: its id (`f_...`), or what `files.*` or a tool that returned a file gave back. Its bytes never reach the script. */
+type FileHandle = string | { id: string };
 /** Waits `ms` milliseconds (at most 300 s at a time and 3600 s per run by default), e.g. for a message to arrive. `setTimeout` works too. */
 declare function sleep(ms: number): Promise<void>;
 type ScheduleArgs = { name: string; script: string; args?: Record<string, unknown>; tz?: string; description?: string; replace?: boolean };
@@ -254,6 +256,9 @@ pub fn ts(s: &Value, depth: usize) -> String {
     }
     if let Some(c) = s.get("const") {
         return c.to_string();
+    }
+    if s.get("format").and_then(Value::as_str) == Some(composer_sdk::BLOB_FORMAT) {
+        return "FileHandle".into();
     }
     for k in ["anyOf", "oneOf"] {
         if let Some(variants) = s.get(k).and_then(Value::as_array) {
