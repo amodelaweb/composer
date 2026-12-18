@@ -159,7 +159,26 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         tracing::error!("extension {p}");
     }
     registry::drivers::add(drivers);
-    let mut registry = registry::Registry::read(plugins, homes_dir())?.with_store(store.clone())?.connect_all().await;
+    let registry = registry::Registry::read(plugins, homes_dir())?.with_store(store.clone())?;
+    // Small models for `judge` in snippets, from models.yaml beside the plugins.
+    let models = std::env::var("COMPOSER_MODELS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("models.yaml"));
+    let judge = Arc::new(judge::Judge::load(&models)?);
+    // Values kept under a plain name, from before each server had its own, become each reader's;
+    // the names the host itself reads (webhook, judge and login keys) stay global too.
+    let mut host: std::collections::BTreeSet<String> =
+        judge.config.models.values().filter_map(|m| m.key_env.clone()).collect();
+    host.extend(auth.login().and_then(|(l, _)| l.client_secret_env.clone()));
+    host.extend(triggers::load(&triggers::dir(plugins), store.as_ref()).0.into_iter().filter_map(|t| match t.when {
+        triggers::When::Webhook(w) => Some(w.secret),
+        _ => None,
+    }));
+    let servers = registry.entries();
+    match secrets.migrate(servers.iter().map(|e| (e.name.as_str(), e.personal, e.reads())), |n| host.contains(n)) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("secrets: gave {n} values to the servers that read them"),
+        Err(e) => anyhow::bail!("moving secrets to their servers: {e}"),
+    }
+    let mut registry = registry.connect_all().await;
     // Pending proposals live in the store, so a restart does not lose them.
     registry.approvals = policy::approvals::Approvals::with_store(store.clone()).map_err(anyhow::Error::msg)?;
     // Autonomy given from approval prompts, per workspace.
@@ -188,9 +207,6 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
     let host_approvals = std::env::var("COMPOSER_HOST_APPROVALS").is_ok_and(|v| v == "1");
     let mcp_registry = registry.clone();
     let launcher = Arc::new(sandbox::Launcher::current()?);
-    // Small models for `judge` in snippets, from models.yaml beside the plugins.
-    let models = std::env::var("COMPOSER_MODELS").map(PathBuf::from).unwrap_or_else(|_| plugins.join("models.yaml"));
-    let judge = Arc::new(judge::Judge::load(&models)?);
     // Events triggers emit and agents subscribe to.
     let bus = Arc::new(events::Bus::new(store.clone()));
     let (admin_runs, admin_bus) = (run_log.clone(), bus.clone());

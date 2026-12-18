@@ -108,13 +108,25 @@ workspaces that may use it (`workspaces: [default, research]` in its manifest; a
 server in the admin page always asks for both: shared or personal credentials, and the
 workspaces granted it; the server's Access panel changes them later.
 
-**A secret stays with what it was given for.** A shared value reaches only servers granted
-exactly the same workspaces with shared credentials, and a person's own value only the one
-server they gave it for: a server that would read a name already read otherwise (as a
-variable, token, OAuth grant or `{{NAME}}` in its files or login input) is refused before
-any value is stored. Switching a server between shared and personal deletes the values of
-the old kind rather than handing them over. The Composer's own `COMPOSER_SECRET_KEY`,
-`COMPOSER_DEV_TOKEN` and `COMPOSER_APPROVER_TOKEN` never reach an upstream that names them.
+**A secret stays with what it was given for.** A value has a level. A server's own
+(`<server>/<NAME>`, the default): only that server reads it, one per person on a personal
+server. A workspace's (`ws:<workspace>/<NAME>`), set by an approver of that workspace: the
+shared servers granted that workspace alone, with no value of their own, read it. A global
+one (the plain `NAME`), set by approvers of `default` and org admins only. A shared server
+reads its own, else its workspace's (granted one workspace only), else, if it is trusted, the
+global one, else the Composer's environment (deployments hand git-kept servers values
+there). A server is trusted when a full manager added it or last changed its access or
+connection, or it is kept in git; one a workspace approver set up, or whose network they
+changed, runs what they chose, so it never reads global values or the environment. A personal server reads that person's own
+value only. The process still gets the plain variable `NAME`, and `{{NAME}}` in its files or
+login input reads the same value, so two servers may read the same variable and never see
+each other's. Values kept under a plain name from before are moved at start to every server
+that reads them (server level), and the plain one is dropped, except names the host itself
+reads (a webhook's key, a judge or login client key, `COMPOSER_*`), which stay global too.
+Switching a server between shared and personal deletes the values of the old kind rather
+than handing them over; removing a server deletes its own values. The Composer's own
+`COMPOSER_SECRET_KEY`, `COMPOSER_DEV_TOKEN` and `COMPOSER_APPROVER_TOKEN` never reach an
+upstream that names them.
 
 **Credentials are shared or personal.** `credentials: shared` (the default) keeps one set
 with the connection, used by every member's calls. `credentials: personal` gives each
@@ -134,6 +146,22 @@ person their own (GitHub, mail, anything tied to one account):
 - Members who are not approvers can sign in to the admin page, where they see only
   **My sign-ins**: the personal servers of their workspaces, with their own status, keys
   and sign-in buttons. Every shared server and secret stays approver-only.
+- An approver of some workspaces (not of `default`) manages, in the admin page, the servers
+  granted to those workspaces only: adds them (to those workspaces), reviews, tags, changes
+  their network and access (within those workspaces) and removes them; sets those
+  servers' own values; and keeps those workspaces' tags, flows and scripts.
+  They also run those workspaces' pipelines, read their events, decide their task leases and
+  set workspace-level values there. A server granted to any other workspace is not there
+  for them. Everything global (network report, clients, global values, workspaces, people)
+  stays with approvers of `default` and org admins.
+- A person from the login provider who holds no role in any workspace gets one of their
+  own at their first sign-in (named after them, with a suffix if the name is taken), where
+  they approve. Static tokens never do; someone an admin already added somewhere neither.
+- **Catalog.** A full manager offers a personal server to everyone (`offered: true`; a
+  shared one is refused, as it would hand out its keys). An approver of a workspace sees
+  the offered servers (tools and risk classes, not its values or other workspaces) and
+  enables one there, which adds that workspace to its grants, or disables it. Enabling gives
+  no say over the server: its members sign in with their own keys under **My sign-ins**.
 
 **Organization admins.** `admins:` in `auth.yaml` names who runs the organization. They
 create workspaces and add, change or remove members from the admin page (a person can be

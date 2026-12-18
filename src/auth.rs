@@ -48,6 +48,20 @@ pub struct Principal {
     pub email: Option<String>,
 }
 
+/// A workspace name from a person's: the part after the provider (`authentik:caro` -> `caro`),
+/// in lowercase letters, digits and `-`, starting with a letter; short enough for a suffix.
+fn home_name(principal: &str) -> String {
+    let user = principal.split_once(':').map_or(principal, |(_, u)| u).to_ascii_lowercase();
+    let dashed: String =
+        user.chars().map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' }).collect();
+    let words: Vec<&str> = dashed.split('-').filter(|w| !w.is_empty()).collect();
+    let name = words.join("-");
+    let name = name.trim_start_matches(|c: char| !c.is_ascii_lowercase());
+    let mut name: String = name.chars().take(34).collect();
+    name.truncate(name.trim_end_matches('-').len());
+    if name.is_empty() { "home".into() } else { name }
+}
+
 /// Lowercase letters, digits and `-`, starting with a letter, at most 40.
 pub fn valid_workspace(name: &str) -> bool {
     name.len() <= 40
@@ -382,7 +396,38 @@ impl Auth {
     pub async fn identify(&self, bearer: &str) -> Result<Principal, String> {
         let who = self.identify_bearer(bearer).await?;
         self.saw(&who);
+        self.give_home(&who);
         Ok(who)
+    }
+
+    /// A person from a provider who holds no role in any workspace gets one of their own, named
+    /// after them, where they approve: each person runs their own servers. Static tokens never
+    /// do. The check and the creation hold one lock, so two sign-ins at once make one.
+    fn give_home(&self, who: &Principal) {
+        if who.name.starts_with("token:") || self.store.get().is_none() || !self.workspaces_of(who).is_empty() {
+            return;
+        }
+        let mut stored = self.stored.write().expect("workspaces lock");
+        let holds_role = |w: &String, members: &Vec<Member>| {
+            (w == DEFAULT_WORKSPACE && !who.scopes.is_empty()) || members.iter().any(|m| m.matches(who))
+        };
+        if self.workspaces.iter().chain(stored.iter()).any(|(w, m)| holds_role(w, m)) {
+            return;
+        }
+        let base = home_name(&who.name);
+        let taken = |n: &str| self.workspaces.contains_key(n) || stored.contains_key(n);
+        let Some(name) = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base}-{i}"))).find(|n| !taken(n))
+        else {
+            return;
+        };
+        let members = vec![Member { user: Some(who.name.clone()), group: None, token: None, role: Role::Approver }];
+        match self.persist(&name, Some(&members), &who.name) {
+            Ok(()) => {
+                tracing::info!("{} signed in with no workspace: made {name}, where they approve", who.name);
+                stored.insert(name, members);
+            }
+            Err(e) => tracing::warn!("making a workspace for {}: {e}", who.name),
+        }
     }
 
     async fn identify_bearer(&self, bearer: &str) -> Result<Principal, String> {
@@ -1009,6 +1054,63 @@ pub(crate) mod tests {
             let parsed = serde_norway::from_str::<AuthConfig>(bad);
             assert!(parsed.map_or(true, |c| Auth::from_config(c, Some("t".into()), None).is_err()), "{bad}");
         }
+    }
+
+    /// A person from the provider with no role anywhere gets one workspace of their own, where
+    /// they approve, once; a member somewhere, or a static token, gets none.
+    #[tokio::test]
+    async fn a_person_with_no_role_gets_a_workspace_of_their_own() {
+        let issuer = idp().await;
+        let bot_hash = hex::encode(super::hash_token("bot-token"));
+        let cfg = || -> AuthConfig {
+            serde_norway::from_str(&format!(
+                "resource: https://composer.test\noidc:\n  - name: authentik\n    issuer: {issuer}\ntokens:\n  - {{ name: bot, hash: \"sha256:{bot_hash}\", scopes: [] }}\nworkspaces:\n  research:\n    members:\n      - {{ user: \"authentik:ana\", role: runner }}\n"
+            ))
+            .unwrap()
+        };
+        let a = Auth::from_config(cfg(), None, None).unwrap();
+        let store = crate::memory::open("memory").unwrap();
+        a.use_store(store.clone()).unwrap();
+        a.create_workspace("dora", "token:admin").unwrap();
+        let person = |who: &str| {
+            sign(
+                json!({"iss": issuer, "aud": "https://composer.test/mcp", "exp": now() + 300, "preferred_username": who}),
+                "k1",
+            )
+        };
+
+        // Many sign-ins at once make one workspace.
+        let caro = a.identify_bearer(&person("Caro.M")).await.unwrap();
+        assert_eq!(caro.name, "authentik:Caro.M");
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| a.give_home(&caro));
+            }
+        });
+        let p = a.authenticate_in(&person("Caro.M"), "caro-m").await.unwrap();
+        assert!(p.can("approve"), "{p:?}");
+        assert_eq!(a.workspace_names(), ["caro-m", "default", "dora", "research"]);
+        a.authenticate(&person("Caro.M")).await.unwrap();
+        assert_eq!(a.workspaces_of(&caro), ["caro-m"], "a second sign-in makes none");
+
+        // A name taken by a workspace they are not in gets a suffix.
+        let dora = a.identify(&person("dora")).await.unwrap();
+        assert_eq!(a.workspaces_of(&dora), ["dora-2"]);
+        assert!(a.resolve(&dora, "dora").unwrap().scopes.is_empty());
+
+        // A member somewhere already has a home; a static token never gets one.
+        let ana = a.identify(&person("ana")).await.unwrap();
+        assert_eq!(a.workspaces_of(&ana), ["research"]);
+        let bot = a.identify("bot-token").await.unwrap();
+        assert!(a.workspaces_of(&bot).is_empty());
+        assert_eq!(a.workspace_names(), ["caro-m", "default", "dora", "dora-2", "research"]);
+
+        // Kept like the admin page's: a restart reads them back.
+        let again = Auth::from_config(cfg(), None, None).unwrap();
+        again.use_store(store).unwrap();
+        assert_eq!(again.workspaces_of(&caro), ["caro-m"]);
+        assert_eq!(super::home_name("authentik:9-Bob__Smith@x.org"), "bob-smith-x-org");
+        assert_eq!(super::home_name("authentik:___"), "home");
     }
 
     /// Members added in the admin page act at once, survive a restart, and never touch
