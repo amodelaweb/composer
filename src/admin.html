@@ -920,7 +920,7 @@ $("flow-save").onclick = () => busy($("flow-save"), $("flow-err"), async () => {
 
 // ---- network --------------------------------------------------------------------------
 async function loadNetwork() {
-  const details = await api("GET", "/network");
+  const details = await api("GET", "/network?workspace=" + ws());
   $("nw-rows").replaceChildren(...(details.length ? details.map((s) => {
     const n = s.network || { mode: s.networkMode, seen: {} };
     const seen = Object.entries(n.seen || {});
@@ -935,7 +935,7 @@ async function loadNetwork() {
 
 // ---- secrets --------------------------------------------------------------------------
 async function loadSecrets() {
-  const { canStore, secrets } = await api("GET", "/secrets");
+  const { canStore, secrets } = await api("GET", "/secrets?workspace=" + ws());
   $("count-secrets").textContent = secrets.length;
   $("store-note").textContent = canStore ? "Keys and sessions servers use. Encrypted at rest and never shown again; replace one by saving a new value."
     : "This server has no COMPOSER_SECRET_KEY: keys can only come from its environment.";

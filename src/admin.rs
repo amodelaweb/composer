@@ -780,12 +780,14 @@ fn with_network(a: &Admin, e: &Entry, p: &Principal) -> Value {
 }
 
 /// Every server's network report, for the page's Network view in one request.
-async fn network(State(a): Adm, Extension(p): Who) -> Reply {
+async fn network(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>) -> Reply {
+    let workspace = if q.workspace.is_some() { Some(q.managed(&a, &p)?) } else { None };
     let store = a.registry.store().map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let reports: Vec<Value> = a
         .registry
         .entries()
         .iter()
+        .filter(|e| workspace.as_deref().is_none_or(|w| e.granted(w)))
         .map(|e| json!({"name": e.name, "network": crate::egress::report(store.as_ref(), &e.name, e.network(), &e.lan, a.manages(&p))}))
         .collect();
     Ok(Json(json!(reports)))
@@ -1592,7 +1594,17 @@ async fn remove_server(State(a): Adm, Extension(p): Who, Path(name): Path<String
 /// The values the caller may see, each with its level and owner: their servers' own, their
 /// workspaces', the global ones (full managers only), and their own personal ones (never
 /// anyone else's).
-async fn list_secrets(State(a): Adm, Extension(p): Who) -> Reply {
+/// Whether server `name` belongs to `workspace` (always, when none is named).
+fn in_workspace(a: &Admin, name: &str, workspace: Option<&str>) -> bool {
+    workspace.is_none_or(|w| a.registry.entries().iter().any(|e| e.name == name && e.granted(w)))
+}
+
+/// The secrets of `workspace` (all the caller may see when none is named): its servers' own
+/// values, its own workspace-level ones, the caller's personal ones for its servers, and the
+/// global ones, which a full manager sees whichever workspace is open.
+async fn list_secrets(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>) -> Reply {
+    let workspace = if q.workspace.is_some() { Some(q.managed(&a, &p)?) } else { None };
+    let open = workspace.as_deref();
     let io = |e: String| fail(StatusCode::INTERNAL_SERVER_ERROR, e);
     let row = |name: &str, level: &str, server: Option<&str>, workspace: Option<&str>, personal: bool, at: u64| {
         json!({
@@ -1604,7 +1616,9 @@ async fn list_secrets(State(a): Adm, Extension(p): Who) -> Reply {
     for (key, at) in a.secrets.names().map_err(io)? {
         // The variable follows the last `/`: a server's name in git may hold one.
         match key.rsplit_once('/') {
-            Some((server, name)) if a.manages(&p) || managed(&a, server, &p).is_ok() => {
+            Some((server, name))
+                if in_workspace(&a, server, open) && (a.manages(&p) || managed(&a, server, &p).is_ok()) =>
+            {
                 list.push(row(name, "server", Some(server), None, false, at));
             }
             Some(_) => {}
@@ -1613,13 +1627,15 @@ async fn list_secrets(State(a): Adm, Extension(p): Who) -> Reply {
         }
     }
     for (ws, name, at) in a.secrets.workspace_names().map_err(io)? {
-        if a.may_manage(&p, std::slice::from_ref(&ws)) {
+        if open.is_none_or(|w| w == ws) && a.may_manage(&p, std::slice::from_ref(&ws)) {
             list.push(row(&name, "workspace", None, Some(&ws), false, at));
         }
     }
     for (key, at) in a.secrets.personal_names(&p.name).map_err(io)? {
         let (server, name) = key.rsplit_once('/').map_or((None, key.as_str()), |(s, n)| (Some(s), n));
-        list.push(row(name, "server", server, None, true, at));
+        if server.is_none_or(|s| in_workspace(&a, s, open)) {
+            list.push(row(name, "server", server, None, true, at));
+        }
     }
     Ok(Json(json!({"canStore": a.secrets.can_store(), "secrets": list})))
 }
@@ -2658,6 +2674,35 @@ mod tests {
         let (_, lab_all) = as_(APPROVER, Method::GET, "/servers?workspace=lab", None).await;
         assert_eq!(names(&lab_all), ["carapersonal", "carolab", "deflab"], "{lab_all}");
         assert!(lab_all.as_array().unwrap().iter().all(|s| s.get("managed").is_none()), "{lab_all}");
+
+        // The same for what else the page shows: the secrets and the network of the open workspace.
+        let secret_servers = |v: &Value| {
+            let mut servers: Vec<String> = v["secrets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["level"] == "server")
+                .filter_map(|s| s["server"].as_str().map(str::to_string))
+                .collect();
+            servers.sort();
+            servers.dedup();
+            servers
+        };
+        let (_, default_secrets) = as_(APPROVER, Method::GET, "/secrets?workspace=default", None).await;
+        assert_eq!(secret_servers(&default_secrets), ["deflab"], "{default_secrets}");
+        let (_, lab_secrets) = as_(APPROVER, Method::GET, "/secrets?workspace=lab", None).await;
+        assert_eq!(secret_servers(&lab_secrets), ["carolab", "deflab"], "{lab_secrets}");
+        let (_, caro_secrets) = as_(CARO, Method::GET, "/secrets?workspace=lab", None).await;
+        assert_eq!(
+            secret_servers(&caro_secrets),
+            ["carapersonal", "carolab"],
+            "her own servers and her own personal value; deflab is not hers to manage: {caro_secrets}"
+        );
+        assert_eq!(as_(CARO, Method::GET, "/secrets?workspace=default", None).await.0, 403);
+        let (_, default_net) = as_(APPROVER, Method::GET, "/network?workspace=default", None).await;
+        assert_eq!(names(&default_net), ["deflab"], "{default_net}");
+        let (_, lab_net) = as_(APPROVER, Method::GET, "/network?workspace=lab", None).await;
+        assert_eq!(names(&lab_net), ["carapersonal", "carolab", "deflab"], "{lab_net}");
         for (method, path, body) in [
             (Method::GET, "/servers/deflab", None),
             (Method::DELETE, "/servers/deflab", None),
