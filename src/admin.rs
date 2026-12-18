@@ -477,6 +477,9 @@ fn summary(e: &Entry, who: &str) -> Value {
         "signIn": e.sign_in_expired(Some(who)),
         // Each person signs in with their own credentials.
         "personal": e.personal,
+        // How the page groups it: `private` (each person's own sign-in), `shared` (one set of
+        // credentials, given to several workspaces), `workspace` (one set, for one workspace).
+        "category": category(e),
         // In the catalog, for approvers of any workspace to enable there.
         "offered": e.offered,
         // Set up by a full manager: it may read global values and the Composer's environment.
@@ -521,8 +524,51 @@ fn detail(e: &Entry, who: &str) -> Value {
     v
 }
 
-async fn servers(State(a): Adm, Extension(p): Who) -> Json<Value> {
-    Json(a.registry.entries().iter().filter(|e| a.manages_server(&p, e)).map(|e| summary(e, &p.name)).collect())
+/// Where the Servers page files `e`: personal credentials are private whatever they are given
+/// to; shared ones are `shared` when several workspaces have them, else the workspace's own.
+fn category(e: &Entry) -> &'static str {
+    if e.personal {
+        return "private";
+    }
+    if e.workspaces.len() > 1 {
+        return "shared";
+    }
+    "workspace"
+}
+
+/// What a member of the workspace may know of a server they do not manage: no error text, no
+/// settings, and only the workspaces they approve in.
+fn member_view(a: &Admin, p: &Principal, e: &Entry) -> Value {
+    let full = summary(e, &p.name);
+    let mut view = json!({"managed": false});
+    for key in ["name", "kind", "personal", "category", "offered", "connected", "tools", "tags", "riskMix"] {
+        view[key] = full[key].clone();
+    }
+    let mine = a.approves(p);
+    view["workspaces"] = json!(e.workspaces.iter().filter(|w| mine.contains(w)).collect::<Vec<_>>());
+    view
+}
+
+/// `e` as `p` sees it in the list for `workspace` (everything they manage when none is named),
+/// or None when it is not theirs to see.
+fn listing(a: &Admin, p: &Principal, e: &Entry, workspace: Option<&str>) -> Option<Value> {
+    if workspace.is_some_and(|w| !e.granted(w)) {
+        return None;
+    }
+    if a.manages_server(p, e) {
+        return Some(summary(e, &p.name));
+    }
+    workspace.map(|_| member_view(a, p, e))
+}
+
+/// The servers of `workspace`, each with its category. One the caller does not manage but their
+/// workspace has (an offered server they switched on, one an administrator gave it) is listed
+/// read-only.
+async fn servers(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>) -> Reply {
+    let workspace = if q.workspace.is_some() { Some(q.managed(&a, &p)?) } else { None };
+    let list: Vec<Value> =
+        a.registry.entries().iter().filter_map(|e| listing(&a, &p, e, workspace.as_deref())).collect();
+    Ok(Json(Value::Array(list)))
 }
 
 /// Who is signed in, and the personal servers of their workspaces with their own status.
@@ -2585,6 +2631,33 @@ mod tests {
         assert_eq!(both.0, 200, "{}", both.1);
         let (_, listed) = as_(CARO, Method::GET, "/servers", None).await;
         assert_eq!(names(&listed), ["carolab"]);
+
+        // The list is the workspace's, grouped by who holds the credentials: lab's own, shared
+        // with another workspace, or each person's. Caro sees deflab (lab has it) but only as a
+        // member would: read-only, and naming only the workspaces she approves in.
+        let mut personal = add("carapersonal", &["lab"]);
+        personal["personal"] = json!(true);
+        assert_eq!(as_(CARO, Method::POST, "/servers", Some(personal)).await.0, 200);
+        let (status, lab) = as_(CARO, Method::GET, "/servers?workspace=lab", None).await;
+        assert_eq!(status, 200, "{lab}");
+        let category = |list: &Value, name: &str| {
+            list.as_array().unwrap().iter().find(|s| s["name"] == name).map(|s| s["category"].clone())
+        };
+        assert_eq!(names(&lab), ["carapersonal", "carolab", "deflab"]);
+        assert_eq!(category(&lab, "carolab"), Some(json!("workspace")), "{lab}");
+        assert_eq!(category(&lab, "deflab"), Some(json!("shared")), "{lab}");
+        assert_eq!(category(&lab, "carapersonal"), Some(json!("private")), "{lab}");
+        let deflab = lab.as_array().unwrap().iter().find(|s| s["name"] == "deflab").unwrap();
+        assert_eq!((&deflab["managed"], &deflab["workspaces"]), (&json!(false), &json!(["lab"])), "{deflab}");
+        assert!(deflab.get("error").is_none() && deflab.get("networkMode").is_none(), "{deflab}");
+        // Not a workspace she acts in.
+        assert_eq!(as_(CARO, Method::GET, "/servers?workspace=default", None).await.0, 403);
+        // An administrator sees each workspace's own list.
+        let (_, def) = as_(APPROVER, Method::GET, "/servers?workspace=default", None).await;
+        assert_eq!(names(&def), ["deflab"], "{def}");
+        let (_, lab_all) = as_(APPROVER, Method::GET, "/servers?workspace=lab", None).await;
+        assert_eq!(names(&lab_all), ["carapersonal", "carolab", "deflab"], "{lab_all}");
+        assert!(lab_all.as_array().unwrap().iter().all(|s| s.get("managed").is_none()), "{lab_all}");
         for (method, path, body) in [
             (Method::GET, "/servers/deflab", None),
             (Method::DELETE, "/servers/deflab", None),
@@ -2701,7 +2774,7 @@ mod tests {
 
         // A full manager still sees and manages everything; a plain member only signs in.
         let (_, all) = as_(APPROVER, Method::GET, "/servers", None).await;
-        assert_eq!(names(&all), ["deflab"]);
+        assert_eq!(names(&all), ["carapersonal", "deflab"]);
         let (_, me) = as_(APPROVER, Method::GET, "/me", None).await;
         assert_eq!((&me["manages"], &me["approver"]), (&json!(["default", "lab"]), &json!(true)), "{me}");
         let offered: Vec<_> = me["choices"].as_array().unwrap().iter().map(|c| c["name"].clone()).collect();

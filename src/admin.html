@@ -62,13 +62,14 @@
   .sub td { padding: 6px 10px; background: #fff !important; }
   .scroll { overflow-x: auto; }
   .list { border: 1px solid var(--g3); border-radius: 10px; overflow: hidden; }
-  .list-head, .item > button.line { display: grid; align-items: center; gap: 14px; width: 100%; padding: 10px 16px; border: 0; border-radius: 0; text-align: left; }
+  .list-head, .item > .line { display: grid; align-items: center; gap: 14px; width: 100%; padding: 10px 16px; border: 0; border-radius: 0; text-align: left; }
   .list-head { background: var(--negro); color: #fff; font-size: 12px; font-weight: 500; min-height: 38px; }
   .item { border-top: 1px solid var(--g2); }
-  .item:nth-child(odd) > button.line { background: var(--g1); }
-  .item.open > button.line, .item.open > .detail { background: var(--g2); }
-  .item > button.line { min-height: 60px; font-size: 14px; background: #fff; }
-  .item > button.line:hover { filter: brightness(.97); }
+  .item:nth-child(odd) > .line { background: var(--g1); }
+  .item.open > .line, .item.open > .detail { background: var(--g2); }
+  .item > .line { min-height: 60px; font-size: 14px; background: #fff; }
+  .item > .line:hover { filter: brightness(.97); }
+  .item > div.line:hover { filter: none; }
   .detail { padding: 6px 16px 20px 50px; display: flex; flex-direction: column; gap: 16px; }
   .detail .card { background: #fff; border: 1px solid var(--g2); border-radius: 8px; overflow-x: auto; }
   .name { font-weight: 500; display: flex; align-items: center; gap: 8px; }
@@ -423,10 +424,9 @@ $("unlock").onclick = () => busy($("unlock"), $("gate-err"), async () => {
 
 // The sign-in check's server list, which the first view uses instead of asking again.
 let preloaded = null;
-const fetchServers = async () => { const s = preloaded || await api("GET", "/servers"); preloaded = null; return s; };
+const fetchServers = async () => { const s = preloaded || await api("GET", "/servers?workspace=" + ws()); preloaded = null; return s; };
 async function show() {
   me = await api("GET", "/me");
-  if (manager()) preloaded = await api("GET", "/servers");
   for (const el of document.querySelectorAll("[data-approver]")) el.hidden = !me.approver;
   for (const el of document.querySelectorAll("[data-manager]")) el.hidden = !manager();
   for (const el of document.querySelectorAll("[data-admin]")) el.hidden = !me.admin;
@@ -437,6 +437,7 @@ async function show() {
   $("ws").replaceChildren(...me.choices.map((c) => h("option", { value: c.name }, c.name + (me.choices.length > 1 ? " · " + c.role : ""))));
   const saved = localStorage.getItem("composer-workspace");
   $("ws").value = [saved, me.home, names[0]].find((n) => n && names.includes(n)) || "";
+  if (manager()) preloaded = await api("GET", "/servers?workspace=" + ws());
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
   $("who").replaceChildren(avatar(me), h("span", {}, me.name));
@@ -595,13 +596,26 @@ function mix(s) {
 let detail = {};
 function renderServers() {
   const tools = state.servers.reduce((n, s) => n + (s.tools || 0), 0), up = state.servers.filter((s) => s.connected).length;
-  $("sv-lead").textContent = `${up} of ${state.servers.length} connected, ${tools} tools. Open one to classify its tools, tag them and set where it may reach.`;
+  $("sv-lead").textContent = `${up} of ${state.servers.length} connected in ${decodeURIComponent(ws())}, ${tools} tools. Open one to classify its tools, tag them and set where it may reach.`;
   const all = [...new Set(state.servers.flatMap((s) => s.tags || []))].sort();
   $("sv-filters").replaceChildren(...["all", ...all].map((t) => h("button", { "aria-pressed": String(state.tag === t), onclick: () => { state.tag = t; renderServers(); } }, t)));
   const q = $("sv-q").value.toLowerCase();
   const shown = state.servers.filter((s) => (state.tag === "all" || (s.tags || []).includes(state.tag)) && (!q || s.name.includes(q)));
   const cols = "20px minmax(220px,1.6fr) minmax(150px,1fr) minmax(170px,1.2fr) 90px";
-  $("sv-list").replaceChildren(...(shown.length ? shown.map((s) => {
+  // What the workspace has, by who holds the credentials: its own, shared with others, or each person's.
+  const sections = [
+    ["workspace", "This workspace", "One set of credentials, used by everyone in the workspace."],
+    ["shared", "Shared", "One set of credentials, given to several workspaces."],
+    ["private", "Private", "Each person signs in with their own account."],
+  ];
+  const row = (s) => {
+    if (s.managed === false) {
+      // Given to this workspace by someone else: nothing here to change.
+      return h("div", { class: "item", id: "server-" + s.name }, h("div", { class: "line", style: `grid-template-columns:${cols};cursor:default` },
+        h("span", {}), h("span", {}, h("span", { class: "name" }, h("span", { class: "dot" + (s.connected ? "" : " bad") }), s.name),
+          h("span", { class: "muted", style: "display:block" }, [s.kind, s.offered ? "from the catalog" : "provided to this workspace"].join(" · "))),
+        h("span", {}, h("div", {}, `${s.tools || 0} tools`), h("div", { class: "muted" }, mix(s))), chips(s.tags), h("span", {})));
+    }
     const open = state.openServer === s.name;
     const problems = [];
     if (!s.connected) problems.push("down");
@@ -617,7 +631,14 @@ function renderServers() {
       chips(s.tags),
       h("span", { class: "tag " + net[1], style: "justify-self:start" }, net[0]));
     return h("div", { class: "item" + (open ? " open" : ""), id: "server-" + s.name }, line, open ? serverDetail(detail[s.name] || s) : "");
-  }) : [h("p", { class: "muted", style: "padding:16px" }, state.servers.length ? "No server matches." : "No servers yet: add one.")]));
+  };
+  const grouped = sections.flatMap(([category, title, hint]) => {
+    const rows = shown.filter((s) => s.category === category);
+    return rows.length ? [h("div", { class: "muted", style: "padding:14px 14px 4px;border-top:1px solid var(--line, #ddd)" },
+      h("b", { style: "font-weight:500;color:inherit" }, `${title} · ${rows.length}`), "  " + hint), ...rows.map(row)] : [];
+  });
+  $("sv-list").replaceChildren(...(grouped.length ? grouped
+    : [h("p", { class: "muted", style: "padding:16px" }, state.servers.length ? "No server matches." : "No servers in this workspace yet: add one.")]));
 }
 async function toggleServer(name) {
   if (state.openServer === name) { state.openServer = null; return renderServers(); }
