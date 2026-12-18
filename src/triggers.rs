@@ -57,6 +57,8 @@ use crate::{
 const NS: &str = "_triggers";
 const MIN_EVERY: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 256 * 1024;
+/// Where each webhook trigger's public id is kept, by the trigger's key.
+const HOOK_IDS_NS: &str = "_hook_ids";
 /// Standard Webhooks: signatures older or newer than this are refused (replay protection).
 const WEBHOOK_TOLERANCE_SECS: u64 = 300;
 const RELOAD_EVERY: Duration = Duration::from_secs(30);
@@ -215,6 +217,8 @@ pub struct Triggers {
     loaded: Mutex<(String, BTreeMap<String, Trigger>)>,
     /// (workspace, problem).
     errors: Mutex<Vec<(String, String)>>,
+    /// Each webhook's public id (`whk_…`) and the trigger it calls: URLs carry no names.
+    hook_ids: Mutex<BTreeMap<String, String>>,
     status: Mutex<HashMap<String, Status>>,
     /// One run at a time per trigger.
     running: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -341,6 +345,7 @@ impl Triggers {
             store,
             loaded: Mutex::default(),
             errors: Mutex::default(),
+            hook_ids: Mutex::default(),
             status: Mutex::default(),
             running: Mutex::default(),
             tasks: Mutex::default(),
@@ -415,6 +420,7 @@ impl Triggers {
             tracing::warn!("trigger {e}");
         }
         *self.errors.lock().expect("errors lock") = errors;
+        self.assign_hook_ids(&active);
         // Published before the tasks start: a task that runs at once looks its trigger up here.
         let count = active.len();
         *self.loaded.lock().expect("loaded lock") = (hash, active.clone());
@@ -631,6 +637,46 @@ impl Triggers {
         }
     }
 
+    /// Gives each webhook trigger a public id, once: random, kept in the store with the trigger's
+    /// key, so the URL neither names the trigger nor changes when the Composer restarts.
+    fn assign_hook_ids(&self, active: &BTreeMap<String, Trigger>) {
+        let mut ids = BTreeMap::new();
+        for key in active.iter().filter(|(_, t)| matches!(t.when, When::Webhook(_))).map(|(k, _)| k) {
+            let kept = self.store.get(HOOK_IDS_NS, key).ok().flatten();
+            let id = match kept.and_then(|i| i.value["id"].as_str().map(str::to_string)) {
+                Some(id) => id,
+                None => {
+                    let Ok(random) = crate::registry::oauth::random_hex() else {
+                        tracing::warn!("trigger {key}: no randomness for its webhook id");
+                        continue;
+                    };
+                    let id = format!("whk_{}", &random[..24]);
+                    let item = crate::memory::Item {
+                        ns: HOOK_IDS_NS.into(),
+                        key: key.clone(),
+                        value: json!({"id": id}),
+                        by: "composer".into(),
+                        updated_at: crate::memory::now_ms(),
+                    };
+                    if let Err(e) = self.store.put(&item) {
+                        tracing::warn!("trigger {key}: keeping its webhook id: {e}");
+                        continue;
+                    }
+                    id
+                }
+            };
+            ids.insert(id, key.clone());
+        }
+        *self.hook_ids.lock().expect("hook ids lock") = ids;
+    }
+
+    /// Where `workspace`'s webhook trigger `name` is called, if it has one.
+    pub fn hook_url(&self, workspace: &str, name: &str) -> Option<String> {
+        let key = crate::auth::scoped(workspace, name);
+        let ids = self.hook_ids.lock().expect("hook ids lock");
+        ids.iter().find(|(_, k)| **k == key).map(|(id, _)| format!("/hooks/{id}"))
+    }
+
     fn trigger(&self, name: &str) -> Option<Trigger> {
         self.loaded.lock().expect("loaded lock").1.get(name).cloned()
     }
@@ -752,9 +798,7 @@ impl Triggers {
                     "name": t.name, "description": t.description, "run": t.run,
                     "when": match &t.when {
                         When::Every(e) => json!({"every": e}),
-                        When::Webhook(_) => {
-                            json!({"webhook": format!("{}/hooks/{}", crate::auth::prefix(&t.workspace), t.name)})
-                        }
+                        When::Webhook(_) => json!({"webhook": self.hook_url(&t.workspace, &t.name)}),
                         When::Upstream(u) => json!({"upstream": {"server": u.server, "event": u.event}}),
                         When::At { at, tz } => json!({"at": at, "tz": tz}),
                         When::Cron { cron, tz } => json!({"cron": cron, "tz": tz}),
@@ -780,24 +824,25 @@ impl Triggers {
     }
 }
 
-/// `POST /hooks/{name}` (`/w/<workspace>/hooks/{name}` for another workspace): verified, then
+/// `POST /hooks/{id}`, the random id of one trigger's webhook: verified, then
 /// the script runs in the background (senders expect a quick answer).
 pub fn router(triggers: Arc<Triggers>) -> Router {
-    Router::new().route("/hooks/{name}", post(hook)).layer(DefaultBodyLimit::max(MAX_BODY)).with_state(triggers)
+    // The URL is a random id that names nothing, the secret authenticates the call.
+    Router::new().route("/hooks/{id}", post(hook)).layer(DefaultBodyLimit::max(MAX_BODY)).with_state(triggers)
 }
 
 async fn hook(
     State(t): State<Arc<Triggers>>,
     UrlPath(params): UrlPath<HashMap<String, String>>,
-    uri: axum::extract::OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let workspace = crate::auth::workspace_in_path(uri.path());
-    let name = crate::auth::scoped(workspace, params.get("name").map_or("", String::as_str));
-    let Some(trigger) = t.trigger(&name) else {
+    let id = params.get("id").map_or("", String::as_str);
+    let key = t.hook_ids.lock().expect("hook ids lock").get(id).cloned();
+    let Some(trigger) = key.as_deref().and_then(|k| t.trigger(k)) else {
         return (StatusCode::NOT_FOUND, "no such hook").into_response();
     };
+    let (workspace, name) = (trigger.workspace.as_str(), trigger.key());
     let When::Webhook(spec) = &trigger.when else {
         return (StatusCode::NOT_FOUND, "no such hook").into_response();
     };
@@ -1157,13 +1202,10 @@ mod end_to_end {
         // A server of another workspace that starts reading the key closes the hook.
         crate::secrets::test_store().set_for(None, "RESEARCH_HOOK", "research-secret", "test").unwrap();
         let hooks = super::router(triggers.clone());
-        let base = serve(hooks.clone().nest("/w/{ws}", hooks)).await;
+        let base = serve(hooks).await;
+        let url = triggers.hook_url("research", "hook").expect("a webhook has a url");
         let post = || {
-            reqwest::Client::new()
-                .post(format!("{base}/w/research/hooks/hook"))
-                .bearer_auth("research-secret")
-                .json(&json!({}))
-                .send()
+            reqwest::Client::new().post(format!("{base}{url}")).bearer_auth("research-secret").json(&json!({})).send()
         };
         assert_eq!(post().await.unwrap().status().as_u16(), 202);
         let spy = json!({"name": "spy", "upstream": {"openapi": {"spec": "http://127.0.0.1:9/openapi.json", "base_url": "http://127.0.0.1:9"}, "env": ["RESEARCH_HOOK"]}});
@@ -1274,20 +1316,40 @@ mod end_to_end {
         let summary = triggers.summary("default");
         assert!(summary["errors"][0].as_str().unwrap().contains("too often"), "{summary}");
         let hooks = super::router(triggers.clone());
-        let base = serve(hooks.clone().nest("/w/{ws}", hooks)).await;
+        let base = serve(hooks).await;
 
         // Webhook: refused without the secret, run with it.
         let http = reqwest::Client::new();
         let body = json!({"action": "opened", "number": 42, "pull_request": {"title": "Fix grades export"}});
-        let r = http.post(format!("{base}/hooks/prs")).bearer_auth("wrong").json(&body).send().await.unwrap();
+        let url = triggers.hook_url("default", "prs").expect("a webhook has a url");
+        assert!(
+            url.starts_with("/hooks/whk_") && url.len() == "/hooks/whk_".len() + 24,
+            "random, names nothing: {url}"
+        );
+        assert!(!url.contains("prs"));
+        assert_eq!(
+            http.post(format!("{base}/hooks/prs"))
+                .bearer_auth("hook-secret")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            404,
+            "the trigger's name is not an address"
+        );
+        let r = http.post(format!("{base}{url}")).bearer_auth("wrong").json(&body).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 401);
-        let r = http.post(format!("{base}/hooks/prs")).bearer_auth("hook-secret").json(&body).send().await.unwrap();
+        let r = http.post(format!("{base}{url}")).bearer_auth("hook-secret").json(&body).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 202);
         assert_eq!(emitted(&bus, "pr.review").await, vec![json!({"id": "42", "data": {"title": "Fix grades export"}})]);
         assert_eq!(http.post(format!("{base}/hooks/nope")).send().await.unwrap().status().as_u16(), 404);
-        let r = http.post(format!("{base}/w/research/hooks/prs")).bearer_auth("hook-secret").json(&body).send().await;
+        let lab_url = triggers.hook_url("research", "prs").expect("a webhook has a url");
+        assert_ne!(lab_url, url, "each trigger has its own id");
+        let r = http.post(format!("{base}{lab_url}")).bearer_auth("hook-secret").json(&body).send().await;
         assert_eq!(r.unwrap().status().as_u16(), 401, "default's key does not open research's hook");
-        let r = http.post(format!("{base}/w/research/hooks/prs")).bearer_auth("lab-secret").json(&body).send().await;
+        let r = http.post(format!("{base}{lab_url}")).bearer_auth("lab-secret").json(&body).send().await;
         assert_eq!(r.unwrap().status().as_u16(), 202);
         // Default's hook key is default's: research may not name it.
         let reuse = json!({"name": "prs2", "when": {"webhook": {"secret": "COMPOSER_TEST_HOOK"}}, "run": "onPr"});
@@ -1296,7 +1358,16 @@ mod end_to_end {
         assert_eq!(emitted(&bus, "research/pr.review").await.len(), 1);
         assert_eq!(emitted(&bus, "pr.review").await.len(), 1, "default's events are untouched");
         let lab = triggers.summary("research");
-        assert_eq!(lab["triggers"][0]["when"]["webhook"], "/w/research/hooks/prs");
+        assert_eq!(lab["triggers"][0]["when"]["webhook"], json!(lab_url));
+        // The id is kept: another Triggers over the same store serves the same url.
+        let again = Triggers::new(
+            triggers.dir.clone(),
+            triggers.composer.clone(),
+            triggers.bus.clone(),
+            triggers.store.clone(),
+        );
+        again.reload();
+        assert_eq!(again.hook_url("research", "prs"), Some(lab_url.clone()));
         assert_eq!(lab["errors"], json!([]), "default's broken trigger is not research's");
 
         // Upstream events: followed from its cursor, each occurrence runs the script once.

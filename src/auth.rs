@@ -620,7 +620,7 @@ impl Auth {
     }
 
     /// Sets the display name of `workspace`; empty clears it. Its name, which scripts, memory,
-    /// approvals, events and the `/w/<name>/mcp` URL key on, does not change.
+    /// approvals and events key on, does not change.
     pub fn rename_workspace(&self, workspace: &str, title: &str, by: &str) -> Result<(), String> {
         let title = title.trim();
         if title.chars().count() > 60 || title.chars().any(char::is_control) {
@@ -748,6 +748,24 @@ impl Auth {
         self.authenticate_in(bearer, DEFAULT_WORKSPACE).await
     }
 
+    /// `bearer` in the workspace its owner works in, for a URL that names none: the sign-in
+    /// decides the tenant, not the URL. `default` where they hold a role (admins, static
+    /// tokens), else the home made for them, else the first workspace they hold a role in.
+    pub async fn authenticate_home(&self, bearer: &str) -> Result<Principal, String> {
+        let who = self.identify(bearer).await?;
+        let mine = self.workspaces_of(&who);
+        let home = || {
+            let item = self.store.get()?.get(HOMES_NS, &who.name).ok().flatten()?;
+            item.value["workspace"].as_str().map(str::to_string)
+        };
+        let chosen = if mine.iter().any(|w| w == DEFAULT_WORKSPACE) {
+            DEFAULT_WORKSPACE.to_string()
+        } else {
+            home().filter(|h| mine.contains(h)).or_else(|| mine.first().cloned()).unwrap_or(DEFAULT_WORKSPACE.into())
+        };
+        self.resolve(&who, &chosen).ok_or_else(|| format!("no workspace {chosen}"))
+    }
+
     pub fn login(&self) -> Option<(&Login, &str)> {
         self.login.as_ref().map(|(l, i)| (l, i.as_str()))
     }
@@ -756,11 +774,11 @@ impl Auth {
         self.resource.as_deref()
     }
 
-    /// RFC 9728 protected resource metadata for the MCP endpoint of `workspace`, so MCP clients
-    /// can find the authorization servers.
-    pub fn metadata(&self, workspace: &str) -> Value {
+    /// RFC 9728 protected resource metadata for the MCP endpoint, so MCP clients can find the
+    /// authorization servers.
+    pub fn metadata(&self) -> Value {
         json!({
-            "resource": self.resource.as_ref().map(|r| format!("{r}{}/mcp", prefix(workspace))),
+            "resource": self.resource.as_ref().map(|r| format!("{r}/mcp")),
             // With a login, this server is the authorization server MCP clients use (it can
             // register them); otherwise they go to the providers directly.
             "authorization_servers": match (&self.login, &self.resource) {
@@ -787,13 +805,12 @@ impl Auth {
         hosts
     }
 
-    /// `WWW-Authenticate` value for a 401 on `workspace`'s endpoints.
-    pub fn challenge(&self, workspace: &str) -> String {
+    /// `WWW-Authenticate` value for a 401.
+    pub fn challenge(&self) -> String {
         match &self.resource {
-            Some(r) => format!(
-                r#"Bearer error="invalid_token", resource_metadata="{r}/.well-known/oauth-protected-resource{}""#,
-                if workspace == DEFAULT_WORKSPACE { String::new() } else { format!("{}/mcp", prefix(workspace)) }
-            ),
+            Some(r) => {
+                format!(r#"Bearer error="invalid_token", resource_metadata="{r}/.well-known/oauth-protected-resource""#)
+            }
             None => r#"Bearer error="invalid_token""#.into(),
         }
     }
@@ -803,16 +820,6 @@ impl Auth {
 /// others get `<workspace>/`. No user-facing name may contain `/`, so the two cannot collide.
 pub fn scoped(workspace: &str, name: &str) -> String {
     if workspace == DEFAULT_WORKSPACE { name.to_string() } else { format!("{workspace}/{name}") }
-}
-
-/// URL path prefix of a workspace: none for `default`, `/w/<name>` otherwise.
-pub fn prefix(workspace: &str) -> String {
-    if workspace == DEFAULT_WORKSPACE { String::new() } else { format!("/w/{workspace}") }
-}
-
-/// The workspace a request path names (`/w/<name>/…`), else `default`.
-pub fn workspace_in_path(path: &str) -> &str {
-    path.strip_prefix("/w/").and_then(|rest| rest.split('/').next()).unwrap_or(DEFAULT_WORKSPACE)
 }
 
 /// The `iss` of a JWT, read without verifying it, only to pick the provider that will verify.
@@ -1048,6 +1055,11 @@ pub(crate) mod tests {
         // A lab member holds nothing in default and runs code in research.
         let ben = sign(claims("ben", &["lab"]), "k1");
         assert!(a.authenticate(&ben).await.unwrap().scopes.is_empty());
+        // Without a workspace in the URL, who they are decides: research, not default. A token
+        // that holds scopes in default stays there.
+        let at_home = a.authenticate_home(&ben).await.unwrap();
+        assert_eq!((at_home.workspace.as_str(), at_home.can("execute")), ("research", true));
+        assert_eq!(a.authenticate_home("devtok").await.unwrap().workspace, "default");
         let in_lab = a.authenticate_in(&ben, "research").await.unwrap();
         assert_eq!(
             (in_lab.workspace.as_str(), in_lab.can("execute"), in_lab.can("approve")),
@@ -1083,9 +1095,6 @@ pub(crate) mod tests {
         assert_eq!(a.workspaces_of(&a.identify(&ben).await.unwrap()), ["research"]);
 
         assert_eq!(a.authenticate_in("devtok", "nowhere").await.unwrap_err(), "no workspace nowhere");
-        assert_eq!(super::workspace_in_path("/w/research/mcp"), "research");
-        assert_eq!(super::workspace_in_path("/mcp"), "default");
-        assert_eq!(a.metadata("research")["resource"], "https://composer.test/w/research/mcp");
 
         // Bad configs are refused at start.
         for bad in [
@@ -1194,6 +1203,16 @@ pub(crate) mod tests {
         a.identify(&person("gina")).await.unwrap();
         assert!(a.workspaces_of(&gina).is_empty());
         assert_eq!(a.workspace_names(), ["default", "eve-2", "fred-2", "gina"], "none made again");
+
+        // `/mcp` names no workspace: each person lands in their own, and keeps their home when
+        // an admin adds them somewhere that sorts first.
+        let at_home = a.authenticate_home(&person("hana")).await.unwrap();
+        assert_eq!(at_home.workspace, "hana");
+        a.create_workspace("aaa", "token:admin").unwrap();
+        let hana = Member { user: Some("authentik:hana".into()), group: None, token: None, role: Role::Runner };
+        a.add_member("aaa", hana, "token:admin").unwrap();
+        assert_eq!(a.authenticate_home(&person("hana")).await.unwrap().workspace, "hana");
+        assert_eq!(a.authenticate_in(&person("hana"), "aaa").await.unwrap().workspace, "aaa", "a path still selects");
     }
 
     /// Members added in the admin page act at once, survive a restart, and never touch
@@ -1263,12 +1282,11 @@ pub(crate) mod tests {
         assert_eq!(b.authenticate(&token).await.unwrap().name, "token:ci");
         assert!(new_token("x", &["root".into()]).is_err());
 
-        let m = a.metadata("default");
+        let m = a.metadata();
         assert_eq!(m["resource"], "https://composer.test/mcp");
         assert_eq!(m["authorization_servers"], json!([issuer]));
         assert!(
-            a.challenge("default")
-                .contains("resource_metadata=\"https://composer.test/.well-known/oauth-protected-resource\"")
+            a.challenge().contains("resource_metadata=\"https://composer.test/.well-known/oauth-protected-resource\"")
         );
     }
 

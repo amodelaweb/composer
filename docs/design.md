@@ -77,9 +77,11 @@ later is a prefix, not a migration.
 **Roles.** `viewer` (search), `runner` (search, execute), `approver` (runner + approve).
 Org administration (the admin page) stays with the login's admin group.
 
-**Choosing a workspace.** `/mcp` serves the default workspace; `/w/<workspace>/mcp` serves
-another. The same token works on both; what it may do is resolved per request from the
-caller's identity and groups. A caller with no role in a workspace gets 403.
+**Choosing a workspace.** There is one endpoint, `/mcp`, and the caller's identity picks the
+workspace: `default` for whoever holds a role there (static tokens, admins), else the home made
+for them, else the first workspace they hold a role in. What they may do is resolved per
+request from their identity and groups. Webhooks have no caller, so their URL is a random id for the
+trigger (`/hooks/whk_<random>`, an id that names nothing, kept per trigger) and its secret authenticates it.
 
 **Resolution at the edge.** `authenticate` turns a request into
 `Principal { name, groups, workspace, scopes }`. Nothing below the edge reads a workspace
