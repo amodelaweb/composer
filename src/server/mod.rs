@@ -1130,6 +1130,40 @@ fn supports_views(ctx: &RequestContext<RoleServer>) -> bool {
         .unwrap_or(false)
 }
 
+/// What to do about the type errors agents hit most, so the fix comes with the error and the
+/// check is not switched off. Each hint once, in the order the errors came.
+fn type_error_hints(messages: &[String]) -> Vec<&'static str> {
+    const HINTS: [(&str, &str); 6] = [
+        (
+            "arithmetic operation",
+            "arithmetic needs numbers: `Number(x)` for a number held in a string, `date.getTime()` (or `+date`) for a Date",
+        ),
+        ("is possibly 'undefined'", "a value that may be missing needs a check or `?.` before it is used"),
+        ("is possibly 'null'", "a value that may be missing needs a check or `?.` before it is used"),
+        ("does not exist on type", "that field is not in the result: search shows each tool's real result type"),
+        (
+            "is not assignable",
+            "search shows each parameter's type: convert the value to it (`String(x)`, `Number(x)`, an array)",
+        ),
+        (
+            "Cannot find name",
+            "only the tools, helpers and scripts that search lists exist: no import, require or fetch",
+        ),
+    ];
+    let mut out: Vec<&'static str> = vec![];
+    for m in messages {
+        for (pattern, hint) in HINTS {
+            if m.contains(pattern) && !out.contains(&hint) {
+                out.push(hint);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("search shows each call's TypeScript: read the signature and match it");
+    }
+    out
+}
+
 /// Binds a tool to the view. The flat `ui/resourceUri` key is the spec's deprecated form, which
 /// Claude's own server helper still writes next to `ui.resourceUri`.
 fn ui_meta(app_only: bool) -> MetaObject {
@@ -1677,7 +1711,7 @@ impl Composer {
 
     #[tool(
         meta = ui_meta(false),
-        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything (put // @ts-nocheck in the code to skip that). Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`, and `verify({write, read})`, which makes a write, reads it back and returns {changed, ids, readBack, verified}: report a write as done only when verified is true. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. For a long task with many writes, ask once up front: `await autonomy.request({purpose, scope, minutes})` (the human approves it in the chat), then pass `lease: leaseId` to later execute calls so the writes it covers run without asking. To leave work for later (a message at 10pm, a daily digest), save it as a script and call `schedule.at({name, script, args, at, tz})` or `schedule.cron({..., cron})`: it is dry-run, the human approves its writes once, the server runs it on its own and emits `task.done`. To test without changing anything, pass `dryRun: true`: reads run, writes are checked and only planned (they return {dryRun, planned}). Returns {result, error, logs} (and `planned` in a dry run)."
+        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything, each with its fix. Read the types in search before writing a call, and convert a value to the type a field declares: `Number(x)` for a number held in a string, `date.getTime()` for date arithmetic, `?.` or a check for a value that may be missing. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`, and `verify({write, read})`, which makes a write, reads it back and returns {changed, ids, readBack, verified}: report a write as done only when verified is true. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. For a long task with many writes, ask once up front: `await autonomy.request({purpose, scope, minutes})` (the human approves it in the chat), then pass `lease: leaseId` to later execute calls so the writes it covers run without asking. To leave work for later (a message at 10pm, a daily digest), save it as a script and call `schedule.at({name, script, args, at, tz})` or `schedule.cron({..., cron})`: it is dry-run, the human approves its writes once, the server runs it on its own and emits `task.done`. To test without changing anything, pass `dryRun: true`: reads run, writes are checked and only planned (they return {dryRun, planned}). Returns {result, error, logs} (and `planned` in a dry run)."
     )]
     async fn execute(
         &self,
@@ -1765,10 +1799,13 @@ impl Composer {
         if errors.is_empty() {
             return Ok(());
         }
-        let list: Vec<String> = errors.into_iter().map(|p| format!("- {}", p.message)).collect();
+        let messages: Vec<String> = errors.into_iter().map(|p| p.message).collect();
+        let list: Vec<String> = messages.iter().map(|m| format!("- {m}")).collect();
+        let fixes: Vec<String> = type_error_hints(&messages).into_iter().map(|h| format!("- {h}")).collect();
         Err(format!(
-            "type errors, so nothing ran (search shows each call's TypeScript; add // @ts-nocheck to run it anyway):\n{}",
-            list.join("\n")
+            "type errors, so nothing ran (search shows each call's TypeScript; fix the code, the types are the tools' contract):\n{}\nHow to fix:\n{}",
+            list.join("\n"),
+            fixes.join("\n")
         ))
     }
 
@@ -2591,9 +2628,34 @@ mod wire {
         assert!(ts.contains("interface add_noteOutput") && ts.contains("added: string;"), "{ts}");
         // A call that does not fit its types is refused before anything runs.
         let wrong = execute(&quiet, r#"async () => (await notes.add_note({ text: "x" })).added.toFixed(1)"#).await;
-        assert!(wrong["error"].as_str().unwrap().starts_with("type errors, so nothing ran"), "{wrong}");
+        let wrong_error = wrong["error"].as_str().unwrap();
+        assert!(wrong_error.starts_with("type errors, so nothing ran"), "{wrong}");
+        // The error says how to fix it; it never offers to switch the check off.
+        assert!(wrong_error.contains("How to fix:") && !wrong_error.contains("ts-nocheck"), "{wrong}");
+        // Arithmetic on a string: the fix is named.
+        let sum = execute(&quiet, r#"async () => (await notes.add_note({ text: "x" })).added * 2"#).await;
+        assert!(sum["error"].as_str().unwrap().contains("Number(x)"), "{sum}");
         let missing = execute(&quiet, r#"async () => notes.add_note({})"#).await;
         assert!(missing["error"].as_str().unwrap().contains("text"), "{missing}");
+    }
+
+    #[test]
+    fn type_errors_come_with_their_fix() {
+        let one = |s: &str| super::type_error_hints(&[s.to_string()]);
+        let arithmetic = one(
+            "type error at code line 9: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+        );
+        assert!(arithmetic.iter().any(|h| h.contains("Number(x)") && h.contains("getTime")), "{arithmetic:?}");
+        assert!(one("'a' is possibly 'undefined'.")[0].contains("?."));
+        assert!(one("Property 'x' does not exist on type 'Y'.")[0].contains("search"));
+        assert!(
+            one("Argument of type 'string' is not assignable to parameter of type 'number'.")[0].contains("convert")
+        );
+        // Each hint once, however many errors say the same thing; an error nobody listed still
+        // points at the signature.
+        let twice = super::type_error_hints(&["a arithmetic operation".into(), "b arithmetic operation".into()]);
+        assert_eq!(twice.len(), 1);
+        assert!(one("something else")[0].contains("signature"));
     }
 
     #[test]
