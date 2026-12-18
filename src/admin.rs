@@ -543,6 +543,16 @@ async fn me(State(a): Adm, Extension(p): Who) -> Json<Value> {
             v
         })
         .collect();
+    // What the page's workspace selector offers: every workspace to a manager, else those they
+    // hold a role in, each with the part they play there.
+    let reach = if a.manages(&p) { a.auth.workspace_names() } else { workspaces.clone() };
+    let choices: Vec<Value> = reach
+        .iter()
+        .map(|w| {
+            let approver = a.manages(&p) || a.auth.resolve(&p, w).is_some_and(|r| r.can("approve"));
+            json!({"name": w, "role": if approver { "approver" } else { "member" }})
+        })
+        .collect();
     // Approvers choose among every workspace when sharing a server; a member sees their own.
     let all = if a.manages(&p) { a.auth.workspace_names() } else { workspaces };
     Json(json!({
@@ -550,6 +560,8 @@ async fn me(State(a): Adm, Extension(p): Who) -> Json<Value> {
         "approver": a.manages(&p), "admin": a.auth.is_admin(&p), "personal": personal, "workspaces": all,
         // Where they add and manage servers, tags, flows and scripts.
         "manages": a.approves(&p),
+        // The selector's options, and the one to open in: their own, not the first by name.
+        "choices": choices, "home": a.auth.home_of(&p),
     }))
 }
 
@@ -2692,6 +2704,8 @@ mod tests {
         assert_eq!(names(&all), ["deflab"]);
         let (_, me) = as_(APPROVER, Method::GET, "/me", None).await;
         assert_eq!((&me["manages"], &me["approver"]), (&json!(["default", "lab"]), &json!(true)), "{me}");
+        let offered: Vec<_> = me["choices"].as_array().unwrap().iter().map(|c| c["name"].clone()).collect();
+        assert_eq!(offered, [json!("default"), json!("lab")], "a manager is offered every workspace: {me}");
         assert_eq!(as_(APPROVER, Method::GET, "/tags?workspace=lab", None).await.0, 200);
         let (_, me) = as_(MEMBER, Method::GET, "/me", None).await;
         assert_eq!(me["manages"], json!([]), "{me}");
@@ -2813,6 +2827,11 @@ mod tests {
         }
         let (_, me) = as_("caro", Method::GET, "/me", None).await;
         assert_eq!(me["personal"][0]["workspaces"], json!(["caro"]), "{me}");
+        assert_eq!(
+            (&me["home"], &me["choices"]),
+            (&json!("caro"), &json!([{"name": "caro", "role": "approver"}])),
+            "{me}"
+        );
         assert!(!me.to_string().contains("dan"), "{me}");
 
         // Disabled, only her workspace goes.

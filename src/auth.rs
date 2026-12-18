@@ -503,6 +503,14 @@ impl Auth {
         Some(Principal { workspace: workspace.into(), scopes, ..who.clone() })
     }
 
+    /// The workspace made for `who` when they first signed in (`santi` for `authentik:santi`,
+    /// `santi-2` if that name was taken), if they still hold a role in it.
+    pub fn home_of(&self, who: &Principal) -> Option<String> {
+        let base = home_name(&who.name);
+        let numbered = |w: &str| w.strip_prefix(&format!("{base}-")).is_some_and(|n| n.parse::<u32>().is_ok());
+        self.workspaces_of(who).into_iter().find(|w| *w == base || numbered(w))
+    }
+
     /// Workspaces where `who` holds any scope.
     pub fn workspaces_of(&self, who: &Principal) -> Vec<String> {
         self.workspace_names()
@@ -1160,6 +1168,7 @@ pub(crate) mod tests {
         let again = Auth::from_config(cfg(), None, None).unwrap();
         again.use_store(store).unwrap();
         assert_eq!(again.workspaces_of(&caro), ["caro-m"]);
+        assert_eq!(again.home_of(&caro).as_deref(), Some("caro-m"), "their own, whatever sorts first");
         assert_eq!(super::home_name("authentik:9-Bob__Smith@x.org"), "bob-smith-x-org");
         assert_eq!(super::home_name("authentik:___"), "home");
     }

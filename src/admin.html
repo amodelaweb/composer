@@ -107,7 +107,7 @@
 <div id="app" class="layout" hidden>
   <nav class="side" aria-label="Composer">
     <div class="brand"><div class="mark" aria-hidden="true">C</div><div><div style="font-weight:500">Composer</div><div class="muted" id="host"></div></div></div>
-    <label class="field" style="padding: 0 10px">Workspace<input id="ws" value="default" aria-label="Workspace"></label>
+    <label class="field" style="padding: 0 10px">Workspace<select id="ws" aria-label="Workspace"></select></label>
     <label class="field" style="padding: 0 10px">Metrics<select id="scope" aria-label="Whose metrics"><option value="mine">Mine</option><option value="workspace">Workspace</option></select></label>
     <div class="group"><div class="group-title">You</div>
       <a class="nav" href="#/mine">My sign-ins</a>
@@ -412,7 +412,7 @@ function route() {
   views[view]().catch((e) => alert(e.message));
 }
 window.addEventListener("hashchange", route);
-$("ws").addEventListener("change", route);
+$("ws").addEventListener("change", () => { localStorage.setItem("composer-workspace", $("ws").value); route(); });
 $("scope").addEventListener("change", route);
 
 $("unlock").onclick = () => busy($("unlock"), $("gate-err"), async () => {
@@ -432,9 +432,11 @@ async function show() {
   for (const el of document.querySelectorAll("[data-admin]")) el.hidden = !me.admin;
   for (const el of document.querySelectorAll("[data-member]")) el.hidden = me.approver;
   $("scope").value = manager() ? "workspace" : "mine";
-  // Start in a workspace the caller manages, else one they hold a role in, not one that would refuse them.
-  const start = manager() ? me.manages : me.workspaces;
-  if (start.length && !start.includes($("ws").value.trim())) $("ws").value = start[0];
+  // Only workspaces the caller may act in. Open in the last one chosen, else their own.
+  const names = me.choices.map((c) => c.name);
+  $("ws").replaceChildren(...me.choices.map((c) => h("option", { value: c.name }, c.name + (me.choices.length > 1 ? " · " + c.role : ""))));
+  const saved = localStorage.getItem("composer-workspace");
+  $("ws").value = [saved, me.home, names[0]].find((n) => n && names.includes(n)) || "";
   $("gate").hidden = true; $("app").hidden = false;
   $("logout").hidden = !!token;
   $("who").replaceChildren(avatar(me), h("span", {}, me.name));
