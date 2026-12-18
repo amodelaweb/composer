@@ -366,13 +366,15 @@ const ms = (n) => n == null ? "—" : n < 1000 ? `${n} ms` : `${(n / 1000).toFix
 const avatar = (p) => p.avatar ? h("img", { class: "avatar", src: p.avatar, alt: "", referrerpolicy: "no-referrer" })
   : h("span", { class: "avatar", "aria-hidden": "true" }, (p.name.split(":").pop().match(/[a-z0-9]/gi) || ["?"]).slice(0, 2).join("").toUpperCase());
 const empty = (cols, text) => h("tr", {}, h("td", { colspan: cols, class: "muted" }, text));
-// Who a server is for: shared or personal credentials (no default: the admin chooses), and
-// the workspaces that see it. `value()` throws until both are chosen.
+// Who a server is for: shared or personal credentials, and the workspaces that see it.
+// `value()` throws until both are chosen. Nothing is preselected for an admin, who chooses;
+// someone who runs only their own workspace starts on shared: their key works at once.
 function accessPicker(current) {
   const group = "access-" + Math.random().toString(36).slice(2);
-  const radio = (personal, label, hint) => h("label", { class: "muted", title: hint },
-    h("input", { type: "radio", name: group, value: String(personal), style: "min-height:0", checked: current && current.personal === personal }), " " + label);
   const names = (me && me.manages) || [];
+  const own = !current && !me.approver && names.length === 1;
+  const radio = (personal, label, hint) => h("label", { class: "muted", title: hint },
+    h("input", { type: "radio", name: group, value: String(personal), style: "min-height:0", checked: current ? current.personal === personal : own && !personal }), " " + label);
   const chosen = current ? current.workspaces : [decodeURIComponent(ws())];
   const boxes = names.map((w) => h("label", { class: "muted" }, h("input", { type: "checkbox", value: w, style: "min-height:0", checked: chosen.includes(w) }), " " + w));
   const el = h("div", { style: "display:flex;flex-direction:column;gap:6px" },
