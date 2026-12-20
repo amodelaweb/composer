@@ -289,6 +289,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/servers/{name}/access", put(server_access))
         .route("/admin/api/servers/{name}/offered", put(server_offered))
         .route("/admin/api/servers/{name}/trust", put(server_trust))
+        .route("/admin/api/servers/{name}/fence", put(server_fence))
         .route("/admin/api/catalog", get(catalog))
         .route("/admin/api/catalog/{name}", put(catalog_enable))
         .route("/admin/api/network", get(network))
@@ -491,6 +492,8 @@ fn summary(e: &Entry, who: &str) -> Value {
         "offered": e.offered,
         // Set up by a full manager: it may read global values and the Composer's environment.
         "trusted": e.trusted,
+        // Its data may reach another server's writes only along an allowed flow.
+        "fenced": e.fenced,
         "workspaces": e.workspaces,
         // A sign-in this page can redo (stored in the secret store, not a file).
         "oauth": e.oauth_spec().is_some_and(|o| o.secret.is_some()),
@@ -992,6 +995,27 @@ async fn server_trust(State(a): Adm, Extension(p): Who, Path(name): Path<String>
     plugin.manifest["trusted"] = json!(t.trusted);
     let fresh = a.registry.save(plugin).await.map_err(bad)?;
     tracing::info!("{} {} {name}", p.name, if t.trusted { "trusted" } else { "untrusted" });
+    Ok(Json(with_network(&a, &fresh, &p)))
+}
+
+#[derive(Deserialize)]
+struct Fenced {
+    fenced: bool,
+}
+
+/// Fences a server's data behind flows, or lets it exchange data freely again.
+async fn server_fence(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(f): Json<Fenced>) -> Reply {
+    let e = entry(&a, &name)?;
+    if e.source.in_git() {
+        return Err(fail(StatusCode::CONFLICT, format!("{name} is kept in git: set fenced: in its manifest")));
+    }
+    let bad = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
+    let _held = a.catalog.lock().await;
+    let mut plugin =
+        a.registry.stored(&name).map_err(bad)?.ok_or_else(|| bad(anyhow::anyhow!("{name} is not stored")))?;
+    plugin.manifest["fenced"] = json!(f.fenced);
+    let fresh = a.registry.save(plugin).await.map_err(bad)?;
+    tracing::info!("{} {} {name}", p.name, if f.fenced { "fenced" } else { "unfenced" });
     Ok(Json(with_network(&a, &fresh, &p)))
 }
 
@@ -3294,6 +3318,14 @@ mod tests {
         assert_eq!(stored.manifest["trusted"], false, "kept in the stored manifest");
         // Egress a workspace approver chose untrusts it too; a full manager's leaves it as it is.
         assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-dan/trust", Some(json!({"trusted": true}))).await.0, 200);
+        // Fencing is separate from trust: only a full manager sets it, and it holds data behind flows.
+        let fence = |on: bool| Some(json!({"fenced": on}));
+        assert!(!entry("lv-dan").fenced, "servers exchange data freely until fenced");
+        assert_eq!(as_("dan", Method::PUT, "/servers/lv-dan/fence", fence(true)).await.0, 403);
+        let (status, body) = as_(APPROVER, Method::PUT, "/servers/lv-dan/fence", fence(true)).await;
+        assert!(status == 200 && body["fenced"] == true && entry("lv-dan").fenced, "{body}");
+        assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-dan/fence", fence(false)).await.0, 200);
+        assert!(!entry("lv-dan").fenced);
         let net = || Some(json!({"network": "learn"}));
         assert_eq!(as_(APPROVER, Method::PUT, "/servers/lv-dan/network", net()).await.0, 200);
         assert_eq!(value("lv-dan", None, "LV_GLOBAL").unwrap().as_deref(), Some("g"), "still trusted");

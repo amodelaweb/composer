@@ -129,8 +129,9 @@ async () => {
 ```
 
 `s3.get({ key })` brings an object back into the store. A file passes from one server to
-another's write only along a flow an admin allowed (`court -> s3`), unless both servers are trusted
-(admin-added or kept in git): data moves freely between those, and flows fence the rest. In a CLI plugin,
+another's write only along a flow an admin allowed (`court -> s3`), unless neither server is fenced:
+data moves freely between servers by default, and `fenced: true` in a manifest (or "Fence it" on its
+admin page) holds a server's data behind flows, for one that reads what strangers wrote, such as mail or web pages. In a CLI plugin,
 `output: file` makes a command return the file it writes to `$COMPOSER_OUT`, and a parameter
 `{ type: blob }` named by `stdin:` feeds a stored file to the command:
 

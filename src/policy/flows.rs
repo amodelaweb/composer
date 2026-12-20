@@ -188,26 +188,26 @@ impl Flows {
 
     /// Whether a run that read each `(ns, tool)` of `read` may call `tool` of `ns`, a write.
     /// The error names the first missing flow. Data moves freely between two servers that
-    /// `trusted` names: an admin vetted both, so only untrusted ones are fenced by flows.
+    /// `open` names: only a fenced one (`Manifest::fenced`) needs a flow.
     pub fn check(
         &self,
         workspace: &str,
         read: &[(String, String)],
         ns: &str,
         tool: &str,
-        trusted: impl Fn(&str) -> bool,
+        open: impl Fn(&str) -> bool,
     ) -> Result<(), String> {
         let all = self.all.lock().expect("flows lock");
-        let sink_trusted = trusted(ns);
+        let sink_open = open(ns);
         let mine: Vec<&Flow> = all.iter().filter(|f| f.workspace == workspace && covers(&f.sink, ns, tool)).collect();
         for (src_ns, src_tool) in read.iter().filter(|(src_ns, _)| src_ns != ns) {
-            if sink_trusted && trusted(src_ns) {
+            if sink_open && open(src_ns) {
                 continue;
             }
             if !mine.iter().any(|f| covers(&f.source, src_ns, src_tool)) {
                 let (src, sink) = (crate::registry::js_name(src_tool), crate::registry::js_name(tool));
                 return Err(format!(
-                    "denied: this run read {src_ns}.{src}, and data from {src_ns} may not reach {ns}.{sink} in this workspace; an admin can allow the flow {src_ns} -> {ns} (or {src_ns}.{src} -> {ns}.{sink}) on the admin page, or an admin can mark both servers trusted"
+                    "denied: this run read {src_ns}.{src}, and data from {src_ns} may not reach {ns}.{sink} in this workspace; an admin can allow the flow {src_ns} -> {ns} (or {src_ns}.{src} -> {ns}.{sink}) on the admin page, or an admin can unfence both servers"
                 ));
             }
         }
@@ -269,15 +269,15 @@ mod tests {
     }
 
     #[test]
-    fn trusted_servers_flow_freely_but_only_between_trusted_ones() {
+    fn open_servers_flow_freely_but_only_between_open_ones() {
         let f = Flows::with_store(crate::memory::open("memory").unwrap()).unwrap();
         let gh = read(&[("github", "get_file")]);
         let both = |n: &str| n == "github" || n == "linear";
         assert!(f.check("default", &gh, "linear", "create_issue", both).is_ok());
         let sink_only = |n: &str| n == "linear";
-        assert!(f.check("default", &gh, "linear", "create_issue", sink_only).is_err(), "an untrusted source is fenced");
+        assert!(f.check("default", &gh, "linear", "create_issue", sink_only).is_err(), "a fenced source is fenced");
         let source_only = |n: &str| n == "github";
-        assert!(f.check("default", &gh, "linear", "create_issue", source_only).is_err(), "an untrusted sink is fenced");
+        assert!(f.check("default", &gh, "linear", "create_issue", source_only).is_err(), "a fenced sink is fenced");
     }
 
     #[test]
