@@ -515,7 +515,8 @@ definition a pin approves, so changing it asks for review again.
 
 A server's connection starts on its first call and stays up. A run starts the servers its code
 names (`notes.add(...)`) while its sandbox starts, and a scheduled trigger starts those of its
-script a minute before its time, so a pipeline does not wait for them. A personal server
+script a minute before its time, so a pipeline does not wait for them. A new session starts the servers its person's earlier runs
+used in that workspace (remembered until the Composer restarts). A personal server
 (one process per person) stops after 15 minutes unused (`COMPOSER_IDLE_SECS`); a shared one
 stays up, since it may hold a login or a poll, unless its manifest sets `idle_secs: <seconds>`
 (`0`: never). Each stopped connection starts again on the next call, and keeps its own jail,
