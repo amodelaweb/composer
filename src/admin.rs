@@ -1810,8 +1810,9 @@ async fn set_secret(
         }
     };
     if owner.is_some() {
-        // That person's connection to the server starts over with the new value.
-        for e in readers {
+        // That person's connection to the server starts over with the new value, once it has every value
+        // it needs: started with one still missing, it would run without it until the next restart.
+        for e in readers.into_iter().filter(|e| e.missing_secrets(owner.as_deref()).is_empty()) {
             let (who, var) = (owner.clone(), name.clone());
             tokio::spawn(async move {
                 if let Err(err) = e.discover(who.as_deref()).await {
@@ -2375,6 +2376,46 @@ mod tests {
         assert_eq!(e.missing_secrets(Some("oidc:carol")), ["PNOTES_TOKEN"]);
         assert!(e.missing_secrets(Some("oidc:alice")).is_empty());
         assert!(e.needs_sign_in(None), "nobody in particular is never signed in");
+    }
+
+    /// A personal server that reads two values starts for a person only once both are saved: started
+    /// with one, it would run without the other until the next restart.
+    #[tokio::test]
+    async fn a_personal_server_starts_once_every_value_is_saved() {
+        const MEMBER: &str = "member-token";
+        let secrets = shared_secrets();
+        let auth =
+            Arc::new(Auth::from_config(AuthConfig::default(), Some(MEMBER.into()), Some(APPROVER.into())).unwrap());
+        let registry = stored_registry();
+        let manifest = json!({
+            "name": "pair", "credentials": "personal",
+            "requires": {"env": [{"name": "PAIR_USER", "help": "u"}, {"name": "PAIR_PASS", "help": "p"}]},
+            "upstream": {"env": ["PAIR_USER", "PAIR_PASS"], "cli": [{"name": "show", "argv": ["/bin/echo", "{}"]}]},
+            "risk": {"show": "read"},
+        });
+        let e = registry.save(crate::registry::Stored { manifest, ..Default::default() }).await.unwrap();
+        let base = serve(api(Arc::new(Admin::new(registry, secrets.clone(), auth)))).await;
+        let put = |name: &'static str| {
+            let req = reqwest::Client::new()
+                .put(format!("{base}/admin/api/secrets/{name}?server=pair"))
+                .bearer_auth(MEMBER)
+                .json(&json!({"value": "v"}));
+            async move { req.send().await.unwrap().status().as_u16() }
+        };
+        let me = Some("token:dev");
+
+        assert_eq!(put("PAIR_USER").await, 200);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!e.connected(me).await, "started with PAIR_PASS still missing");
+
+        assert_eq!(put("PAIR_PASS").await, 200);
+        let started = async {
+            while !e.connected(me).await {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), started).await.expect("never started with both");
+        assert!(e.missing_secrets(me).is_empty());
     }
 
     /// A member who may not approve sets their own key for a personal server, and nothing else.
