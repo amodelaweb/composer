@@ -219,6 +219,7 @@ fn self_service(method: &axum::http::Method, path: &str) -> bool {
             | ("PUT", ["metrics"])
             | ("GET", ["signin", _])
             | ("PUT" | "DELETE", ["secrets", _])
+            | ("GET" | "PUT" | "DELETE", ["servers", _, "warm"])
             | ("POST", ["servers", _, "sign-in" | "signin-link"])
     )
 }
@@ -233,6 +234,7 @@ fn workspace_managed(method: &axum::http::Method, path: &str) -> bool {
             | ("GET" | "POST", ["servers"])
             | ("GET" | "DELETE", ["servers", _])
             | ("GET", ["servers", _, "log"])
+            | ("GET" | "PUT" | "DELETE", ["servers", _, "warm"])
             | ("POST", ["servers", _, "review"])
             | ("PUT" | "DELETE", ["servers", _, "tags"])
             | ("PUT", ["servers", _, "network" | "access"])
@@ -256,6 +258,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/servers", get(servers).post(add_server))
         .route("/admin/api/servers/{name}", get(server).delete(remove_server))
         .route("/admin/api/servers/{name}/log", get(server_log))
+        .route("/admin/api/servers/{name}/warm", get(server_warm).put(start_warm).delete(stop_warm))
         .route("/admin/api/servers/{name}/review", post(review))
         .route("/admin/api/servers/{name}/sign-in", post(sign_in_again))
         .route("/admin/api/servers/{name}/signin-link", post(signin_link))
@@ -782,6 +785,37 @@ async fn server(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> R
 async fn server_log(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
     let output = managed(&a, &name, &p)?.output_of(&p.name);
     Ok(Json(json!({"attempts": output.attempts(), "lines": output.lines()})))
+}
+
+/// Whose connection a call by the caller uses: their own on a personal server, else the shared one.
+fn warm_key(e: &Entry, p: &Principal) -> String {
+    if e.personal { p.name.clone() } else { String::new() }
+}
+
+/// Whether the connection the caller's calls use is up, and for how long it has been idle.
+async fn server_warm(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
+    let e = managed(&a, &name, &p)?;
+    let key = warm_key(&e, &p);
+    let up = e.warm_now().await.into_iter().find(|(who, _)| *who == key);
+    Ok(Json(json!({"up": up.is_some(), "idleSecs": up.map(|(_, idle)| idle), "personal": e.personal})))
+}
+
+/// Starts it now, so the next run finds it up.
+async fn start_warm(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
+    let e = managed(&a, &name, &p)?;
+    e.warm(Some(&p.name)).await.map_err(|err| fail(StatusCode::BAD_GATEWAY, err))?;
+    server_warm(State(a), Extension(p), Path(name)).await
+}
+
+/// Stops it (the next call starts it again). The shared connection of a server is every
+/// member's, so only a full manager stops that; a personal one is the caller's own.
+async fn stop_warm(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
+    let e = managed(&a, &name, &p)?;
+    if !e.personal && !a.manages(&p) {
+        return Err(fail(StatusCode::FORBIDDEN, format!("{name} is shared: only a full manager stops it")));
+    }
+    e.cool(Some(&p.name)).await.map_err(|err| fail(StatusCode::BAD_REQUEST, err))?;
+    server_warm(State(a), Extension(p), Path(name)).await
 }
 
 /// `detail` plus where the server's processes went: its policy, the hosts seen, the list that
@@ -2690,6 +2724,14 @@ mod tests {
         assert_eq!(as_(APPROVER, Method::GET, "/servers/lg-def/log", None).await.0, 200);
         assert_eq!(as_(MEMBER, Method::GET, "/servers/lg-boom/log", None).await.0, 403);
 
+        // The connection a run uses: down here, refusing to start says why, and a shared one is
+        // stopped by a full manager only.
+        let (status, warm) = as_("caro-token", Method::GET, "/servers/lg-boom/warm", None).await;
+        assert_eq!((status, warm["up"].clone(), warm["personal"].clone()), (200, json!(false), json!(false)), "{warm}");
+        assert_eq!(as_("caro-token", Method::PUT, "/servers/lg-boom/warm", None).await.0, 502);
+        assert_eq!(as_("caro-token", Method::DELETE, "/servers/lg-boom/warm", None).await.0, 403);
+        assert_eq!(as_(APPROVER, Method::DELETE, "/servers/lg-def/warm", None).await.0, 200);
+
         // Personal: each person's start is theirs; the other approver's log is empty, and the
         // add of a person whose own start fails carries the output.
         let (status, mine) = as_(
@@ -3834,8 +3876,8 @@ mod tests {
             call(Method::POST, format!("{base}/admin/api/flows?workspace=research"), Some(flow)).await;
         assert_eq!(status, StatusCode::OK, "{added}");
         let read = [("github".to_string(), "get_file".to_string())];
-        assert!(admin.registry.flows.check("research", &read, "notes", "add_note").is_ok());
-        assert!(admin.registry.flows.check("default", &read, "notes", "add_note").is_err());
+        assert!(admin.registry.flows.check("research", &read, "notes", "add_note", |_| false).is_ok());
+        assert!(admin.registry.flows.check("default", &read, "notes", "add_note", |_| false).is_err());
         assert_eq!(call(Method::GET, format!("{base}/admin/api/flows"), None).await.1["flows"], json!([]));
         let bad = json!({"source": "git hub", "sink": "notes"});
         assert_eq!(
