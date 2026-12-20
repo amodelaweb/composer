@@ -240,8 +240,8 @@ fn workspace_managed(method: &axum::http::Method, path: &str) -> bool {
             | ("PUT", ["servers", _, "network" | "access"])
             | ("GET", ["secrets" | "tags" | "scripts"])
             | ("PUT" | "DELETE", ["tags", _])
-            | ("GET" | "POST", ["flows"])
-            | ("DELETE", ["flows", _])
+            | ("GET" | "POST", ["flows" | "grants"])
+            | ("DELETE", ["flows" | "grants", _])
             | ("PUT", ["scripts", _, "tags" | "description"])
             | ("GET", ["catalog"])
             | ("PUT", ["catalog", _])
@@ -269,6 +269,8 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/tags/{name}", put(put_tag).delete(delete_tag))
         .route("/admin/api/flows", get(list_flows).post(add_flow))
         .route("/admin/api/flows/{id}", axum::routing::delete(remove_flow))
+        .route("/admin/api/grants", get(list_grants).post(add_grant))
+        .route("/admin/api/grants/{id}", axum::routing::delete(remove_grant))
         .route("/admin/api/servers/{name}/tags", put(server_tags).delete(reset_server_tags))
         .route("/admin/api/scripts", get(list_scripts))
         .route("/admin/api/scripts/{name}/tags", put(script_tags))
@@ -1893,6 +1895,47 @@ async fn delete_tag(State(a): Adm, Extension(p): Who, Path(name): Path<String>, 
         Ok(false) => Err(fail(StatusCode::NOT_FOUND, format!("no tag {name} in {ws}"))),
         Err(e) => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e)),
     }
+}
+
+/// The writes that run without asking in a workspace: given up front here or from an approval.
+async fn list_grants(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.managed(&a, &p)?;
+    Ok(Json(json!({"workspace": ws, "grants": a.registry.grants.list(&ws)})))
+}
+
+#[derive(Deserialize)]
+struct GrantBody {
+    /// A server of the workspace, by name or namespace.
+    server: String,
+    /// One tool of it, or
+    tool: Option<String>,
+    /// every tool of this class: `write-soft` or `write-hard`.
+    risk: Option<String>,
+}
+
+/// Lets a tool, or every tool of one write class, of a server run without asking in the
+/// workspace, until removed. A manifest's `deny` and the hourly cap still hold.
+async fn add_grant(State(a): Adm, Extension(p): Who, Query(q): Query<InWorkspace>, Json(b): Json<GrantBody>) -> Reply {
+    let ws = q.managed(&a, &p)?;
+    let ns = crate::registry::namespace(b.server.trim());
+    let e = a
+        .registry
+        .by_namespace(&ws, &ns)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no server {} in {ws}", b.server.trim())))?;
+    let tool = b.tool.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let (tool, risk) = match (tool, b.risk.as_deref()) {
+        (Some(t), None) => (Some(t), None),
+        (None, Some(r @ ("write-soft" | "write-hard"))) => (None, Some(r)),
+        _ => return Err(fail(StatusCode::BAD_REQUEST, "give a tool, or a risk of write-soft or write-hard")),
+    };
+    let grant = a.registry.grants.give(&ws, &e.namespace, tool, risk, &p.name);
+    Ok(Json(json!(grant)))
+}
+
+async fn remove_grant(State(a): Adm, Extension(p): Who, Path(id): Path<String>, Query(q): Query<InWorkspace>) -> Reply {
+    let ws = q.managed(&a, &p)?;
+    a.registry.grants.revoke(&ws, &id).map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({"removed": id})))
 }
 
 /// Which servers' data may reach which other servers' writes in a workspace.
@@ -3960,6 +4003,27 @@ mod tests {
         let gone = format!("{base}/admin/api/flows/{}?workspace=research", added["id"].as_str().unwrap());
         assert_eq!(call(Method::DELETE, gone.clone(), None).await.0, StatusCode::OK);
         assert_eq!(call(Method::DELETE, gone, None).await.0, StatusCode::NOT_FOUND);
+
+        // Permissions: a tool or a write class allowed up front, remembered, removed.
+        let grants = format!("{base}/admin/api/grants");
+        let one = json!({"server": "notes", "tool": "add_note"});
+        let (status, given) = call(Method::POST, grants.clone(), Some(one)).await;
+        assert_eq!(status, StatusCode::OK, "{given}");
+        assert!(admin.registry.grants.covering("default", "notes", "add_note", "write-soft").is_some());
+        let class = json!({"server": "notes", "risk": "write-hard"});
+        assert_eq!(call(Method::POST, grants.clone(), Some(class)).await.0, StatusCode::OK);
+        assert_eq!(call(Method::GET, grants.clone(), None).await.1["grants"].as_array().unwrap().len(), 2);
+        for bad in [
+            json!({"server": "notes"}),
+            json!({"server": "notes", "risk": "read"}),
+            json!({"server": "nope", "tool": "x"}),
+        ] {
+            assert!(call(Method::POST, grants.clone(), Some(bad)).await.0.is_client_error());
+        }
+        let gone = format!("{grants}/{}", given["id"].as_str().unwrap());
+        assert_eq!(call(Method::DELETE, gone.clone(), None).await.0, StatusCode::OK);
+        assert_eq!(call(Method::DELETE, gone, None).await.0, StatusCode::NOT_FOUND);
+        assert!(admin.registry.grants.covering("default", "notes", "add_note", "write-soft").is_none());
 
         let (status, _) = call(Method::DELETE, format!("{base}/admin/api/servers/notes"), None).await;
         assert_eq!(status, StatusCode::OK);

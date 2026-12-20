@@ -721,7 +721,8 @@ admins:
   `composer approve <id>`, in the chat (`COMPOSER_HOST_APPROVALS=1`), or in the
   `ui.approvals()` view. Approving runs the stored arguments exactly once. In the chat and
   the view you can also *always allow* the tool, or every write-soft tool of that
-  server, in this workspace from then on. `composer grants` lists those and
+  server, in this workspace from then on. The admin page's Permissions view gives the same
+  grants up front, before anything is held, and removes them. `composer grants` lists those and
   `composer revoke <id>` takes one back; a manifest `deny` still wins over any of them.
 
 ## Metrics

@@ -135,6 +135,7 @@
       <a class="nav" href="#/scripts">Scripts<span class="count" id="count-scripts"></span></a>
       <a class="nav" href="#/tags">Tags</a>
       <a class="nav" href="#/flows">Flows</a>
+      <a class="nav" href="#/permissions">Permissions</a>
       <a class="nav" href="#/network" data-approver>Network</a>
       <a class="nav" href="#/secrets">Secrets<span class="count" id="count-secrets"></span></a>
     </div>
@@ -281,6 +282,20 @@
       </section>
     </div>
 
+    <!-- Permissions -->
+    <div class="page" data-view="permissions" hidden>
+      <div class="head"><div><h1>Permissions</h1><p class="lead">Writes that run without asking in this workspace, remembered until removed. Allow a tool or a whole class up front, so nothing waits for a confirmation. A server's own deny rule, an unpinned tool and the hourly cap still apply.</p></div></div>
+      <section class="box scroll"><table><thead><tr><th>Server</th><th>Allowed</th><th>Given by</th><th></th></tr></thead><tbody id="grants"></tbody></table></section>
+      <section class="panel">
+        <h2>Allow writes</h2>
+        <div class="row"><label class="field grow" style="flex:1 1 200px">Server<select id="grant-server"></select></label>
+          <label class="field grow" style="flex:1 1 200px">Tool (empty: the whole class)<input id="grant-tool" placeholder="update_event"></label>
+          <label class="field grow" style="flex:1 1 200px">Class<select id="grant-risk"><option value="write-soft">write-soft (edits, creates)</option><option value="write-hard">write-hard (deletes, sends)</option></select></label></div>
+        <div class="row"><span class="grow"></span><button class="primary" id="grant-save">Allow</button></div>
+        <div class="err" id="grant-err"></div>
+      </section>
+    </div>
+
     <!-- Network -->
     <div class="page" data-view="network" hidden>
       <div class="head"><div><h1>Network</h1><p class="lead">Plugins reach the network only through the Composer, from a jail that hides the store, other homes and /secrets. Without a list a plugin learns: public hosts pass and are recorded; private addresses are refused unless a full manager names the host under lan.</p></div></div>
@@ -397,13 +412,13 @@ let addAccess = null;
 
 // ---- routing --------------------------------------------------------------------------
 const views = { overview: loadOverview, executions: loadExecutions, pipelines: loadPipelines, events: loadEvents, leases: loadLeases, clients: loadClients,
-  servers: loadServers, catalog: loadCatalog, scripts: loadScripts, tags: loadTags, flows: loadFlows, network: loadNetwork, secrets: loadSecrets, mine: loadMine,
+  servers: loadServers, catalog: loadCatalog, scripts: loadScripts, tags: loadTags, flows: loadFlows, permissions: loadPermissions, network: loadNetwork, secrets: loadSecrets, mine: loadMine,
   workspaces: loadWorkspaces, people: loadPeople };
 const orgViews = ["workspaces", "people"];
 // Any member reads metrics; the server decides whose (`scope`) they may see.
 const memberViews = ["mine", "overview", "executions"];
 // What an approver of some workspaces manages there; the server keeps them to those.
-const managerViews = ["servers", "catalog", "scripts", "tags", "flows", "secrets", "pipelines", "events", "leases"];
+const managerViews = ["servers", "catalog", "scripts", "tags", "flows", "permissions", "secrets", "pipelines", "events", "leases"];
 const manager = () => !!(me && me.manages.length);
 function route() {
   const home = manager() ? "servers" : "mine";
@@ -955,6 +970,23 @@ async function deleteTag(name) {
   if (!confirm(`Delete tag ${name}? Its tools stay; only the group goes.`)) return;
   try { await api("DELETE", `/tags/${encodeURIComponent(name)}?workspace=${ws()}`); await loadTags(); } catch (e) { $("tag-err").textContent = e.message; }
 }
+
+// ---- permissions ----------------------------------------------------------------------
+async function loadPermissions() {
+  const [{ grants }] = await Promise.all([api("GET", "/grants?workspace=" + ws()), state.servers.length ? null : loadServersQuiet()]);
+  const names = new Map(state.servers.map((s) => [s.namespace || s.name, s.name]));
+  $("grant-server").replaceChildren(...state.servers.map((s) => h("option", { value: s.name }, s.name)));
+  $("grants").replaceChildren(...(grants.length ? grants.map((g) => h("tr", {}, h("td", {}, names.get(g.namespace) || g.namespace),
+    h("td", {}, g.tool ? g.tool : "every " + g.risk + " tool"), h("td", { class: "muted" }, g.by),
+    h("td", { style: "text-align:right" }, h("button", { class: "danger", onclick: () => busy(null, $("grant-err"), async () => {
+      await api("DELETE", `/grants/${encodeURIComponent(g.id)}?workspace=${ws()}`); await loadPermissions();
+    }) }, "Remove")))) : [empty(4, "Nothing is allowed up front: a write a server asks about waits for approval.")]));
+}
+$("grant-save").onclick = () => busy($("grant-save"), $("grant-err"), async () => {
+  const tool = $("grant-tool").value.trim();
+  await api("POST", "/grants?workspace=" + ws(), tool ? { server: $("grant-server").value, tool } : { server: $("grant-server").value, risk: $("grant-risk").value });
+  $("grant-tool").value = ""; await loadPermissions();
+});
 
 // ---- flows ----------------------------------------------------------------------------
 async function loadFlows() {
