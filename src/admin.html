@@ -617,6 +617,21 @@ function logCard(name) {
   load().catch((e) => { err.textContent = e.message; });
   return h("div", { class: "card" }, h("div", { class: "row", style: "padding:10px 14px" }, h("b", { style: "font-weight:500" }, "Log"), h("span", { class: "grow" }), refresh, copy), body, err);
 }
+// Whether the connection the caller's runs use is up: start it ahead of a pipeline, or stop it.
+function warmCard(name) {
+  const url = `/servers/${encodeURIComponent(name)}/warm`;
+  const state = h("span", { class: "muted" }, "…");
+  const err = h("div", { class: "err" });
+  const start = h("button", {}, "Start now"), stop = h("button", {}, "Stop");
+  const show = (w) => {
+    state.textContent = w.up ? `Up, idle ${w.idleSecs}s${w.personal ? " (yours)" : " (shared)"}` : "Stopped: the next call starts it";
+    start.disabled = w.up; stop.disabled = !w.up;
+  };
+  start.onclick = () => busy(start, err, async () => show(await api("PUT", url)));
+  stop.onclick = () => busy(stop, err, async () => show(await api("DELETE", url)));
+  api("GET", url).then(show).catch((e) => { err.textContent = e.message; });
+  return h("div", { class: "card" }, h("div", { class: "row", style: "padding:10px 14px" }, h("b", { style: "font-weight:500" }, "Connection"), state, h("span", { class: "grow" }), start, stop), err);
+}
 function renderServers() {
   const tools = state.servers.reduce((n, s) => n + (s.tools || 0), 0), up = state.servers.filter((s) => s.connected).length;
   $("sv-lead").textContent = `${up} of ${state.servers.length} connected in ${decodeURIComponent(ws())}, ${tools} tools. Open one to classify its tools, tag them and set where it may reach.`;
@@ -709,7 +724,7 @@ function serverDetail(s) {
     await loadServers();
   });
   if (reset) reset.onclick = () => busy(reset, err, async () => { detail[s.name] = await api("DELETE", `/servers/${encodeURIComponent(s.name)}/tags`); await loadServers(); });
-  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, !s.connected ? "" : s.inGit ? h("span", { class: "muted" }, "Risk and pins are kept in git: set risk: in its manifest, then run composer pin") : pin), err, accessBlock(s), trustBlock(s), offerBlock(s), networkBlock(s), logCard(s.name));
+  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, !s.connected ? "" : s.inGit ? h("span", { class: "muted" }, "Risk and pins are kept in git: set risk: in its manifest, then run composer pin") : pin), err, accessBlock(s), trustBlock(s), offerBlock(s), networkBlock(s), warmCard(s.name), logCard(s.name));
 }
 // Trust lets a shared server read global values and Composer's environment. Given only here, by
 // an approver of default, after seeing what it runs; any change by someone else takes it away.

@@ -184,15 +184,27 @@ impl Flows {
     }
 
     /// Whether a run that read each `(ns, tool)` of `read` may call `tool` of `ns`, a write.
-    /// The error names the first missing flow.
-    pub fn check(&self, workspace: &str, read: &[(String, String)], ns: &str, tool: &str) -> Result<(), String> {
+    /// The error names the first missing flow. Data moves freely between two servers that
+    /// `trusted` names: an admin vetted both, so only untrusted ones are fenced by flows.
+    pub fn check(
+        &self,
+        workspace: &str,
+        read: &[(String, String)],
+        ns: &str,
+        tool: &str,
+        trusted: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
         let all = self.all.lock().expect("flows lock");
+        let sink_trusted = trusted(ns);
         let mine: Vec<&Flow> = all.iter().filter(|f| f.workspace == workspace && covers(&f.sink, ns, tool)).collect();
         for (src_ns, src_tool) in read.iter().filter(|(src_ns, _)| src_ns != ns) {
+            if sink_trusted && trusted(src_ns) {
+                continue;
+            }
             if !mine.iter().any(|f| covers(&f.source, src_ns, src_tool)) {
                 let (src, sink) = (crate::registry::js_name(src_tool), crate::registry::js_name(tool));
                 return Err(format!(
-                    "denied: this run read {src_ns}.{src}, and data from {src_ns} may not reach {ns}.{sink} in this workspace; an admin can allow the flow {src_ns} -> {ns} (or {src_ns}.{src} -> {ns}.{sink}) on the admin page"
+                    "denied: this run read {src_ns}.{src}, and data from {src_ns} may not reach {ns}.{sink} in this workspace; an admin can allow the flow {src_ns} -> {ns} (or {src_ns}.{src} -> {ns}.{sink}) on the admin page, or an admin can mark both servers trusted"
                 ));
             }
         }
@@ -204,6 +216,10 @@ impl Flows {
 mod tests {
     use super::Flows;
 
+    fn none(_: &str) -> bool {
+        false
+    }
+
     fn read(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
     }
@@ -214,22 +230,24 @@ mod tests {
         let f = Flows::with_store(store.clone()).unwrap();
         let gh = read(&[("github", "get_file")]);
         // Same server, or nothing read: no flow needed.
-        assert!(f.check("default", &read(&[("linear", "list")]), "linear", "create_issue").is_ok());
-        assert!(f.check("default", &[], "linear", "create_issue").is_ok());
-        let err = f.check("default", &gh, "linear", "create_issue").unwrap_err();
+        assert!(f.check("default", &read(&[("linear", "list")]), "linear", "create_issue", none).is_ok());
+        assert!(f.check("default", &[], "linear", "create_issue", none).is_ok());
+        let err = f.check("default", &gh, "linear", "create_issue", none).unwrap_err();
         assert!(err.starts_with("denied") && err.contains("github -> linear"), "{err}");
 
         let rule = f.allow("default", "github", "linear.create_issue", "admin").unwrap();
         assert_eq!(f.allow("default", "github", "linear.create_issue", "admin").unwrap().id, rule.id, "no duplicates");
-        assert!(f.check("default", &gh, "linear", "create_issue").is_ok());
-        assert!(f.check("default", &gh, "linear", "delete_issue").is_err(), "only the named sink");
-        assert!(f.check("research", &gh, "linear", "create_issue").is_err(), "only its workspace");
+        assert!(f.check("default", &gh, "linear", "create_issue", none).is_ok());
+        assert!(f.check("default", &gh, "linear", "delete_issue", none).is_err(), "only the named sink");
+        assert!(f.check("research", &gh, "linear", "create_issue", none).is_err(), "only its workspace");
         // Every server read needs its own flow.
-        assert!(f.check("default", &read(&[("github", "x"), ("gmail", "search")]), "linear", "create_issue").is_err());
+        assert!(
+            f.check("default", &read(&[("github", "x"), ("gmail", "search")]), "linear", "create_issue", none).is_err()
+        );
 
         f.allow("default", "gmail.search", "linear", "admin").unwrap();
-        assert!(f.check("default", &read(&[("gmail", "search")]), "linear", "anything").is_ok());
-        assert!(f.check("default", &read(&[("gmail", "get_message")]), "linear", "anything").is_err());
+        assert!(f.check("default", &read(&[("gmail", "search")]), "linear", "anything", none).is_ok());
+        assert!(f.check("default", &read(&[("gmail", "get_message")]), "linear", "anything", none).is_err());
 
         assert!(f.allow("default", "git hub", "linear", "admin").is_err());
         assert!(f.allow("default", "github.", "linear", "admin").is_err());
@@ -238,7 +256,19 @@ mod tests {
         assert_eq!(again.list("default").len(), 2, "flows survive a restart");
         assert!(again.remove("research", &rule.id).is_err(), "another workspace cannot remove it");
         again.remove("default", &rule.id).unwrap();
-        assert!(again.check("default", &gh, "linear", "create_issue").is_err());
+        assert!(again.check("default", &gh, "linear", "create_issue", none).is_err());
+    }
+
+    #[test]
+    fn trusted_servers_flow_freely_but_only_between_trusted_ones() {
+        let f = Flows::with_store(crate::memory::open("memory").unwrap()).unwrap();
+        let gh = read(&[("github", "get_file")]);
+        let both = |n: &str| n == "github" || n == "linear";
+        assert!(f.check("default", &gh, "linear", "create_issue", both).is_ok());
+        let sink_only = |n: &str| n == "linear";
+        assert!(f.check("default", &gh, "linear", "create_issue", sink_only).is_err(), "an untrusted source is fenced");
+        let source_only = |n: &str| n == "github";
+        assert!(f.check("default", &gh, "linear", "create_issue", source_only).is_err(), "an untrusted sink is fenced");
     }
 
     #[test]

@@ -269,6 +269,13 @@ impl Composer {
         }
     }
 
+    /// Starts the servers saved script `name` calls, for `who`, ahead of a scheduled run.
+    pub fn prewarm_script(&self, workspace: &str, name: &str, who: &str) {
+        if let Ok((code, _, _)) = self.script_call(workspace, name, &json!({})) {
+            self.registry.prewarm(workspace, Some(who), &code);
+        }
+    }
+
     /// Runs a snippet, or resumes the paused run named by `state` with the human's answer.
     #[allow(clippy::too_many_arguments)]
     async fn run_code(
@@ -319,6 +326,8 @@ impl Composer {
         let bridge = self.bridge(&workspace, ask, allowed, may_approve, client.clone(), limits, extra);
         let snippet = code.clone();
         let launcher = self.launcher.clone();
+        // The servers the snippet calls start while its sandbox does.
+        self.registry.prewarm(&workspace, client.as_deref(), &code);
         let handle = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge));
         self.drive(
             Run {
@@ -382,6 +391,7 @@ impl Composer {
         let (code, allowed, timeout) = self.script_call(workspace, name, &args)?;
         let limits = self.limits.with_timeout(timeout).map_err(|e| format!("script {name}: {e}"))?;
         let bridge = self.bridge(workspace, None, Some(allowed), false, Some(who.to_string()), limits, extra);
+        self.registry.prewarm(workspace, Some(who), &code);
         let (launcher, snippet, started) = (self.launcher.clone(), code.clone(), Instant::now());
         let out = tokio::task::spawn_blocking(move || sandbox::run(&launcher, &snippet, &bridge))
             .await
@@ -516,9 +526,20 @@ impl Composer {
                     std::thread::sleep(Duration::from_millis(ms));
                     return Ok(Value::Null);
                 }
+                // A call that does not fit the tool's input schema never goes out.
+                if let Some(e) = registry.by_namespace(&ws, ns)
+                    && let Ok(tools) = e.snapshot()
+                    && let Some(t) = tools.iter().find(|t| t.name == tool || crate::registry::js_name(&t.name) == tool)
+                {
+                    crate::registry::contract::check_args(
+                        &format!("{ns}.{}", crate::registry::js_name(&t.name)),
+                        &t.input_schema,
+                        &args,
+                    )?;
+                }
                 // A write to another server than the ones read needs a flow from each of them.
                 if registry.by_namespace(&ws, ns).is_some_and(|e| e.risk_of(tool) != "read") {
-                    registry.flows.check(&ws, &read.lock().expect("read lock"), ns, tool)?;
+                    registry.check_flows(&ws, &read.lock().expect("read lock"), ns, tool)?;
                 }
                 // A dry run: reads run, writes are checked and planned instead of made.
                 if let Some(plan) = &planned
@@ -2493,52 +2514,18 @@ mod wire {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn data_reaches_another_servers_writes_only_along_an_allowed_flow() {
+    async fn data_moves_between_trusted_servers_without_a_flow() {
         let (url, _, registry) = serve_as(&["search", "execute", "approve"]).await;
         // Cannot be asked, so an allowed write comes back pending instead of running.
         let (client, _) = connect_with(url, ProtocolVersion::LATEST, false, false).await;
         let pipe =
             "async () => { const m = await fakeGmail.search({}); return await notes.add_note({ text: m[0].title }); }";
-
-        let out = execute(&client, pipe).await;
-        let err = out["error"].as_str().unwrap_or_default();
-        assert!(err.contains("denied") && err.contains("fakeGmail -> notes"), "{out}");
-
-        // Within one server, or a write before any read: no flow needed.
-        let same = "async () => { await notes.add_note({ text: 'a' }); return await notes.add_note({ text: 'b' }); }";
-        assert_eq!(execute(&client, same).await["result"]["status"], "pending");
-        let before =
-            "async () => { const w = await notes.add_note({ text: 'a' }); await fakeGmail.search({}); return w; }";
-        assert_eq!(execute(&client, before).await["result"]["status"], "pending");
-
-        // A flow allowed in another workspace does not count here.
-        registry.flows.allow("research", "fakeGmail", "notes", "admin").unwrap();
-        assert!(execute(&client, pipe).await["error"].as_str().unwrap_or_default().contains("denied"));
-
-        let flow = registry.flows.allow("default", "fakeGmail.search", "notes.add_note", "admin").unwrap();
+        // Both are kept in git, so trusted: no flow is needed.
+        assert!(registry.flows.list("default").iter().all(|f| f.source != "fakeGmail"));
         let out = execute(&client, pipe).await;
         assert_eq!(out["result"]["status"], "pending", "{out}");
-        let held = out["result"]["proposalId"].as_str().unwrap().to_string();
-        let again = execute(&client, pipe).await["result"]["proposalId"].as_str().unwrap().to_string();
-        assert_eq!(registry.approve("default", &again).await.unwrap(), json!({"added": "Grades due"}));
-
-        // Removing the flow refuses new pipes and the proposals already waiting.
-        registry.flows.remove("default", &flow.id).unwrap();
-        assert!(execute(&client, pipe).await["error"].as_str().unwrap_or_default().contains("denied"));
-        let err = registry.approve("default", &held).await.unwrap_err();
-        assert!(err.contains("fakeGmail -> notes"), "{err}");
-
-        // Memory carries where its data came from into the run that reads it back.
-        let stash = "async () => { const m = await fakeGmail.search({}); await memory.put({ ns: 'pipe', key: 'k', value: m[0].title }); }";
-        assert!(execute(&client, stash).await["error"].is_null());
-        let launder = "async () => notes.add_note({ text: await memory.get({ ns: 'pipe', key: 'k' }) })";
-        let err = execute(&client, launder).await["error"].as_str().unwrap_or_default().to_string();
-        assert!(err.contains("fakeGmail -> notes"), "{err}");
-        let listed = "async () => notes.add_note({ text: (await memory.list({ ns: 'pipe' }))[0].value })";
-        assert!(execute(&client, listed).await["error"].as_str().unwrap_or_default().contains("denied"));
-        // Overwritten by a run that read nothing, the item is clean again.
-        execute(&client, "async () => memory.put({ ns: 'pipe', key: 'k', value: 'mine' })").await;
-        assert_eq!(execute(&client, launder).await["result"]["status"], "pending");
+        let id = out["result"]["proposalId"].as_str().unwrap().to_string();
+        assert_eq!(registry.approve("default", &id).await.unwrap(), json!({"added": "Grades due"}));
     }
 
     #[tokio::test(flavor = "multi_thread")]

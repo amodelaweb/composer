@@ -474,7 +474,7 @@ fn find<'a>(
     let limit = limit.map_or(DEFAULT_LIMIT, |l| (l.max(0) as usize).min(MAX_LIMIT));
     let query = pattern.map(words).unwrap_or_default();
     let custom = custom(ctx);
-    let mut hits: Vec<(Rank, ToolInfo)> = Vec::new();
+    let mut hits: Vec<(Rank, u8, ToolInfo)> = Vec::new();
     for e in entries {
         let Ok(tools) = e.snapshot() else { continue };
         for t in &tools {
@@ -486,13 +486,22 @@ fn find<'a>(
             let rank = if query.is_empty() { Some(Rank(1, 0)) } else { rank(&query, &fields) };
             if let Some(r) = rank {
                 let rule = registry(ctx).rule_for(workspace(ctx), e, &t.name, e.risk_of(&t.name));
-                hits.push((r, info(e, t, rule, tags)));
+                hits.push((r, typed_level(e, t), info(e, t, rule, tags)));
             }
         }
     }
-    // Stable: equal ranks keep upstream order.
-    hits.sort_by_key(|h| std::cmp::Reverse(h.0));
-    hits.into_iter().take(limit).map(|(_, t)| t).collect()
+    // Equal ranks: tools that declare their output first, then ones whose results were learned,
+    // then upstream order (the sort is stable).
+    hits.sort_by_key(|h| std::cmp::Reverse((h.0, h.1)));
+    hits.into_iter().take(limit).map(|(_, _, t)| t).collect()
+}
+
+/// 2: the server declares what comes back; 1: learned from its results; 0: `any` so far.
+fn typed_level(e: &Entry, t: &Tool) -> u8 {
+    if t.output_schema.is_some() {
+        return 2;
+    }
+    u8::from(e.shapes.read().expect("shapes lock").get(t.name.as_ref()).is_some())
 }
 
 /// What a tool is found by: its name weighs most, then its upstream, then its description and

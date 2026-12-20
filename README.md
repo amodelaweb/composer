@@ -129,7 +129,8 @@ async () => {
 ```
 
 `s3.get({ key })` brings an object back into the store. A file passes from one server to
-another's write only along a flow an admin allowed (`court -> s3`). In a CLI plugin,
+another's write only along a flow an admin allowed (`court -> s3`), unless both servers are trusted
+(admin-added or kept in git): data moves freely between those, and flows fence the rest. In a CLI plugin,
 `output: file` makes a command return the file it writes to `$COMPOSER_OUT`, and a parameter
 `{ type: blob }` named by `stdin:` feeds a stored file to the command:
 
@@ -414,6 +415,7 @@ it with `--security-opt seccomp=unconfined` so bubblewrap can sandbox), or
 | Variable | Default | |
 |---|---|---|
 | `COMPOSER_ADDR` | `127.0.0.1:8787` | bind address |
+| `COMPOSER_IDLE_SECS` | `900` | a personal server's connection stops after this long unused (`0`: never); a manifest's `idle_secs:` sets it for one server, and shared servers stay up unless they set it |
 | `COMPOSER_PLUGINS` | `plugins` | your plugins, scripts and `auth.yaml` kept in git; read-only for the Composer |
 | `COMPOSER_STORE` | `sqlite:composer.db` | everything the app writes: servers added in the admin page, saved scripts and triggers, memory, approvals, secrets, events and the run log (`files:<dir>` and `memory` also work) |
 | `COMPOSER_SECRET_KEY` | none | 64 hex characters (`openssl rand -hex 32`); encrypts saved keys and sign-ins (required with `login`) |
@@ -508,6 +510,21 @@ contract:
 Composer logs what a schema leaves out when it connects (a required field it does not declare,
 a page size with no maximum, tools with no output schema). A `contract` is part of the
 definition a pin approves, so changing it asks for review again.
+
+### Warm connections
+
+A server's connection starts on its first call and stays up. A run starts the servers its code
+names (`notes.add(...)`) while its sandbox starts, and a scheduled trigger starts those of its
+script a minute before its time, so a pipeline does not wait for them. A personal server
+(one process per person) stops after 15 minutes unused (`COMPOSER_IDLE_SECS`); a shared one
+stays up, since it may hold a login or a poll, unless its manifest sets `idle_secs: <seconds>`
+(`0`: never). Each stopped connection starts again on the next call, and keeps its own jail,
+secrets and network list. The server's **Connection** card shows whether yours is up and starts
+or stops it; a shared connection is stopped by a full manager only.
+
+Tool inputs are checked against the tool's input schema before the call goes out (a missing
+required field or a wrong type comes back naming the field), and `search` lists tools that
+declare their output ahead of ones whose results are only learned.
 
 ### When a server is down
 

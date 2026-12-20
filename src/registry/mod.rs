@@ -154,6 +154,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
         tags: m.tags,
         tool_tags: m.tool_tags,
         contract: m.contract,
+        spec_idle: m.idle_secs,
         retag: RwLock::new(None),
         shapes: RwLock::default(),
         workspaces: m.workspaces,
@@ -297,6 +298,11 @@ pub struct Manifest {
     /// Part of the definition a pin approves, so a change asks for review again.
     #[serde(default)]
     pub contract: BTreeMap<String, Value>,
+    /// Stop its connection after this many seconds without a call (it starts again on the next
+    /// one). Absent: a personal server stops after the Composer's default, a shared one never.
+    /// 0: never.
+    #[serde(default)]
+    pub idle_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
@@ -446,6 +452,8 @@ struct Conn {
     /// Shared with the calls in flight, which keep it alive past a reconnect.
     session: Arc<dyn driver::Session>,
     expires: Option<Instant>,
+    /// When a call last asked for it, for the idle stop.
+    used: Instant,
 }
 
 /// Tags for a server and its tools, set in the admin page.
@@ -505,6 +513,8 @@ pub struct Entry {
     pub tools: RwLock<Result<Vec<Tool>, String>>,
     /// Version the upstream reports (MCP serverInfo, OpenAPI info.version); scripts pin against it.
     pub version: RwLock<Option<String>>,
+    /// `idle_secs` of the manifest.
+    spec_idle: Option<u64>,
     /// Live connections by whose credentials they use: `""` for shared, else the person's name.
     conns: std::sync::Mutex<HashMap<String, ConnSlot>>,
     /// Who answers this upstream's questions while its calls run.
@@ -522,6 +532,14 @@ pub struct Entry {
 type ConnSlot = Arc<tokio::sync::Mutex<Option<Conn>>>;
 
 /// The key of a connection or a refused grant: `""` for shared credentials.
+/// Whether `code` calls into `namespace` (`namespace.something`, not as part of a longer name).
+fn calls(code: &str, namespace: &str) -> bool {
+    let needle = format!("{namespace}.");
+    code.match_indices(&needle).any(|(i, _)| {
+        code[..i].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
+    })
+}
+
 fn key_of(owner: Option<&str>) -> String {
     owner.unwrap_or_default().to_string()
 }
@@ -715,7 +733,66 @@ impl Entry {
             }
             *conn = Some(self.connect(owner).await?);
         }
-        Ok(conn.as_ref().expect("connected above").session.clone())
+        let live = conn.as_mut().expect("connected above");
+        live.used = Instant::now();
+        Ok(live.session.clone())
+    }
+
+    /// Starts the connection for `who` ahead of the call that needs it. A no-op when it is up.
+    pub async fn warm(&self, who: Option<&str>) -> Result<(), String> {
+        let owner = self.owner(who)?;
+        self.session(owner).await.map(|_| ()).map_err(|e| format!("{}: {e:#}", self.name))
+    }
+
+    /// Stops the connection for `who` (a call in flight finishes first). Whether one was up.
+    pub async fn cool(&self, who: Option<&str>) -> Result<bool, String> {
+        let owner = self.owner(who)?;
+        let slot = self.slot(owner);
+        let old = slot.lock().await.take();
+        Ok(old.map(|c| c.session.close()).is_some())
+    }
+
+    /// Who has a connection up, as `("", idle seconds)` for the shared one and `(person, idle
+    /// seconds)` for a personal one. A connection busy connecting or calling counts as idle 0.
+    pub async fn warm_now(&self) -> Vec<(String, u64)> {
+        let slots: Vec<(String, ConnSlot)> =
+            self.conns.lock().expect("conns lock").iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut up = Vec::new();
+        for (who, slot) in slots {
+            match slot.try_lock() {
+                Ok(c) => {
+                    if let Some(c) = c.as_ref() {
+                        up.push((who, c.used.elapsed().as_secs()));
+                    }
+                }
+                Err(_) => up.push((who, 0)),
+            }
+        }
+        up
+    }
+
+    /// How long a connection may sit unused before it stops: the manifest's `idle_secs`, else
+    /// `default` for a personal server (one process per person), else never: a shared server
+    /// may hold a login or a poll that a restart would lose.
+    fn idle_limit(&self, default: Duration) -> Option<Duration> {
+        self.spec_idle.map(Duration::from_secs).or(self.personal.then_some(default)).filter(|d| !d.is_zero())
+    }
+
+    /// Stops the connections idle past their limit. A call in flight holds a clone of its
+    /// session, so a busy connection is never stopped. How many stopped.
+    pub async fn stop_idle(&self, default: Duration) -> usize {
+        let Some(limit) = self.idle_limit(default) else { return 0 };
+        let slots: Vec<ConnSlot> = self.conns.lock().expect("conns lock").values().cloned().collect();
+        let mut stopped = 0;
+        for slot in slots {
+            let Ok(mut c) = slot.try_lock() else { continue };
+            let idle = c.as_ref().is_some_and(|c| c.used.elapsed() > limit && Arc::strong_count(&c.session) == 1);
+            if idle && let Some(old) = c.take() {
+                old.session.close();
+                stopped += 1;
+            }
+        }
+        stopped
     }
 
     /// The connection slot for `owner`'s credentials; each is locked on its own, so one
@@ -817,6 +894,7 @@ impl Entry {
             tags: Vec::new(),
             tool_tags: BTreeMap::new(),
             contract: BTreeMap::new(),
+            spec_idle: None,
             retag: RwLock::new(None),
             shapes: RwLock::default(),
             spec,
@@ -979,7 +1057,7 @@ impl Entry {
         }
         *self.tools.write().expect("tools lock") = Ok(tools);
         *self.version.write().expect("version lock") = connected.version;
-        Ok(Conn { session: Arc::from(connected.session), expires })
+        Ok(Conn { session: Arc::from(connected.session), expires, used: Instant::now() })
     }
 
     /// The plugin's home on this host (absolute: children start in it), or each person's own on
@@ -1350,6 +1428,37 @@ impl Registry {
         self.entries().into_iter().find(|e| e.namespace == ns && e.granted(workspace))
     }
 
+    /// Starts, in the background, the servers `code` calls (`namespace.tool(`) that `workspace`
+    /// has, for `who`, while the run is still being set up: its first call finds them up. A
+    /// server that fails to start is left for the call that needs it to report.
+    pub fn prewarm(&self, workspace: &str, who: Option<&str>, code: &str) {
+        for e in self.entries_in(workspace).into_iter().filter(|e| calls(code, &e.namespace)) {
+            let who = who.map(str::to_string);
+            tokio::spawn(async move {
+                if let Err(e) = e.warm(who.as_deref()).await {
+                    tracing::debug!("warming: {e}");
+                }
+            });
+        }
+    }
+
+    /// Stops every connection idle past its limit (see `Entry::stop_idle`).
+    pub async fn stop_idle(&self, default: Duration) {
+        for e in self.entries() {
+            let n = e.stop_idle(default).await;
+            if n > 0 {
+                tracing::info!("upstream {}: stopped {n} idle connection(s)", e.name);
+            }
+        }
+    }
+
+    /// Whether data read from `read` may reach the write `ns.tool`: along an allowed flow, or
+    /// freely between servers an admin vetted.
+    pub fn check_flows(&self, workspace: &str, read: &[(String, String)], ns: &str, tool: &str) -> Result<(), String> {
+        let trusted = |n: &str| self.by_namespace(workspace, n).is_some_and(|e| e.trusted);
+        self.flows.check(workspace, read, ns, tool, trusted)
+    }
+
     /// The gate for agent calls: runs, becomes a proposal (returned as `{status: "pending"}`), or is refused.
     #[cfg(test)]
     pub async fn call(
@@ -1463,7 +1572,7 @@ impl Registry {
         let p = self.approvals.start(workspace, id)?;
         let outcome = async {
             // So does a flow removed since: the run had read these servers.
-            self.flows.check(workspace, &p.sources, &p.namespace, &p.tool)?;
+            self.check_flows(workspace, &p.sources, &p.namespace, &p.tool)?;
             // A grant withdrawn since the proposal was made withdraws the write too.
             let entry = self
                 .by_namespace(workspace, &p.namespace)
@@ -1665,7 +1774,7 @@ mod tests {
 
     use super::{AskFn, PLUGINS, Registry, Stored, js_name, namespace, tool_hash, write_pins};
     use crate::runtime::Answer;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     #[tokio::test]
     async fn calls_to_one_upstream_overlap_unless_another_human_would_answer() {
@@ -1701,6 +1810,56 @@ mod tests {
         let (a, b): (Arc<AskFn>, Arc<AskFn>) =
             (Arc::new(|_| Answer::unavailable()), Arc::new(|_| Answer::unavailable()));
         assert!(timed(vec![Some(a), Some(b)]).await >= 800);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_connection_warms_ahead_and_stops_when_idle_or_told() {
+        let dir = std::env::temp_dir().join(format!("composer-warm-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("brief")).unwrap();
+        std::fs::write(
+            dir.join("brief/manifest.yaml"),
+            "name: brief\nidle_secs: 1\nupstream:\n  cli:\n    - name: ping\n      argv: [/bin/sh, -c, 'echo {}']\nrisk: { ping: read }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("keep")).unwrap();
+        std::fs::write(
+            dir.join("keep/manifest.yaml"),
+            "name: keep\nupstream:\n  cli:\n    - name: ping\n      argv: [/bin/sh, -c, 'echo {}']\nrisk: { ping: read }\n",
+        )
+        .unwrap();
+        for entry in Registry::read(&dir, "homes".into()).unwrap().entries() {
+            write_pins(&entry, &entry.discover(None).await.unwrap()).unwrap();
+        }
+        let registry = Registry::read(&dir, "homes".into()).unwrap();
+        let (brief, keep) =
+            (registry.by_namespace("default", "brief").unwrap(), registry.by_namespace("default", "keep").unwrap());
+        let ago = Duration::from_secs(900);
+
+        // A snippet that calls a server starts it ahead; one that only names it does not.
+        registry.prewarm("default", None, "async () => { await brief.ping({}); return keepsake.x; }");
+        for _ in 0..50 {
+            if !brief.warm_now().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(brief.warm_now().await.len(), 1);
+        assert!(keep.warm_now().await.is_empty());
+        assert!(super::calls("a(); brief.ping()", "brief") && !super::calls("mybrief.ping()", "brief"));
+        assert!(!super::calls("x.brief.ping()", "brief") && !super::calls("brief_2.ping()", "brief"));
+
+        // Idle past its own `idle_secs` it stops; a shared server with none stays up.
+        keep.warm(None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        registry.stop_idle(ago).await;
+        assert!(brief.warm_now().await.is_empty());
+        assert_eq!(keep.warm_now().await.len(), 1, "no limit, no stop");
+        assert!(keep.cool(None).await.unwrap(), "told to stop");
+        assert!(!keep.cool(None).await.unwrap(), "already stopped");
+        // It starts again on the next call.
+        registry.call("default", "brief", "ping", serde_json::json!({}), None).await.unwrap();
+        assert_eq!(brief.warm_now().await.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

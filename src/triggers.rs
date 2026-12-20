@@ -174,6 +174,8 @@ impl When {
 
 /// A run that starts this late (the server was down at its time) is skipped, not run late.
 const MAX_LATE: Duration = Duration::from_secs(15 * 60);
+/// How long before a scheduled run its servers are started.
+const WARM_LEAD: Duration = Duration::from_secs(60);
 /// What scheduled runs emit, for the agent that set them up.
 pub const TASK_DONE: &str = "task.done";
 
@@ -604,7 +606,13 @@ impl Triggers {
             let Ok(Some(at)) = when.next() else { return };
             let wait = at.duration_since(jiff::Timestamp::now());
             if wait.is_positive() {
-                tokio::time::sleep(Duration::try_from(wait).unwrap_or(Duration::ZERO)).await;
+                let wait = Duration::try_from(wait).unwrap_or(Duration::ZERO);
+                // The servers the script calls start a little before its time, so the run does
+                // not wait for them (a missed lead just means they start with the run).
+                let lead = wait.min(WARM_LEAD);
+                tokio::time::sleep(wait - lead).await;
+                self.composer.prewarm_script(&t.workspace, &t.run, &format!("trigger:{name}"));
+                tokio::time::sleep(lead).await;
             }
             let late = jiff::Timestamp::now().duration_since(at);
             if Duration::try_from(late).unwrap_or(Duration::ZERO) > MAX_LATE {

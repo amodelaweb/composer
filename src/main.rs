@@ -355,6 +355,20 @@ async fn serve(plugins: &std::path::Path) -> anyhow::Result<()> {
         }
     });
 
+    // A connection nobody has used for a while stops; the next call starts it again.
+    let idle = std::time::Duration::from_secs(
+        std::env::var("COMPOSER_IDLE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(15 * 60),
+    );
+    let sweeping = registry.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+        every.tick().await;
+        loop {
+            every.tick().await;
+            sweeping.stop_idle(idle).await;
+        }
+    });
+
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("composer listening on http://{addr}/mcp");
     axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
