@@ -106,7 +106,7 @@ is the same data as a proposal would hold.
 
 Composer remembers which upstream tools a run read. A write to a **different** server needs a
 flow an admin allowed in this workspace for each server read. Calls within one server need none,
-and neither do calls between two trusted servers (admin-added or kept in git).
+and neither do calls between two servers that are not fenced (the default; an admin fences one that reads mail or web pages).
 
 ```
 denied: this run read notes.listNotes, and data from notes may not reach other.add in this workspace;

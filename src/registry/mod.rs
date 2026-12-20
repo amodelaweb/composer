@@ -150,6 +150,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
         personal,
         offered: m.offered,
         trusted: m.trusted || matches!(source, Source::Git(_)),
+        fenced: m.fenced,
         lan,
         tags: m.tags,
         tool_tags: m.tool_tags,
@@ -277,6 +278,11 @@ pub struct Manifest {
     /// managers added servers before workspace approvers could).
     #[serde(default = "trusted_by_default")]
     pub trusted: bool,
+    /// Its data may reach another server's writes only along a flow an admin allowed (and
+    /// another server's data its own writes): for a server that reads what strangers wrote, such
+    /// as mail or web pages. Absent: false, servers exchange data freely.
+    #[serde(default)]
+    pub fenced: bool,
     /// The private-network hosts it may reach, like `network:` entries (a name, `*.` and an
     /// optional port): without an entry here no server reaches a private address, whatever its
     /// `network:` says. Only a full manager sets it. Absent (a manifest from before this
@@ -483,6 +489,8 @@ pub struct Entry {
     pub offered: bool,
     /// May read global values and the Composer's environment (see `Manifest::trusted`).
     pub trusted: bool,
+    /// Flows fence its data (see `Manifest::fenced`).
+    pub fenced: bool,
     /// The private hosts it may reach (see `Manifest::lan`).
     pub lan: Vec<String>,
     /// How a human signs in through an adapter, if the service has no API login.
@@ -880,6 +888,7 @@ impl Entry {
             workspaces: vec![crate::auth::DEFAULT_WORKSPACE.into()],
             offered: false,
             trusted: true,
+            fenced: false,
             lan: vec![],
             signin: None,
             namespace: namespace(name),
@@ -1483,8 +1492,8 @@ impl Registry {
     /// Whether data read from `read` may reach the write `ns.tool`: along an allowed flow, or
     /// freely between servers an admin vetted.
     pub fn check_flows(&self, workspace: &str, read: &[(String, String)], ns: &str, tool: &str) -> Result<(), String> {
-        let trusted = |n: &str| self.by_namespace(workspace, n).is_some_and(|e| e.trusted);
-        self.flows.check(workspace, read, ns, tool, trusted)
+        let open = |n: &str| self.by_namespace(workspace, n).is_some_and(|e| !e.fenced);
+        self.flows.check(workspace, read, ns, tool, open)
     }
 
     /// The gate for agent calls: runs, becomes a proposal (returned as `{status: "pending"}`), or is refused.
@@ -1839,6 +1848,23 @@ mod tests {
             (Arc::new(|_| Answer::unavailable()), Arc::new(|_| Answer::unavailable()));
         assert!(timed(vec![Some(a), Some(b)]).await >= 800);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_fenced_server_needs_a_flow() {
+        let entry = |name: &str, fenced: bool| {
+            let mut e = super::Entry::fixture(name, Default::default(), Default::default(), Ok(vec![]));
+            e.fenced = fenced;
+            e
+        };
+        let read = vec![("mail".to_string(), "search".to_string())];
+        let check = |fenced: &[&str]| {
+            let all = ["mail", "store"].iter().map(|n| entry(n, fenced.contains(n))).collect();
+            Registry::from_entries(all).check_flows("default", &read, "store", "put")
+        };
+        assert!(check(&[]).is_ok(), "nothing fenced: data flows freely");
+        assert!(check(&["mail"]).unwrap_err().contains("mail -> store"), "a fenced source");
+        assert!(check(&["store"]).is_err(), "a fenced sink");
     }
 
     #[tokio::test]
