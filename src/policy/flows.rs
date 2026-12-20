@@ -113,11 +113,14 @@ pub struct Flow {
     pub at: u64,
 }
 
-/// `pattern` names `ns` or one of its tools, by upstream or JavaScript name.
+/// `pattern` names `ns` or one of its tools, by upstream or JavaScript name. The server may be
+/// written as its name (`rustfs-caro`) or its namespace (`rustfsCaro`).
 fn covers(pattern: &str, ns: &str, tool: &str) -> bool {
     match pattern.split_once('.') {
-        None => pattern == ns,
-        Some((p_ns, p_tool)) => p_ns == ns && (p_tool == tool || p_tool == crate::registry::js_name(tool)),
+        None => crate::registry::namespace(pattern) == ns,
+        Some((p_ns, p_tool)) => {
+            crate::registry::namespace(p_ns) == ns && (p_tool == tool || p_tool == crate::registry::js_name(tool))
+        }
     }
 }
 
@@ -234,6 +237,12 @@ mod tests {
         assert!(f.check("default", &[], "linear", "create_issue", none).is_ok());
         let err = f.check("default", &gh, "linear", "create_issue", none).unwrap_err();
         assert!(err.starts_with("denied") && err.contains("github -> linear"), "{err}");
+        // A flow written with server names matches their namespaces.
+        let named = Flows::default();
+        named.allow("default", "rama-judicial", "rustfs-caro", "ana").unwrap();
+        let judicial = read(&[("ramaJudicial", "publicaciones")]);
+        assert!(named.check("default", &judicial, "rustfsCaro", "presigned_url", none).is_ok());
+        assert!(named.check("default", &judicial, "other", "presigned_url", none).is_err());
 
         let rule = f.allow("default", "github", "linear.create_issue", "admin").unwrap();
         assert_eq!(f.allow("default", "github", "linear.create_issue", "admin").unwrap().id, rule.id, "no duplicates");
