@@ -394,8 +394,10 @@ them: it cannot carry data past the flows that guard writes.
 
 Upload and download URLs are capabilities (a random token; uploads work once for 15 minutes,
 downloads until they expire), so they need no bearer token. Bytes sit under `COMPOSER_FILES`
-(default `files`; mount it on a volume). `COMPOSER_FILE_MAX_MB` (50) caps one file and
-`COMPOSER_FILES_QUOTA_MB` (1024) all of one owner's. `fetch` reaches public addresses only and
+(default `files`; mount it on a volume). `COMPOSER_FILE_MAX_MB` (50) caps a file kept whole;
+`COMPOSER_LARGE_FILE_MAX_MB` (5120) caps a streamed one (upload URL, `fetch`, a tool's outbox), which is
+deleted `COMPOSER_LARGE_FILE_TTL_HOURS` (10) after it arrives, whatever its scope, and is never
+read into memory (`putTo` streams it). `COMPOSER_FILES_QUOTA_MB` (1024) caps all of one owner's. `fetch` reaches public addresses only and
 follows no redirects. `putTo` exists only when `COMPOSER_FILES_PUT_HOSTS` lists where files may
 go (`*.s3.amazonaws.com,bucket.example.com`); a script cannot send a file anywhere else.
 

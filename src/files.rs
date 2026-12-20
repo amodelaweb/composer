@@ -41,7 +41,12 @@ const TICKET_MINUTES: u64 = 15;
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Largest file taken whole (in memory, or read as text); bigger ones may only stream.
     pub max_bytes: u64,
+    /// Largest streamed file (upload URL, fetch, a tool's outbox). Past `max_bytes` it is a
+    /// transfer, not storage: it is deleted `large_ttl_minutes` after it arrives.
+    pub large_bytes: u64,
+    pub large_ttl_minutes: u64,
     /// Per owner, over all their live files.
     pub quota_bytes: u64,
     /// Hosts `files.putTo` may send to: `bucket.s3.amazonaws.com` or `*.s3.amazonaws.com`.
@@ -53,8 +58,16 @@ impl Config {
         let mb = |var: &str, default: u64| {
             std::env::var(var).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(default) * 1024 * 1024
         };
+        let max_bytes = mb("COMPOSER_FILE_MAX_MB", 50);
         Self {
-            max_bytes: mb("COMPOSER_FILE_MAX_MB", 50),
+            max_bytes,
+            large_bytes: mb("COMPOSER_LARGE_FILE_MAX_MB", 5 * 1024).max(max_bytes),
+            large_ttl_minutes: std::env::var("COMPOSER_LARGE_FILE_TTL_HOURS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|h| *h > 0)
+                .unwrap_or(10)
+                * 60,
             quota_bytes: mb("COMPOSER_FILES_QUOTA_MB", 1024),
             put_hosts: std::env::var("COMPOSER_FILES_PUT_HOSTS")
                 .unwrap_or_default()
@@ -312,6 +325,10 @@ impl Files {
                 used >> 20
             ));
         }
+        if size > self.config.max_bytes {
+            let last = meta.created_ms + self.config.large_ttl_minutes * 60_000;
+            meta.expires_ms = Some(meta.expires_ms.map_or(last, |e| e.min(last)));
+        }
         (meta.size, meta.sha256) = (size, sha256);
         std::fs::write(self.meta_path(&meta.id), serde_json::to_vec(&meta).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -341,9 +358,12 @@ impl Files {
             return Err("refused a returned file outside the outbox".into());
         }
         let size = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
-        if size > self.config.max_bytes {
+        if size > self.config.large_bytes {
             let _ = std::fs::remove_file(&file);
-            return Err(format!("the returned file is over {} MB (COMPOSER_FILE_MAX_MB)", self.config.max_bytes >> 20));
+            return Err(format!(
+                "the returned file is over {} MB (COMPOSER_LARGE_FILE_MAX_MB)",
+                self.config.large_bytes >> 20
+            ));
         }
         let text = |k: &str| out.get(k).and_then(Value::as_str).map(str::to_string);
         let name =
@@ -462,6 +482,9 @@ impl Files {
             }
             "text" => {
                 let meta = self.meta(who, id()?)?;
+                if meta.size > self.config.max_bytes {
+                    return Err(format!("files.text: {} is too big to read as text; use downloadUrl", meta.name));
+                }
                 let max = args["maxChars"].as_u64().unwrap_or(20_000).clamp(1, 1_000_000) as usize;
                 let path = self.bin(&meta.id);
                 let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
@@ -545,8 +568,8 @@ impl Files {
             while let Some(chunk) = body.next().await {
                 let chunk = chunk.map_err(|e| format!("the transfer broke: {e}"))?;
                 size += chunk.len() as u64;
-                if size > self.config.max_bytes {
-                    return Err(format!("a file may be {} MB at most", self.config.max_bytes >> 20));
+                if size > self.config.large_bytes {
+                    return Err(format!("a file may be {} MB at most", self.config.large_bytes >> 20));
                 }
                 hash.update(&chunk);
                 file.write_all(&chunk).await.map_err(|e| e.to_string())?;
@@ -584,8 +607,12 @@ impl Files {
             "POST" => reqwest::Method::POST,
             m => return Err(format!("files.putTo: method must be PUT or POST, not {m}")),
         };
-        let bytes = tokio::fs::read(self.bin(&meta.id)).await.map_err(|e| e.to_string())?;
-        let mut req = client.request(method, url).header(header::CONTENT_TYPE, &meta.mime).body(bytes);
+        let file = tokio::fs::File::open(self.bin(&meta.id)).await.map_err(|e| e.to_string())?;
+        let mut req = client
+            .request(method, url)
+            .header(header::CONTENT_TYPE, &meta.mime)
+            .header(header::CONTENT_LENGTH, meta.size)
+            .body(reqwest::Body::wrap_stream(read_stream(file)));
         for (k, v) in args["headers"].as_object().into_iter().flatten() {
             req = req.header(k, v.as_str().unwrap_or_default());
         }
@@ -629,6 +656,20 @@ pub fn router(files: Arc<Files>) -> axum::Router {
         .route("/files/{token}", axum::routing::put(upload).get(download))
         .layer(DefaultBodyLimit::disable())
         .with_state(files)
+}
+
+/// A file as a stream of 64 KiB chunks, so a big one never sits in memory.
+fn read_stream(file: tokio::fs::File) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> {
+    futures::stream::unfold(file, |mut file| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) | Err(_) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(Bytes::from(buf)), file))
+            }
+        }
+    })
 }
 
 fn refuse(code: StatusCode, why: &str) -> Response {
@@ -680,16 +721,7 @@ async fn download(State(f): State<Arc<Files>>, Path(token): Path<String>) -> Res
     let Ok(file) = tokio::fs::File::open(f.bin(&id)).await else {
         return refuse(StatusCode::NOT_FOUND, "the file is gone");
     };
-    let stream = futures::stream::unfold(file, |mut file| async move {
-        let mut buf = vec![0u8; 64 * 1024];
-        match file.read(&mut buf).await {
-            Ok(0) | Err(_) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok::<_, std::io::Error>(Bytes::from(buf)), file))
-            }
-        }
-    });
+    let stream = read_stream(file);
     let name = meta.name.replace('"', "");
     Response::builder()
         .header(header::CONTENT_TYPE, meta.mime)
@@ -715,8 +747,13 @@ mod tests {
     }
 
     fn files(dir: &std::path::Path, base: &str) -> Arc<Files> {
-        let config =
-            Config { max_bytes: 1024 * 1024, quota_bytes: 4 * 1024 * 1024, put_hosts: vec!["*.s3.example.com".into()] };
+        let config = Config {
+            max_bytes: 1024 * 1024,
+            large_bytes: 2 * 1024 * 1024,
+            large_ttl_minutes: 600,
+            quota_bytes: 8 * 1024 * 1024,
+            put_hosts: vec!["*.s3.example.com".into()],
+        };
         Files::new(dir, base, config)
     }
 
@@ -839,14 +876,22 @@ mod tests {
         let got = http.get(down["url"].as_str().unwrap()).send().await.unwrap();
         assert_eq!(got.headers()["content-disposition"], "attachment; filename=\"report.pdf\"");
         assert_eq!(got.bytes().await.unwrap().to_vec(), body);
-        let big = http
-            .put(f.call(&me, "uploadUrl", &json!({"name": "big"})).await.unwrap()["url"].as_str().unwrap())
-            .body(vec![0u8; 1024 * 1024 + 1])
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(big.status(), 413);
-        assert_eq!(f.list(&me).len(), 1, "the refused upload left nothing");
+        let put = |n: usize| {
+            let (f, me, http) = (f.clone(), me.clone(), http.clone());
+            async move {
+                let up = f.call(&me, "uploadUrl", &json!({"name": "big", "scope": "workspace"})).await.unwrap();
+                http.put(up["url"].as_str().unwrap()).body(vec![0u8; n]).send().await.unwrap()
+            }
+        };
+        let large = put(1024 * 1024 + 1).await;
+        assert_eq!(large.status(), 200, "past the usual cap a stream is still taken");
+        let large: serde_json::Value = large.json().await.unwrap();
+        let (made, gone) = (large["createdAt"].as_u64().unwrap(), large["expiresAt"].as_u64().unwrap());
+        assert_eq!(gone - made, 600 * 60_000, "a large file always expires, even in a workspace scope");
+        assert_eq!(put(2 * 1024 * 1024 + 1).await.status(), 413);
+        assert_eq!(f.list(&me).len(), 2, "the refused upload left nothing");
+        let err = f.call(&me, "text", &json!({"id": large["id"]})).await.unwrap_err();
+        assert!(err.contains("too big"), "{err}");
     }
 
     #[tokio::test]
