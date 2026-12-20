@@ -1140,6 +1140,9 @@ pub struct Registry {
     store: Option<Arc<dyn crate::memory::MemoryStore>>,
     /// Where upstreams with `files`, a `login` or a jail get their homes (`COMPOSER_HOMES`).
     homes: PathBuf,
+    /// The servers each person's runs called in each workspace, by `(workspace, person)`: what
+    /// a new session of theirs starts ahead (`prewarm_recent`). In memory only.
+    recent: std::sync::Mutex<HashMap<(String, String), BTreeSet<String>>>,
 }
 
 impl Default for Registry {
@@ -1160,6 +1163,7 @@ impl Registry {
             files: None,
             store: None,
             homes: PathBuf::from("homes"),
+            recent: Default::default(),
         }
     }
 
@@ -1433,12 +1437,36 @@ impl Registry {
     /// server that fails to start is left for the call that needs it to report.
     pub fn prewarm(&self, workspace: &str, who: Option<&str>, code: &str) {
         for e in self.entries_in(workspace).into_iter().filter(|e| calls(code, &e.namespace)) {
+            if let Some(w) = who {
+                self.recent
+                    .lock()
+                    .expect("recent lock")
+                    .entry((workspace.into(), w.into()))
+                    .or_default()
+                    .insert(e.namespace.clone());
+            }
             let who = who.map(str::to_string);
             tokio::spawn(async move {
                 if let Err(e) = e.warm(who.as_deref()).await {
                     tracing::debug!("warming: {e}");
                 }
             });
+        }
+    }
+
+    /// Starts the servers `who`'s earlier runs in `workspace` called, as their session opens:
+    /// the first run finds them up. Nothing for a person with no runs yet.
+    pub fn prewarm_recent(&self, workspace: &str, who: &str) {
+        let used = self.recent.lock().expect("recent lock").get(&(workspace.to_string(), who.to_string())).cloned();
+        for ns in used.into_iter().flatten() {
+            if let Some(e) = self.by_namespace(workspace, &ns) {
+                let who = who.to_string();
+                tokio::spawn(async move {
+                    if let Err(e) = e.warm(Some(&who)).await {
+                        tracing::debug!("warming: {e}");
+                    }
+                });
+            }
         }
     }
 
@@ -1857,6 +1885,20 @@ mod tests {
         assert_eq!(keep.warm_now().await.len(), 1, "no limit, no stop");
         assert!(keep.cool(None).await.unwrap(), "told to stop");
         assert!(!keep.cool(None).await.unwrap(), "already stopped");
+        // A new session of the same person starts what their runs used before.
+        registry.prewarm("default", Some("ana"), "async () => brief.ping({})");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        registry.stop_idle(ago).await;
+        assert!(brief.warm_now().await.is_empty());
+        registry.prewarm_recent("default", "ana");
+        registry.prewarm_recent("default", "someone-else");
+        for _ in 0..50 {
+            if !brief.warm_now().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(brief.warm_now().await.len(), 1);
         // It starts again on the next call.
         registry.call("default", "brief", "ping", serde_json::json!({}), None).await.unwrap();
         assert_eq!(brief.warm_now().await.len(), 1);

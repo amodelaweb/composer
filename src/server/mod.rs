@@ -1531,6 +1531,10 @@ impl ServerHandler for Composer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let can = |scope: &str| principal(&ctx).is_some_and(|p| p.can(scope));
+        // A session opens with this request: the servers the person used before start now.
+        if let Some(p) = principal(&ctx).filter(|p| p.can("execute")) {
+            self.registry.prewarm_recent(&workspace(&ctx), &p.name);
+        }
         let views = supports_views(&ctx);
         let mut tools = Self::tool_router().list_all();
         // Each caller sees only what it may use.
