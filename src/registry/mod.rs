@@ -921,9 +921,22 @@ impl Entry {
     /// Connects with `owner`'s credentials (None: the shared ones), stores the connection and
     /// returns the tool definitions it reports.
     pub async fn discover(&self, owner: Option<&str>) -> anyhow::Result<Vec<Tool>> {
-        let c = self.connect(owner).await?;
-        *self.slot(owner).lock().await = Some(c);
+        // Held while connecting, as `session` does: two starts for one owner never overlap (they would
+        // share its home, and a slower, older one could replace the newer), and the last to ask wins.
+        let slot = self.slot(owner);
+        let mut conn = slot.lock().await;
+        if let Some(old) = conn.take() {
+            old.session.close();
+        }
+        *conn = Some(self.connect(owner).await?);
+        drop(conn);
         self.snapshot().map_err(anyhow::Error::msg)
+    }
+
+    /// Whether `owner`'s connection is up right now (none is started by asking).
+    #[cfg(test)]
+    pub async fn connected(&self, owner: Option<&str>) -> bool {
+        self.slot(owner).lock().await.is_some()
     }
 
     /// `discover` for listing tools: the shared credentials, or on a personal server those of
