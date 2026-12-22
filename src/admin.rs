@@ -273,6 +273,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/grants/{id}", axum::routing::delete(remove_grant))
         .route("/admin/api/servers/{name}/tags", put(server_tags).delete(reset_server_tags))
         .route("/admin/api/servers/{name}/note", put(server_note))
+        .route("/admin/api/servers/{name}/limits", put(server_limits))
         .route("/admin/api/scripts", get(list_scripts))
         .route("/admin/api/scripts/{name}/tags", put(script_tags))
         .route("/admin/api/scripts/{name}/description", put(script_description))
@@ -510,6 +511,7 @@ fn summary(e: &Entry, who: &str) -> Value {
         "tags": e.server_tags(),
         "toolTags": e.tool_tag_map(),
         "note": e.note(),
+        "limits": *e.limits.read().expect("limits lock"),
         // Tags set here, which replace the manifest's.
         "retagged": e.retag.read().expect("retag lock").is_some(),
     })
@@ -1997,6 +1999,23 @@ struct ServerNote {
 async fn server_note(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(n): Json<ServerNote>) -> Reply {
     managed(&a, &name, &p)?;
     a.registry.renote(&name, &n.note).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(with_network(&a, &*entry(&a, &name)?, &p)))
+}
+
+#[derive(Deserialize)]
+struct ServerLimits {
+    limits: BTreeMap<String, usize>,
+}
+
+/// Sets how many times an hour each listed tool runs without asking.
+async fn server_limits(
+    State(a): Adm,
+    Extension(p): Who,
+    Path(name): Path<String>,
+    Json(l): Json<ServerLimits>,
+) -> Reply {
+    managed(&a, &name, &p)?;
+    a.registry.set_limits(&name, l.limits).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(with_network(&a, &*entry(&a, &name)?, &p)))
 }
 
@@ -3972,6 +3991,21 @@ mod tests {
         let (_, server) =
             call(Method::PUT, format!("{base}/admin/api/servers/notes/note"), Some(json!({"note": " "}))).await;
         assert_eq!(server["note"], "");
+
+        // Hourly limits: kept beside the manifest, 1 to 200.
+        let limits = json!({"limits": {"deleteNote": 200}});
+        let (status, server) = call(Method::PUT, format!("{base}/admin/api/servers/notes/limits"), Some(limits)).await;
+        assert_eq!((status, server["limits"].clone()), (StatusCode::OK, json!({"deleteNote": 200})), "{server}");
+        let e = admin.registry.entries().into_iter().find(|e| e.name == "notes").unwrap();
+        let e = admin.registry.refresh(&e).await.unwrap();
+        let rule = admin.registry.rule_for("default", &e, "deleteNote", "write-hard");
+        assert!(matches!(rule, Some(crate::policy::Rule::Full { max_per_hour: Some(200), .. })));
+        let over = json!({"limits": {"deleteNote": 201}});
+        let (status, _) = call(Method::PUT, format!("{base}/admin/api/servers/notes/limits"), Some(over)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (_, server) =
+            call(Method::PUT, format!("{base}/admin/api/servers/notes/limits"), Some(json!({"limits": {}}))).await;
+        assert_eq!(server["limits"], json!({}));
 
         // Tags: the server's own, kept with its manifest, and custom ones per workspace.
         let (status, server) =

@@ -13,7 +13,7 @@ Every tool has a class. Read it with `{ tools(match: "note") { name risk } }`.
 |---|---|---|
 | `read` | Changes nothing | Runs |
 | `write-soft` | Undoable, inside the user's own account | Runs, capped at 100 an hour per tool |
-| `write-hard` | Hard to undo, or visible to other people | Runs, capped at 20 an hour per tool |
+| `write-hard` | Hard to undo, or visible to other people | Runs, capped at 100 an hour per tool |
 | `unclassified` | Nobody has classified it | **Denied** |
 
 A server's manifest can ask first (per tool, or per class), allow only for certain argument

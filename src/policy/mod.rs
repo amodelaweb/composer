@@ -15,8 +15,6 @@ pub const RISK_CLASSES: [&str; 3] = ["read", "write-soft", "write-hard"];
 
 /// Automatic writes allowed per tool per hour unless a rule sets its own cap.
 pub const DEFAULT_MAX_PER_HOUR: usize = 100;
-/// The same for write-hard tools (deletes, sends): they run on their own too, fewer per hour.
-pub const DEFAULT_MAX_HARD_PER_HOUR: usize = 20;
 
 /// Pin state of a tool definition against `pins.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +75,15 @@ impl Rule {
             _ => None,
         }
     }
+    /// This rule with `n` as its hourly cap; its mode and conditions stay.
+    pub fn capped(rule: Option<Rule>, n: usize) -> Rule {
+        let (mode, auto_when) = match rule {
+            None => (Mode::Auto, BTreeMap::new()),
+            Some(Rule::Mode(m)) => (m, BTreeMap::new()),
+            Some(Rule::Full { mode, auto_when, .. }) => (mode, auto_when),
+        };
+        Rule::Full { mode, auto_when, max_per_hour: Some(n) }
+    }
     fn max_per_hour(&self) -> Option<usize> {
         match self {
             Rule::Full { max_per_hour: Some(n), .. } => Some(*n),
@@ -121,8 +128,7 @@ pub fn decide(
         ));
     }
     let mode = rule.map_or(Mode::Auto, Rule::mode);
-    let default_cap = if risk == "write-hard" { DEFAULT_MAX_HARD_PER_HOUR } else { DEFAULT_MAX_PER_HOUR };
-    let cap = rule.and_then(Rule::max_per_hour).unwrap_or(default_cap);
+    let cap = rule.and_then(Rule::max_per_hour).unwrap_or(DEFAULT_MAX_PER_HOUR);
     let under_cap = risk == "read" || recent_auto < cap;
     match mode {
         Mode::Deny => Decision::Deny(format!("denied: {name} is disabled for {plugin}")),
@@ -198,9 +204,9 @@ mod tests {
         assert!(
             matches!(d("write-soft", Pin::Ok, None, json!({}), 100), Decision::Approve(m) if m.contains("limit of 100"))
         );
-        assert_eq!(d("write-hard", Pin::Ok, None, json!({}), 19), Decision::Allow);
+        assert_eq!(d("write-hard", Pin::Ok, None, json!({}), 99), Decision::Allow);
         assert!(
-            matches!(d("write-hard", Pin::Ok, None, json!({}), 20), Decision::Approve(m) if m.contains("limit of 20"))
+            matches!(d("write-hard", Pin::Ok, None, json!({}), 100), Decision::Approve(m) if m.contains("limit of 100"))
         );
         // A rule can still ask.
         assert!(matches!(d("write-soft", Pin::Ok, Some(&rule("approve")), json!({}), 0), Decision::Approve(_)));
