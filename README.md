@@ -721,8 +721,8 @@ admins:
 - **Pins.** A tool runs only if its definition matches `pins.json`; a changed definition
   is denied until it is pinned again (`composer pin` or the admin page).
 - **Risk and autonomy.** Every tool has a class (`read`, `write-soft`, `write-hard`).
-  Every pinned, classified tool runs on its own; writes are capped per hour (100, or 20
-  for write-hard) and ask once they pass it. A manifest can ask instead, per tool
+  Every pinned, classified tool runs on its own; writes are capped at 100 an hour per
+  tool and ask once they pass it; a tool's card in the admin page can set 1 to 200. A manifest can ask instead, per tool
   (`approve`, or `auto_when` an argument is on an allowlist) or per class
   (`defaults: { write-hard: approve }`), and `deny` never runs.
 - **Approvals.** A held write returns `{status: "pending", proposalId}`. Approve it with

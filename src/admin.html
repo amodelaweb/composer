@@ -712,7 +712,7 @@ function serverDetail(s) {
     h("span", { class: "grow" }), signIn, h("button", { class: "danger", onclick: () => removeServer(s.name) }, "Remove"));
   let table = h("p", { class: "muted", style: "padding:12px;white-space:pre-wrap" }, s.connected ? "No tools." : s.error || "Not connected.");
   if (s.connected && (s.toolList || []).length) {
-    table = h("table", { class: "sub" }, h("thead", {}, h("tr", {}, h("th", {}, "Tool"), h("th", {}, "Risk"), h("th", {}, "Pin"), h("th", {}, "Own tags"), h("th", {}, "Found by"))),
+    table = h("table", { class: "sub" }, h("thead", {}, h("tr", {}, h("th", {}, "Tool"), h("th", {}, "Risk"), h("th", {}, "Pin"), h("th", {}, "Own tags"), h("th", {}, "Found by"), h("th", {}, "Writes per hour"))),
       h("tbody", {}, s.toolList.map((t) => {
         const sel = h("select", { "data-tool": t.name, "aria-label": "Risk of " + t.name, disabled: s.inGit }, ["read", "write-soft", "write-hard"].map((c) => h("option", { value: c }, c)));
         sel.value = t.risk === "unclassified" ? t.suggested : t.risk;
@@ -721,7 +721,8 @@ function serverDetail(s) {
           h("td", {}, sel, t.risk === "unclassified" ? h("div", { class: "muted" }, "suggested") : ""),
           h("td", { style: `color:${t.pin === "ok" ? "var(--pino)" : "var(--ciruela)"}` }, t.pin),
           h("td", {}, h("input", { "data-tool-tags": t.name, value: ((s.toolTags || {})[t.name] || []).join(", "), placeholder: "add tags", "aria-label": "Own tags of " + t.name, style: "width:100%;min-width:140px" })),
-          h("td", {}, chips(t.tags, "gray")));
+          h("td", {}, chips(t.tags, "gray")),
+          h("td", {}, t.risk === "read" ? "" : h("input", { "data-limit": t.name, type: "number", min: 1, max: 200, value: (s.limits || {})[t.name] || "", placeholder: "100", "aria-label": "Writes per hour of " + t.name, style: "width:72px" })));
       })));
   }
   const card = h("div", { class: "card" }, table);
@@ -738,13 +739,19 @@ function serverDetail(s) {
     detail[s.name] = await api("PUT", `/servers/${encodeURIComponent(s.name)}/tags`, { tags: words(tagsIn.value), tool_tags });
     await loadServers();
   });
+  const saveLimits = (s.toolList || []).length && h("button", {}, "Save limits");
+  if (saveLimits) saveLimits.onclick = () => busy(saveLimits, err, async () => {
+    const limits = {}; for (const i of card.querySelectorAll("input[data-limit]")) if (i.value) limits[i.dataset.limit] = Number(i.value);
+    detail[s.name] = await api("PUT", `/servers/${encodeURIComponent(s.name)}/limits`, { limits });
+    await loadServers();
+  });
   pin.onclick = () => busy(pin, err, async () => {
     const risk = {}; for (const sel of card.querySelectorAll("select[data-tool]")) risk[sel.dataset.tool] = sel.value;
     detail[s.name] = await api("POST", `/servers/${encodeURIComponent(s.name)}/review`, { risk });
     await loadServers();
   });
   if (reset) reset.onclick = () => busy(reset, err, async () => { detail[s.name] = await api("DELETE", `/servers/${encodeURIComponent(s.name)}/tags`); await loadServers(); });
-  return h("div", { class: "detail" }, head, noteRow, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, !s.connected ? "" : s.inGit ? h("span", { class: "muted" }, "Risk and pins are kept in git: set risk: in its manifest, then run composer pin") : pin), err, accessBlock(s), trustBlock(s), fenceBlock(s), offerBlock(s), networkBlock(s), warmCard(s.name), logCard(s.name));
+  return h("div", { class: "detail" }, head, noteRow, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, saveLimits || "", save, !s.connected ? "" : s.inGit ? h("span", { class: "muted" }, "Risk and pins are kept in git: set risk: in its manifest, then run composer pin") : pin), err, accessBlock(s), trustBlock(s), fenceBlock(s), offerBlock(s), networkBlock(s), warmCard(s.name), logCard(s.name));
 }
 // Trust lets a shared server read global values and Composer's environment. Given only here, by
 // an approver of default, after seeing what it runs; any change by someone else takes it away.

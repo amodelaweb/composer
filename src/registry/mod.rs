@@ -160,6 +160,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
         retag: RwLock::new(None),
         manifest_note: m.note,
         renote: RwLock::new(None),
+        limits: RwLock::default(),
         shapes: RwLock::default(),
         workspaces: m.workspaces,
         signin: m.signin,
@@ -489,6 +490,10 @@ impl Retag {
 const RETAGS: &str = "_retags";
 /// Where admin-page notes are kept, by server name.
 const NOTES: &str = "_notes";
+/// Where admin-page hourly limits are kept, by server name: `{ tool: calls }`.
+const LIMITS: &str = "_limits";
+/// The most automatic calls an hour the admin page can give a tool.
+const LIMIT_MAX: usize = 200;
 /// A note rides along with every search hit of its server, so it stays short.
 const NOTE_MAX: usize = 500;
 
@@ -534,6 +539,9 @@ pub struct Entry {
     pub manifest_note: String,
     /// The note set in the admin page, which replaces the manifest's.
     pub renote: RwLock<Option<String>>,
+    /// Automatic calls per hour set in the admin page, by upstream tool name; they replace the
+    /// manifest's `max_per_hour`.
+    pub limits: RwLock<BTreeMap<String, usize>>,
     /// What its tools without an output schema returned so far, by tool (`crate::shapes`).
     pub shapes: RwLock<BTreeMap<String, Value>>,
     spec: UpstreamSpec,
@@ -936,6 +944,7 @@ impl Entry {
             retag: RwLock::new(None),
             manifest_note: String::new(),
             renote: RwLock::new(None),
+            limits: RwLock::default(),
             shapes: RwLock::default(),
             spec,
             tools: RwLock::new(tools),
@@ -1241,6 +1250,7 @@ impl Registry {
         for e in &entries {
             *e.retag.write().expect("retag lock") = retag_in(store.as_ref(), &e.name);
             *e.renote.write().expect("note lock") = note_in(store.as_ref(), &e.name);
+            *e.limits.write().expect("limits lock") = limits_in(store.as_ref(), &e.name);
             *e.shapes.write().expect("shapes lock") = shapes_in(store.as_ref(), &e.name);
         }
         self.entries = RwLock::new(entries);
@@ -1299,6 +1309,25 @@ impl Registry {
         Ok(())
     }
 
+    /// Sets the admin page's hourly limits for server `name`, replacing the ones it had.
+    pub fn set_limits(&self, name: &str, limits: BTreeMap<String, usize>) -> anyhow::Result<()> {
+        let entry = self.entries().into_iter().find(|e| e.name == name).with_context(|| format!("no server {name}"))?;
+        let store = self.store()?;
+        if let Some((tool, n)) = limits.iter().find(|(_, n)| !(1..=LIMIT_MAX).contains(*n)) {
+            bail!("{tool}: a limit is 1 to {LIMIT_MAX} calls an hour, not {n}");
+        }
+        let item = crate::memory::Item {
+            ns: LIMITS.into(),
+            key: name.to_string(),
+            value: serde_json::to_value(&limits)?,
+            by: "admin".into(),
+            updated_at: crate::memory::now_ms(),
+        };
+        store.put(&item).map_err(anyhow::Error::msg)?;
+        *entry.limits.write().expect("limits lock") = limits;
+        Ok(())
+    }
+
     pub fn store(&self) -> anyhow::Result<&Arc<dyn crate::memory::MemoryStore>> {
         self.store.as_ref().context("this registry keeps no plugins of its own")
     }
@@ -1348,6 +1377,7 @@ impl Registry {
         self.store()?.delete(PLUGINS, name).map_err(anyhow::Error::msg)?;
         // A later server of this name may reach something else.
         self.store()?.delete(NOTES, name).map_err(anyhow::Error::msg)?;
+        self.store()?.delete(LIMITS, name).map_err(anyhow::Error::msg)?;
         self.remove_plugin(name);
         Ok(())
     }
@@ -1365,6 +1395,14 @@ impl Registry {
     /// specific first: the manifest's `deny` always wins; then a grant for the tool or its class;
     /// then the manifest's rule for the tool, then its `defaults` for the class.
     pub fn rule_for(&self, workspace: &str, entry: &Entry, tool: &str, risk: &str) -> Option<Rule> {
+        let rule = self.base_rule(workspace, entry, tool, risk);
+        match entry.limits.read().expect("limits lock").get(tool) {
+            Some(n) => Some(Rule::capped(rule, *n)),
+            None => rule,
+        }
+    }
+
+    fn base_rule(&self, workspace: &str, entry: &Entry, tool: &str, risk: &str) -> Option<Rule> {
         let manifest = entry.autonomy.get(tool);
         if manifest.is_some_and(|r| r.mode() == policy::Mode::Deny) {
             return manifest.cloned();
@@ -1392,6 +1430,7 @@ impl Registry {
         if let Some(store) = &self.store {
             *entry.retag.write().expect("retag lock") = retag_in(store.as_ref(), &entry.name);
             *entry.renote.write().expect("note lock") = note_in(store.as_ref(), &entry.name);
+            *entry.limits.write().expect("limits lock") = limits_in(store.as_ref(), &entry.name);
             *entry.shapes.write().expect("shapes lock") = shapes_in(store.as_ref(), &entry.name);
         }
         let entry = Arc::new(entry);
@@ -1784,6 +1823,10 @@ fn shapes_in(store: &dyn crate::memory::MemoryStore, name: &str) -> BTreeMap<Str
 
 fn note_in(store: &dyn crate::memory::MemoryStore, name: &str) -> Option<String> {
     store.get(NOTES, name).ok().flatten().and_then(|i| i.value.as_str().map(str::to_string))
+}
+
+fn limits_in(store: &dyn crate::memory::MemoryStore, name: &str) -> BTreeMap<String, usize> {
+    store.get(LIMITS, name).ok().flatten().and_then(|i| serde_json::from_value(i.value).ok()).unwrap_or_default()
 }
 
 fn retag_in(store: &dyn crate::memory::MemoryStore, name: &str) -> Option<Retag> {
