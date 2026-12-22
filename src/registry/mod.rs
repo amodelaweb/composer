@@ -103,6 +103,7 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
         anyhow::bail!("plugin {}: workspace {bad:?} is not a valid name", m.name);
     }
     crate::tags::check(&m.tags).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
+    check_note(&m.note).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
     contract::check(&m.contract).map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
     if let Some(n) = &m.upstream.network {
         n.check().map_err(|e| anyhow::anyhow!("plugin {}: {e}", m.name))?;
@@ -157,6 +158,8 @@ fn entry_from(m: Manifest, pins: BTreeMap<String, String>, source: Source, homes
         contract: m.contract,
         spec_idle: m.idle_secs,
         retag: RwLock::new(None),
+        manifest_note: m.note,
+        renote: RwLock::new(None),
         shapes: RwLock::default(),
         workspaces: m.workspaces,
         signin: m.signin,
@@ -296,6 +299,10 @@ pub struct Manifest {
     /// Groups the whole server belongs to, for discovery: `[finance, shared-expenses]`.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// What an agent must know before calling this server that its tools do not say, such as
+    /// which bucket or account these credentials reach. `search` shows it with the server.
+    #[serde(default)]
+    pub note: String,
     /// More tags for single tools, by upstream name: `{ expense_create: [money-out] }`.
     #[serde(default)]
     pub tool_tags: BTreeMap<String, Vec<String>>,
@@ -480,6 +487,17 @@ impl Retag {
 
 /// Where admin-page tags are kept, by server name.
 const RETAGS: &str = "_retags";
+/// Where admin-page notes are kept, by server name.
+const NOTES: &str = "_notes";
+/// A note rides along with every search hit of its server, so it stays short.
+const NOTE_MAX: usize = 500;
+
+fn check_note(note: &str) -> Result<(), String> {
+    match note.chars().count() {
+        n if n > NOTE_MAX => Err(format!("a note is at most {NOTE_MAX} characters, not {n}")),
+        _ => Ok(()),
+    }
+}
 
 pub struct Entry {
     pub name: String,
@@ -512,6 +530,10 @@ pub struct Entry {
     pub contract: BTreeMap<String, Value>,
     /// Tags set in the admin page, which replace the manifest's; git servers too.
     pub retag: RwLock<Option<Retag>>,
+    /// The manifest's `note`.
+    pub manifest_note: String,
+    /// The note set in the admin page, which replaces the manifest's.
+    pub renote: RwLock<Option<String>>,
     /// What its tools without an output schema returned so far, by tool (`crate::shapes`).
     pub shapes: RwLock<BTreeMap<String, Value>>,
     spec: UpstreamSpec,
@@ -567,6 +589,13 @@ impl Entry {
     /// Tags per tool: the admin page's, else the manifest's.
     pub fn tool_tag_map(&self) -> BTreeMap<String, Vec<String>> {
         self.retag.read().expect("retag lock").as_ref().map_or_else(|| self.tool_tags.clone(), |r| r.tool_tags.clone())
+    }
+
+    /// What an agent should know before calling it: the admin page's note, else the
+    /// manifest's; empty when neither says anything.
+    pub fn note(&self) -> String {
+        let set = self.renote.read().expect("note lock").clone();
+        set.unwrap_or_else(|| self.manifest_note.clone()).trim().to_string()
     }
 
     pub fn granted(&self, workspace: &str) -> bool {
@@ -905,6 +934,8 @@ impl Entry {
             contract: BTreeMap::new(),
             spec_idle: None,
             retag: RwLock::new(None),
+            manifest_note: String::new(),
+            renote: RwLock::new(None),
             shapes: RwLock::default(),
             spec,
             tools: RwLock::new(tools),
@@ -1209,6 +1240,7 @@ impl Registry {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         for e in &entries {
             *e.retag.write().expect("retag lock") = retag_in(store.as_ref(), &e.name);
+            *e.renote.write().expect("note lock") = note_in(store.as_ref(), &e.name);
             *e.shapes.write().expect("shapes lock") = shapes_in(store.as_ref(), &e.name);
         }
         self.entries = RwLock::new(entries);
@@ -1239,6 +1271,31 @@ impl Registry {
             }
         }
         *entry.retag.write().expect("retag lock") = retag;
+        Ok(())
+    }
+
+    /// Sets the admin page's note for server `name`; a blank one goes back to the manifest's.
+    pub fn renote(&self, name: &str, note: &str) -> anyhow::Result<()> {
+        let entry = self.entries().into_iter().find(|e| e.name == name).with_context(|| format!("no server {name}"))?;
+        let store = self.store()?;
+        check_note(note).map_err(anyhow::Error::msg)?;
+        let note = Some(note.trim().to_string()).filter(|n| !n.is_empty());
+        match &note {
+            Some(n) => {
+                let item = crate::memory::Item {
+                    ns: NOTES.into(),
+                    key: name.to_string(),
+                    value: n.clone().into(),
+                    by: "admin".into(),
+                    updated_at: crate::memory::now_ms(),
+                };
+                store.put(&item).map_err(anyhow::Error::msg)?;
+            }
+            None => {
+                store.delete(NOTES, name).map_err(anyhow::Error::msg)?;
+            }
+        }
+        *entry.renote.write().expect("note lock") = note;
         Ok(())
     }
 
@@ -1289,6 +1346,8 @@ impl Registry {
             bail!("{name} is kept in git; remove it there");
         }
         self.store()?.delete(PLUGINS, name).map_err(anyhow::Error::msg)?;
+        // A later server of this name may reach something else.
+        self.store()?.delete(NOTES, name).map_err(anyhow::Error::msg)?;
         self.remove_plugin(name);
         Ok(())
     }
@@ -1332,6 +1391,7 @@ impl Registry {
     async fn put_entry(&self, entry: Entry) -> Arc<Entry> {
         if let Some(store) = &self.store {
             *entry.retag.write().expect("retag lock") = retag_in(store.as_ref(), &entry.name);
+            *entry.renote.write().expect("note lock") = note_in(store.as_ref(), &entry.name);
             *entry.shapes.write().expect("shapes lock") = shapes_in(store.as_ref(), &entry.name);
         }
         let entry = Arc::new(entry);
@@ -1720,6 +1780,10 @@ fn shapes_in(store: &dyn crate::memory::MemoryStore, name: &str) -> BTreeMap<Str
     let prefix = format!("{name}/");
     let items = store.list(crate::shapes::NS, &prefix, usize::MAX).unwrap_or_default();
     items.into_iter().filter_map(|i| Some((i.key.strip_prefix(&prefix)?.to_string(), i.value))).collect()
+}
+
+fn note_in(store: &dyn crate::memory::MemoryStore, name: &str) -> Option<String> {
+    store.get(NOTES, name).ok().flatten().and_then(|i| i.value.as_str().map(str::to_string))
 }
 
 fn retag_in(store: &dyn crate::memory::MemoryStore, name: &str) -> Option<Retag> {

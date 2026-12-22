@@ -347,6 +347,12 @@ For a long task with many writes, `await autonomy.request({ purpose, scope, minu
 once; pass the returned `leaseId` as `lease` to later `execute` calls and the writes it covers
 run without asking. A server's `deny`, and unpinned or unclassified tools, still refuse.
 
+**Server notes.** Two servers can offer the same tools and reach different things, such as
+two RustFS keys. A note (the server's card in the admin page, or `note:` in its manifest; at
+most 500 characters) says what the tools cannot, for example `note: Your bucket is caro; you
+cannot create buckets`. `search` shows it above the server's TypeScript and in
+`{ upstreams { name note } }`. It informs agents; the server's key still decides what works.
+
 **Tags.** An agent narrows down step by step instead of loading every tool:
 `{ tags { name count description } }`, then `{ tools(tag: "shared-expenses") { name summary } }`
 or `find(query, tag:)`, then the TypeScript of the few it needs. The `search` description

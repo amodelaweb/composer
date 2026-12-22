@@ -272,6 +272,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/grants", get(list_grants).post(add_grant))
         .route("/admin/api/grants/{id}", axum::routing::delete(remove_grant))
         .route("/admin/api/servers/{name}/tags", put(server_tags).delete(reset_server_tags))
+        .route("/admin/api/servers/{name}/note", put(server_note))
         .route("/admin/api/scripts", get(list_scripts))
         .route("/admin/api/scripts/{name}/tags", put(script_tags))
         .route("/admin/api/scripts/{name}/description", put(script_description))
@@ -508,6 +509,7 @@ fn summary(e: &Entry, who: &str) -> Value {
         "inGit": e.source.in_git(),
         "tags": e.server_tags(),
         "toolTags": e.tool_tag_map(),
+        "note": e.note(),
         // Tags set here, which replace the manifest's.
         "retagged": e.retag.read().expect("retag lock").is_some(),
     })
@@ -1983,6 +1985,18 @@ async fn server_tags(State(a): Adm, Extension(p): Who, Path(name): Path<String>,
 async fn reset_server_tags(State(a): Adm, Extension(p): Who, Path(name): Path<String>) -> Reply {
     managed(&a, &name, &p)?;
     a.registry.retag(&name, None).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(with_network(&a, &*entry(&a, &name)?, &p)))
+}
+
+#[derive(Deserialize)]
+struct ServerNote {
+    note: String,
+}
+
+/// Sets what agents are told about a server; blank goes back to the manifest's note.
+async fn server_note(State(a): Adm, Extension(p): Who, Path(name): Path<String>, Json(n): Json<ServerNote>) -> Reply {
+    managed(&a, &name, &p)?;
+    a.registry.renote(&name, &n.note).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(with_network(&a, &*entry(&a, &name)?, &p)))
 }
 
@@ -3940,6 +3954,24 @@ mod tests {
         let (status, _) =
             call(Method::PUT, format!("{base}/admin/api/scripts/nope/tags"), Some(json!({"tags": []}))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A note: every way `search` shows the server carries it, and a blank one clears it.
+        let note = json!({"note": " Your bucket is caro.\nNo new buckets. "});
+        let (status, server) = call(Method::PUT, format!("{base}/admin/api/servers/notes/note"), Some(note)).await;
+        assert_eq!((status, server["note"].clone()), (StatusCode::OK, json!("Your bucket is caro.\nNo new buckets.")));
+        let found = crate::dts::declarations(&admin.registry, "default", &[], Some("notes"));
+        assert!(
+            found.starts_with("// Server note: Your bucket is caro. No new buckets.\ndeclare namespace"),
+            "{found}"
+        );
+        let e = admin.registry.entries().into_iter().find(|e| e.name == "notes").unwrap();
+        assert_eq!(admin.registry.refresh(&e).await.unwrap().note(), "Your bucket is caro.\nNo new buckets.");
+        let long = json!({"note": "x".repeat(501)});
+        let (status, _) = call(Method::PUT, format!("{base}/admin/api/servers/notes/note"), Some(long)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (_, server) =
+            call(Method::PUT, format!("{base}/admin/api/servers/notes/note"), Some(json!({"note": " "}))).await;
+        assert_eq!(server["note"], "");
 
         // Tags: the server's own, kept with its manifest, and custom ones per workspace.
         let (status, server) =
