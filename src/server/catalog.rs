@@ -24,7 +24,7 @@ const MAX_LIMIT: usize = 100;
 pub const SEARCH_DESCRIPTION: &str = "Find what to call. Plain words (`{query: \"add a task\"}`) or a callable's name (`{query: \"todoist.addTasks\"}`) return the best matches with their TypeScript, in one call. For more, query the catalog of upstream MCP servers, their tools and saved scripts with GraphQL. Start with { find(query: \"what you want to do\") { kind name summary typescript } }: it ranks saved scripts, capability verbs (mail, calendar, tasks) and upstream tools by your words and their tags and returns each one's TypeScript interface, ready to call in execute. To narrow down step by step: { tags { name count description } }, then { tools(tag: \"…\") { name summary } } or find(query, tag), then the typescript of the few you need. A saved script costs less than new code. Select only the fields you need; { declarations(upstream: \"todoist\") } gives a whole upstream. Tools with risk unclassified are denied.
 type Query { find(query: String!, tag: String, limit: Int = 5): [Hit!]!  tags: [Tag!]!  triggers: JSON!  grants: JSON!  capabilities: JSON!  stats(days: Int = 7, scope: String): JSON!  declarations(upstream: String): String!  scripts(match: String): [Script!]!  scriptErrors: [String!]!  proposals(status: String): [Proposal!]!  proposal(id: String!): Proposal  upstreams: [Upstream!]!  upstream(name: String!): Upstream  tools(match: String, upstream: String, tag: String, limit: Int = 20): [Tool!]! }
 type Tag { name: String!  count: Int!  description: String!  source: String! }
-type Upstream { name: String!  namespace: String!  connected: Boolean!  error: String  toolCount: Int!  tags: [String!]!  tools(match: String, tag: String, limit: Int = 20): [Tool!]! }
+type Upstream { name: String!  namespace: String!  connected: Boolean!  error: String  toolCount: Int!  tags: [String!]!  note: String!  tools(match: String, tag: String, limit: Int = 20): [Tool!]! }
 type Script { name: String!  description: String!  signature: String!  enabled: Boolean!  tool: Boolean!  tags: [String!]!  uses: JSON!  inputSchema: JSON!  outputSchema: JSON }
 type Proposal { id: String!  tool: String!  args: JSON!  reason: String!  status: String!  result: JSON  error: String  createdAt: Int! }
 type Hit { kind: String!  name: String!  summary: String!  typescript: String!  tags: [String!]!  risk: String  mode: String }
@@ -359,6 +359,10 @@ impl Upstream {
     async fn tags(&self) -> Vec<String> {
         self.entry.server_tags()
     }
+    /// What to know before calling it; its tools' TypeScript starts with it too.
+    async fn note(&self) -> String {
+        self.entry.note()
+    }
     async fn tools(
         &self,
         ctx: &Context<'_>,
@@ -683,7 +687,10 @@ fn info(e: &Entry, t: &Tool, rule: Option<Rule>, tags: Vec<String>) -> ToolInfo 
     let description = t.description.as_deref().unwrap_or("").trim().to_string();
     let schema = Value::Object(t.input_schema.as_ref().clone());
     ToolInfo {
-        typescript: dts::tool_typescript(&e.namespace, t, e.shapes.read().expect("shapes lock").get(t.name.as_ref())),
+        typescript: dts::noted(
+            &e.note(),
+            dts::tool_typescript(&e.namespace, t, e.shapes.read().expect("shapes lock").get(t.name.as_ref())),
+        ),
         signature: format!("{name}({})", ts_type(&schema)),
         summary: description.lines().next().unwrap_or("").chars().take(120).collect(),
         mode: match policy::decide(&e.name, t, &risk, pin, rule.as_ref(), &Value::Null, 0) {

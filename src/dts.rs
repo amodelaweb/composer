@@ -130,9 +130,12 @@ pub fn declarations(registry: &Registry, ws: &str, scripts: &[Script], only: Opt
             types.push_str(&ty);
             members.push_str(&member);
         }
-        out.push_str(&format!(
-            "declare namespace {} {{\n{types}}}\ndeclare const {}: {{\n{members}}};\n",
-            e.namespace, e.namespace
+        out.push_str(&noted(
+            &e.note(),
+            format!(
+                "declare namespace {} {{\n{types}}}\ndeclare const {}: {{\n{members}}};\n",
+                e.namespace, e.namespace
+            ),
         ));
     }
     if only.is_none() {
@@ -150,6 +153,15 @@ pub fn declarations(registry: &Registry, ws: &str, scripts: &[Script], only: Opt
         out.push_str("};\n");
     }
     out
+}
+
+/// `ts` under its server's note (`Entry::note`), when there is one.
+pub fn noted(note: &str, ts: String) -> String {
+    if note.is_empty() {
+        return ts;
+    }
+    // One line, so no part of a note becomes code.
+    format!("// Server note: {}\n{ts}", note.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// One tool as a reader sees it in a search hit: its interfaces and its call. `learned` is the

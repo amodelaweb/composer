@@ -725,6 +725,11 @@ function serverDetail(s) {
       })));
   }
   const card = h("div", { class: "card" }, table);
+  const noteIn = h("textarea", { "aria-label": "Note for agents", rows: 2, maxlength: 500, placeholder: "What agents must know before calling it, e.g. Your bucket is caro; you cannot create buckets.", style: "flex:1" });
+  noteIn.value = s.note || "";
+  const saveNote = h("button", {}, "Save note");
+  saveNote.onclick = () => busy(saveNote, err, async () => { detail[s.name] = await api("PUT", `/servers/${encodeURIComponent(s.name)}/note`, { note: noteIn.value }); await loadServers(); });
+  const noteRow = h("div", { class: "row" }, h("span", { class: "muted" }, "Note for agents"), noteIn, saveNote);
   const save = h("button", {}, "Save tags"), pin = h("button", { class: "primary" }, "Save and pin"), reset = s.retagged && h("button", {}, "Back to the manifest's tags");
   save.onclick = () => busy(save, err, async () => {
     const inputs = card.querySelectorAll("input[data-tool-tags]");
@@ -739,7 +744,7 @@ function serverDetail(s) {
     await loadServers();
   });
   if (reset) reset.onclick = () => busy(reset, err, async () => { detail[s.name] = await api("DELETE", `/servers/${encodeURIComponent(s.name)}/tags`); await loadServers(); });
-  return h("div", { class: "detail" }, head, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, !s.connected ? "" : s.inGit ? h("span", { class: "muted" }, "Risk and pins are kept in git: set risk: in its manifest, then run composer pin") : pin), err, accessBlock(s), trustBlock(s), fenceBlock(s), offerBlock(s), networkBlock(s), warmCard(s.name), logCard(s.name));
+  return h("div", { class: "detail" }, head, noteRow, pasteBox(s), card, h("div", { class: "row" }, h("span", { class: "grow" }), reset, save, !s.connected ? "" : s.inGit ? h("span", { class: "muted" }, "Risk and pins are kept in git: set risk: in its manifest, then run composer pin") : pin), err, accessBlock(s), trustBlock(s), fenceBlock(s), offerBlock(s), networkBlock(s), warmCard(s.name), logCard(s.name));
 }
 // Trust lets a shared server read global values and Composer's environment. Given only here, by
 // an approver of default, after seeing what it runs; any change by someone else takes it away.
