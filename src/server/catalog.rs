@@ -231,7 +231,7 @@ impl Query {
         let mut stats = log.stats(days, Some(ws), user.as_deref());
         if user.is_none() && !who.approver {
             // Shared totals, not who ran what.
-            stats.as_object_mut().map(|o| o.remove("clients"));
+            stats.as_object_mut().map(|o| (o.remove("clients"), o.remove("typeErrors")));
         }
         Ok(Json(stats))
     }

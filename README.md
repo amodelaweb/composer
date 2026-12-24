@@ -277,7 +277,7 @@ and typechecks it with TypeScript against the live tool schemas, so a misspelled
 a wrong argument fails before anything runs.
 
 `execute` typechecks a snippet the same way and returns type errors without running it,
-each with its fix: `Number(x)` for a number held in a string, `date.getTime()` for date
+each with its fix (TypeScript annotations are stripped before the run): `Number(x)` for a number held in a string, `date.getTime()` for date
 arithmetic, `?.` for a value that may be missing, and a pointer to `search` for the real
 parameter and result types. The agent is never told to switch the check off: it is the
 tools' contract, and the error names what to change.
@@ -737,7 +737,10 @@ admins:
 
 `composer stats` (or `{ stats(days: 7) }` in `search`) shows runs, latency, calls per tool,
 estimated tokens, and `saveAsScript`: snippets sent three or more times, ranked by the
-tokens they cost. The log keeps sizes and hashes, never code or results.
+tokens they cost. `typeErrors` lists what was refused before running (`execute` and `save_script`),
+with who hit each one; every refusal is also a WARN line in the server's output and, for
+approvers, an entry in the admin page's runs. The log keeps sizes and hashes, never code or
+results; a type error keeps its message with the quoted literals cut out.
 
 ## Extensions
 

@@ -2163,7 +2163,7 @@ async fn overview(State(a): Adm, Extension(who): Who, Query(p): Query<Period>) -
     let mut stats = log.stats(p.days.unwrap_or(1).clamp(1, 90), Some(&ws), user.as_deref());
     if user.is_none() && !approver {
         // Shared totals, not who ran what.
-        stats.as_object_mut().map(|o| o.remove("clients"));
+        stats.as_object_mut().map(|o| (o.remove("clients"), o.remove("typeErrors")));
     }
     let mut out = json!({
         "workspace": ws,
