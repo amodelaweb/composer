@@ -1186,7 +1186,16 @@ fn supports_views(ctx: &RequestContext<RoleServer>) -> bool {
 /// What to do about the type errors agents hit most, so the fix comes with the error and the
 /// check is not switched off. Each hint once, in the order the errors came.
 fn type_error_hints(messages: &[String]) -> Vec<&'static str> {
-    const HINTS: [(&str, &str); 6] = [
+    const HINTS: [(&str, &str); 9] = [
+        (
+            "only be used in TypeScript files",
+            "`code` runs as plain JavaScript: remove type annotations (`: T`, `as T`, `<T>`, interfaces)",
+        ),
+        ("Expected 1 arguments", "each tool takes one object: put every parameter in it"),
+        (
+            " | string",
+            "the value may be one of several types: narrow it first (`Array.isArray(x)`, `typeof x === \"string\"`)",
+        ),
         (
             "arithmetic operation",
             "arithmetic needs numbers: `Number(x)` for a number held in a string, `date.getTime()` (or `+date`) for a Date",
@@ -1672,7 +1681,17 @@ impl Composer {
         }
         // The typecheck runs tsc: off the async threads.
         let (this, ws) = (self.clone(), workspace(&ctx));
-        let saved = tokio::task::spawn_blocking(move || this.save(&ws, a)).await;
+        let client = principal(&ctx).map(|p| p.name);
+        let saved = tokio::task::spawn_blocking(move || {
+            let (code, started) = (a.code.clone(), Instant::now());
+            this.save(&ws, a).inspect_err(|problems| {
+                let errors: Vec<String> = problems.iter().filter(|p| p.starts_with("type error")).cloned().collect();
+                if !errors.is_empty() {
+                    this.log_type_errors(&ws, client.as_deref(), "save_script", &code, &errors, started.elapsed());
+                }
+            })
+        })
+        .await;
         let body = match saved {
             Ok(r) => r.unwrap_or_else(|problems| json!({"saved": false, "problems": problems})),
             Err(e) => json!({"saved": false, "problems": [format!("checking the script crashed: {e}")]}),
@@ -1768,7 +1787,7 @@ impl Composer {
 
     #[tool(
         meta = ui_meta(false),
-        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything, each with its fix. Read the types in search before writing a call, and convert a value to the type a field declares: `Number(x)` for a number held in a string, `date.getTime()` for date arithmetic, `?.` or a check for a value that may be missing. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`, and `verify({write, read})`, which makes a write, reads it back and returns {changed, ids, readBack, verified}: report a write as done only when verified is true. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. For a long task with many writes, ask once up front: `await autonomy.request({purpose, scope, minutes})` (the human approves it in the chat), then pass `lease: leaseId` to later execute calls so the writes it covers run without asking. To leave work for later (a message at 10pm, a daily digest), save it as a script and call `schedule.at({name, script, args, at, tz})` or `schedule.cron({..., cron})`: it is dry-run, the human approves its writes once, the server runs it on its own and emits `task.done`. To test without changing anything, pass `dryRun: true`: reads run, writes are checked and only planned (they return {dryRun, planned}). Returns {result, error, logs} (and `planned` in a dry run)."
+        description = "Run a saved script by name (`{script, args}`; list them with search) or one JavaScript function (`{code}`) in a sandbox with no network and no secrets. TypeScript annotations are stripped before the run. Every tool takes one object with all its parameters, ids included. Narrow a value that may be several types (`Array.isArray(x)`, `typeof x`) before using it. Upstream tools are async functions on their namespace, e.g. `await todoist.findTasks({...})`; find them with search. Code is typechecked against the tools' TypeScript first: type errors come back without running anything, each with its fix. Read the types in search before writing a call, and convert a value to the type a field declares: `Number(x)` for a number held in a string, `date.getTime()` for date arithmetic, `?.` or a check for a value that may be missing. Reads run; writes may run or return {status: \"pending\", proposalId} until a human approves; denied calls throw. To wait (for a message to arrive, say): `await sleep(ms)` (setTimeout works too). Helpers: `time` for time zones (there is no Intl), `pick(value, fields)` to trim results, `retry(fn)`, `paginate(page, {items, next})`, and `verify({write, read})`, which makes a write, reads it back and returns {changed, ids, readBack, verified}: report a write as done only when verified is true. To ask the human mid-run: `await ui.confirm(msg)`, `ui.choose(msg, options, {multiple})`, `ui.ask(msg)`, `ui.form(msg, {field: \"string\" | {type, enum, optional}})`; each resolves to null if they decline. The result comes back to you as text; use this by default. For a long task with many writes, ask once up front: `await autonomy.request({purpose, scope, minutes})` (the human approves it in the chat), then pass `lease: leaseId` to later execute calls so the writes it covers run without asking. To leave work for later (a message at 10pm, a daily digest), save it as a script and call `schedule.at({name, script, args, at, tz})` or `schedule.cron({..., cron})`: it is dry-run, the human approves its writes once, the server runs it on its own and emits `task.done`. To test without changing anything, pass `dryRun: true`: reads run, writes are checked and only planned (they return {dryRun, planned}). Returns {result, error, logs} (and `planned` in a dry run)."
     )]
     async fn execute(
         &self,
@@ -1842,21 +1861,24 @@ impl Composer {
 
     /// Refuses a snippet with type errors before it runs, so a wrong name, argument or field
     /// costs one round trip instead of a failed run. A typecheck that cannot run lets it through.
-    async fn typecheck(&self, workspace: &str, code: &str) -> Result<(), String> {
-        let (registry, ws, code) = (self.registry.clone(), workspace.to_string(), code.to_string());
+    async fn typecheck(&self, workspace: &str, client: Option<&str>, code: &str) -> Result<String, String> {
+        let started = Instant::now();
+        let (registry, ws, source) = (self.registry.clone(), workspace.to_string(), code.to_string());
         let all = self.scripts_in(workspace).load().0;
-        let problems = tokio::task::spawn_blocking(move || crate::lint::typecheck_code(&registry, &ws, &all, &code))
-            .await
-            .unwrap_or_default();
+        let (problems, js) =
+            tokio::task::spawn_blocking(move || crate::lint::typecheck_code(&registry, &ws, &all, &source))
+                .await
+                .unwrap_or_default();
         let (errors, skipped): (Vec<_>, Vec<_>) =
             problems.into_iter().partition(|p| p.level == crate::lint::Level::Error);
         for p in skipped {
             tracing::warn!("execute: {}", p.message);
         }
         if errors.is_empty() {
-            return Ok(());
+            return Ok(js.unwrap_or_else(|| code.to_string()));
         }
         let messages: Vec<String> = errors.into_iter().map(|p| p.message).collect();
+        self.log_type_errors(workspace, client, "execute", code, &messages, started.elapsed());
         let list: Vec<String> = messages.iter().map(|m| format!("- {m}")).collect();
         let fixes: Vec<String> = type_error_hints(&messages).into_iter().map(|h| format!("- {h}")).collect();
         Err(format!(
@@ -1864,6 +1886,30 @@ impl Composer {
             list.join("\n"),
             fixes.join("\n")
         ))
+    }
+
+    fn log_type_errors(
+        &self,
+        workspace: &str,
+        client: Option<&str>,
+        tool: &str,
+        code: &str,
+        errors: &[String],
+        took: Duration,
+    ) {
+        let (uses, scripts) = self.uses_of(workspace, code);
+        let calls: Vec<String> = uses
+            .iter()
+            .flat_map(|(server, u)| {
+                u["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |t| Some(format!("{server}.{}", t.as_str()?)))
+            })
+            .chain(scripts.iter().map(|s| format!("scripts.{s}")))
+            .collect();
+        self.run_log.record_type_errors(workspace, client, tool, code, errors, &calls, took);
     }
 
     /// The `uses` and `scripts` a script needs, from the calls in its code.
@@ -1933,10 +1979,11 @@ impl Composer {
         }
         let (code, script, timeout) = match (code, script) {
             (Some(code), None) => {
-                if let Err(e) = self.typecheck(&workspace(&ctx), &code).await {
-                    return failed(e);
+                let client = principal(&ctx).map(|p| p.name);
+                match self.typecheck(&workspace(&ctx), client.as_deref(), &code).await {
+                    Ok(code) => (code, None, timeout),
+                    Err(e) => return failed(e),
                 }
-                (code, None, timeout)
             }
             (None, Some(name)) => {
                 match self.script_call(&workspace(&ctx), &name, args.as_ref().unwrap_or(&Value::Null)) {
@@ -2679,6 +2726,22 @@ mod wire {
         assert!(sum["error"].as_str().unwrap().contains("Number(x)"), "{sum}");
         let missing = execute(&quiet, r#"async () => notes.add_note({})"#).await;
         assert!(missing["error"].as_str().unwrap().contains("text"), "{missing}");
+
+        // Valid code the JavaScript check refuses still runs: annotations, and mixed pairs.
+        let typed = execute(&quiet, r#"async () => { const n: number[] = [1]; return (n as number[]).length }"#).await;
+        assert_eq!(typed["result"], 1, "{typed}");
+        let pairs = execute(
+            &quiet,
+            r#"async () => { const out = []; for (const [k, read] of [["a", () => 1], ["b", () => 2]]) out.push(k + read()); return out }"#,
+        )
+        .await;
+        assert_eq!(pairs["result"], json!(["a1", "b2"]), "{pairs}");
+
+        // Every refusal is logged with who hit it, and no literal of the snippet.
+        execute(&quiet, r#"async () => { const n = /** @type {number} */ (1); return notes.add_note({ text: n, secret: "hunter2" }) }"#).await;
+        let stats = search("{ stats(days: 1) }").await;
+        assert!(stats.contains(r#""rejected":4"#), "{stats}");
+        assert!(stats.contains("token:") && !stats.contains("hunter2"), "{stats}");
     }
 
     #[test]

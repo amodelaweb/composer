@@ -16,6 +16,9 @@ runs on the Composer host. Only the function's return value comes back to you.
 - Your code runs in a sandbox with no network, no files and no secrets. Credentials stay on the host.
 - Everything is typechecked against the tools' real schemas before it runs. A type error
   means your code is wrong about a tool; fix the code.
+- Every tool takes one object with all its parameters, ids included. Narrow a value that may be
+  several types (`Array.isArray(x)`, `typeof x`) before using it. `execute` strips TypeScript
+  annotations; a saved script is plain JavaScript.
 - Filter, join and count in the function. Return the small answer, never the raw data.
 - Writes pass a gate: some run, some come back `{ status: "pending", proposalId }` until a human approves.
 

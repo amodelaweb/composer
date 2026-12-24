@@ -520,10 +520,11 @@ function renderExecutions() {
     const line = h("button", { class: "line", style: `grid-template-columns:${cols}`, "aria-expanded": String(open), onclick: () => { state.openRun = open ? null : r.ts + ":" + i; renderExecutions(); } },
       h("span", { class: "chev", "aria-hidden": "true" }, open ? "v" : ">"),
       h("span", { class: "muted" }, new Date(r.ts).toLocaleString()),
-      h("span", {}, h("div", { style: "font-weight:500" }, r.script || "snippet"), h("div", { class: "muted" }, r.script ? "script" : `code, ${r.code_bytes} bytes`)),
+      h("span", {}, h("div", { style: "font-weight:500" }, r.script || "snippet"), h("div", { class: "muted" }, r.errors ? `${r.tool}: type errors, not run` : r.script ? "script" : `code, ${r.code_bytes} bytes`)),
       h("span", {}, by), h("span", {}, ms(r.duration_ms)), h("span", {}, String((r.calls || []).length)),
       h("span", { class: "tag " + (r.ok ? "" : "rosa") }, r.ok ? "ok" : "failed"));
     const detail = open && h("div", { class: "detail" },
+      r.errors ? h("div", { class: "card", style: "padding:12px 14px" }, r.errors.map((e) => h("div", { class: "err" }, e))) : "",
       h("div", { class: "card", style: "padding:12px 14px" }, h("div", { class: "muted" }, "Upstream calls"), (r.calls || []).length ? h("div", {}, r.calls.join(", ")) : h("div", { class: "muted" }, "none")),
       h("div", { class: "muted" }, `Workspace ${r.workspace || "default"} · result ${r.result_bytes} bytes · ${r.log_lines} log lines · code ${String(r.code_sha256 || "").slice(0, 12)}`));
     return h("div", { class: "item" + (open ? " open" : "") }, line, detail);

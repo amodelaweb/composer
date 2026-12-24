@@ -421,16 +421,116 @@ pub fn lint_adapters(registry: &Registry, ws: &str, all: &[Script], typecheck: b
 /// Runs the TypeScript compiler on `source` (whose code starts on line 2) against the
 /// declarations of everything connected.
 /// Typechecks one `execute` snippet (a function expression) against what it may call. A
-/// snippet that mentions `@ts-nocheck` is not checked.
-pub fn typecheck_code(registry: &Registry, ws: &str, all: &[Script], code: &str) -> Vec<Problem> {
+/// snippet that mentions `@ts-nocheck` is not checked. Valid code the JavaScript check
+/// refuses is let through: type annotations are stripped (the second value is then what to
+/// run), and a loop over mixed pairs is checked with each slot keeping its own type.
+pub fn typecheck_code(registry: &Registry, ws: &str, all: &[Script], code: &str) -> (Vec<Problem>, Option<String>) {
     if code.contains("@ts-nocheck") {
-        return vec![];
+        return (vec![], None);
     }
-    let source = format!(
-        "/** @type {{() => unknown}} */ const __run = (\n{}\n);\nexport {{}};\n",
-        code.trim().trim_end_matches(';')
-    );
-    tsc("snippet", registry, ws, all, &source)
+    let check = |code: &str| {
+        let source = format!(
+            "/** @type {{() => unknown}} */ const __run = (\n{}\n);\nexport {{}};\n",
+            code.trim().trim_end_matches(';')
+        );
+        tsc("snippet", registry, ws, all, &source)
+    };
+    let failed = |problems: &[Problem]| problems.iter().any(|p| p.level == Level::Error);
+    let problems = check(code);
+    if !failed(&problems) {
+        return (problems, None);
+    }
+    if problems.iter().any(|p| p.message.contains("TypeScript files"))
+        && let Some(js) = strip_types(code)
+    {
+        // Line numbers in what is left are those of the stripped code.
+        let (problems, again) = typecheck_code(registry, ws, all, &js);
+        return (problems, Some(again.unwrap_or(js)));
+    }
+    if let Some(cast) = const_pairs(code) {
+        let retry = check(&cast);
+        // The cast is a comment and parentheses: the code as sent does the same.
+        if !failed(&retry) {
+            return (retry, None);
+        }
+    }
+    (problems, None)
+}
+
+/// The snippet as JavaScript, or None when the compiler cannot make it so.
+fn strip_types(code: &str) -> Option<String> {
+    let dir = scratch("strip").ok()?;
+    let source = format!("const __run = (\n{}\n);\nexport {{}};\n", code.trim().trim_end_matches(';'));
+    let out = std::fs::write(dir.join("strip.ts"), source).ok().and_then(|_| {
+        tsc_command()
+            .args(["--noCheck", "--target", "es2022", "--module", "es2022", "--outDir", "out", "strip.ts"])
+            .current_dir(&dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    });
+    let js = out.and_then(|_| std::fs::read_to_string(dir.join("out/strip.js")).ok());
+    let _ = std::fs::remove_dir_all(&dir);
+    let js = js?;
+    let body = js.split_once("const __run = ")?.1.rsplit_once("export {}")?.0;
+    Some(body.trim().trim_end_matches(';').to_string())
+}
+
+/// `for (const [k, v] of [["a", 1], ["b", {}]])` types every slot as the union of all of
+/// them: casts each array literal looped over like that `as const`. None when there is none.
+/// shortcut: only literals written in the loop head; a regex literal holding a bracket or
+/// quote makes the retry fail, which keeps the first errors.
+fn const_pairs(code: &str) -> Option<String> {
+    // `code` with strings and comments blanked, byte for byte, so positions match.
+    let mut mask = code.as_bytes().to_vec();
+    let mut i = 0;
+    while i < mask.len() {
+        let end = match (mask[i], mask.get(i + 1)) {
+            (b'/', Some(b'/')) => code[i..].find('\n').map_or(mask.len(), |n| i + n),
+            (b'/', Some(b'*')) => code[i + 2..].find("*/").map_or(mask.len(), |n| i + n + 4),
+            (q @ (b'"' | b'\'' | b'`'), _) => {
+                let mut j = i + 1;
+                while j < mask.len() && mask[j] != q {
+                    j += if mask[j] == b'\\' { 2 } else { 1 };
+                }
+                (j + 1).min(mask.len())
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        mask[i..end].fill(b' ');
+        i = end;
+    }
+    let mut at = vec![];
+    for open in 0..mask.len() {
+        let before = mask[..open].trim_ascii_end();
+        let Some(head) = before.strip_suffix(b"of") else { continue };
+        if mask[open] != b'[' || !head.trim_ascii_end().ends_with(b"]") {
+            continue;
+        }
+        let mut depth = 0;
+        let close = (open..mask.len()).find(|&j| {
+            depth += match mask[j] {
+                b'[' => 1,
+                b']' => -1,
+                _ => 0,
+            };
+            depth == 0
+        })?;
+        at.push((open, "/** @type {const} */ ("));
+        at.push((close + 1, ")"));
+    }
+    if at.is_empty() {
+        return None;
+    }
+    at.sort_by_key(|(i, _)| std::cmp::Reverse(*i));
+    let mut out = code.to_string();
+    for (i, text) in at {
+        out.insert_str(i, text);
+    }
+    Some(out)
 }
 
 /// `COMPOSER_TSC`, else `tsc` on PATH when it is the pinned version (the image has it), else the
@@ -457,15 +557,21 @@ fn tsc_command() -> Command {
     }
 }
 
-fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str) -> Vec<Problem> {
-    // A folder per check: runs typecheck at the same time.
+/// A new empty folder per compiler run: runs happen at the same time.
+fn scratch(label: &str) -> std::io::Result<std::path::PathBuf> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("composer-lint-{}-{n}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return vec![warning(format!("typecheck skipped: {e}"))];
-    }
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str) -> Vec<Problem> {
+    let dir = match scratch(label) {
+        Ok(dir) => dir,
+        Err(e) => return vec![warning(format!("typecheck skipped: {e}"))],
+    };
     let decls = format!("{}{}", dts::PRELUDE, dts::declarations(registry, ws, all, None));
     if std::fs::write(dir.join("composer.d.ts"), decls)
         .and_then(|_| std::fs::write(dir.join("check.js"), source))

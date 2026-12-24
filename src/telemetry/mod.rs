@@ -1,8 +1,9 @@
 //! Run log: one record per execute and per upstream call, in the store. Never stores code,
-//! arguments, results or logs, only their shape. `stats` turns it into usage numbers.
+//! arguments, results or logs, only their shape (type errors keep their message, with the
+//! literals cut out). `stats` turns it into usage numbers.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -95,7 +96,7 @@ impl RunLog {
         let start = (now / 3_600_000).saturating_sub(hours.saturating_sub(1)) * 3_600_000;
         let mut buckets: Vec<(u64, u64)> = vec![(0, 0); hours as usize];
         for v in self.since(start) {
-            if v["type"] == "call" || !in_workspace(&v, workspace) || !by_user(&v, user) {
+            if !v["type"].is_null() || !in_workspace(&v, workspace) || !by_user(&v, user) {
                 continue;
             }
             let i = ((v["ts"].as_u64().unwrap_or(0).saturating_sub(start)) / 3_600_000) as usize;
@@ -162,6 +163,39 @@ impl RunLog {
         }));
     }
 
+    /// A snippet (`execute`) or script (`save_script`) refused for type errors, so it never
+    /// ran. The one to `execute` counts as a failed run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_type_errors(
+        &self,
+        workspace: &str,
+        client: Option<&str>,
+        tool: &str,
+        code: &str,
+        errors: &[String],
+        calls: &[String],
+        took: Duration,
+    ) {
+        let errors: Vec<String> = errors.iter().map(|e| redact(e)).collect();
+        tracing::warn!(workspace, client, tool, ?calls, ?errors, "type errors");
+        let mut line = json!({
+            "ts": now_ms(),
+            "workspace": workspace,
+            "tool": tool,
+            "client": client,
+            "code_sha256": hex::encode(Sha256::digest(code.trim().as_bytes())),
+            "code_bytes": code.trim().len(),
+            "duration_ms": took.as_millis() as u64,
+            "ok": false,
+            "errors": errors,
+            "calls": calls,
+        });
+        if tool == "save_script" {
+            line["type"] = json!("save");
+        }
+        self.append(line);
+    }
+
     /// One upstream call. Outcome: ok, pending (proposal made), denied or error.
     pub fn record_call(
         &self,
@@ -210,6 +244,12 @@ impl RunLog {
             "output_tokens": output_tokens,
         }));
     }
+}
+
+/// A compiler message without the string literals it quotes, which may be the user's data.
+fn redact(message: &str) -> String {
+    let parts = message.split('"').enumerate().map(|(i, part)| if i % 2 == 1 { "…" } else { part });
+    parts.collect::<Vec<_>>().join("\"")
 }
 
 #[derive(Default)]
@@ -276,6 +316,9 @@ pub fn stats(lines: impl Iterator<Item = Value>, days: u32, workspace: Option<&s
     let mut clients: BTreeMap<String, Agg> = BTreeMap::new();
     let mut repeats: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let (mut in_bytes_named, mut in_bytes_raw) = (0u64, 0u64);
+    let mut rejected = 0u64;
+    // Message without its line number -> (times, who hit it).
+    let mut type_errors: BTreeMap<String, (u64, BTreeSet<String>)> = BTreeMap::new();
 
     for v in lines {
         if v["ts"].as_u64().unwrap_or(0) < since {
@@ -294,6 +337,18 @@ pub fn stats(lines: impl Iterator<Item = Value>, days: u32, workspace: Option<&s
             agg.tokens.1 += v["output_tokens"].as_u64().unwrap_or(0);
             continue;
         }
+        if let Some(errors) = v["errors"].as_array() {
+            rejected += 1;
+            for e in errors.iter().filter_map(Value::as_str) {
+                let message = e.split_once(": ").filter(|(at, _)| at.starts_with("type error")).map_or(e, |(_, m)| m);
+                let seen = type_errors.entry(message.to_string()).or_default();
+                seen.0 += 1;
+                seen.1.insert(v["client"].as_str().unwrap_or("unknown").to_string());
+            }
+        }
+        if v["type"] == "save" {
+            continue;
+        }
         let ok = v["ok"].as_bool().unwrap_or(false);
         let code_bytes = v["code_bytes"].as_u64().unwrap_or(0);
         runs.add(ok, ms, bytes);
@@ -304,6 +359,8 @@ pub fn stats(lines: impl Iterator<Item = Value>, days: u32, workspace: Option<&s
                 in_bytes_named += code_bytes;
                 scripts.entry(name.to_string()).or_default().add(ok, ms, bytes);
             }
+            // Refused code is no candidate to save.
+            None if v["errors"].is_array() => raw.add(ok, ms, bytes),
             None => {
                 raw.add(ok, ms, bytes);
                 in_bytes_raw += code_bytes;
@@ -322,8 +379,16 @@ pub fn stats(lines: impl Iterator<Item = Value>, days: u32, workspace: Option<&s
     candidates.sort_by_key(|(_, n, b)| std::cmp::Reverse(n * b));
     candidates.truncate(5);
 
+    let mut top: Vec<_> = type_errors.into_iter().collect();
+    top.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+    let top: Vec<Value> = top
+        .into_iter()
+        .map(|(message, (count, clients))| json!({"message": message, "count": count, "clients": clients}))
+        .collect();
+
     json!({
         "days": days,
+        "typeErrors": {"rejected": rejected, "messages": top},
         "runs": runs.summary(),
         "namedShare": if runs.count == 0 { 0.0 } else { round(named.count as f64 / runs.count as f64) },
         "estimatedTokens": {
