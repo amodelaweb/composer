@@ -580,13 +580,12 @@ fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str)
         return vec![warning("typecheck skipped: cannot write temp files")];
     }
     let out = tsc_command()
-        // Checked as the JavaScript it is: `[]` grows its type as items are pushed, and untyped
-        // helper parameters are allowed, while calls, arguments and nulls are checked strictly.
+        // Checked as the JavaScript it is: calls, arguments and nulls are checked strictly.
+        // `noImplicitAny` stays on so that `let x = null` and `[]` take the type of what is put
+        // in them later; what it would complain about is dropped below.
         .args([
             "--noEmit",
             "--strict",
-            "--noImplicitAny",
-            "false",
             // `catch (e) { e.message }` is how JavaScript reads errors.
             "--useUnknownInCatchVariables",
             "false",
@@ -610,11 +609,16 @@ fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str)
             let rest = l.strip_prefix("check.js(")?;
             let (pos, msg) = rest.split_once("): ")?;
             let line: usize = pos.split(',').next()?.parse().ok()?;
-            let msg = msg.split_once(": ").map_or(msg, |(_, m)| m);
+            let (code, msg) = msg.split_once(": ").unwrap_or(("", msg));
+            // Valid JavaScript: an untyped helper parameter or key (TS7xxx), and filling the
+            // `[]` of `{ rows: [] }`, which is typed `never[]`.
+            if code.starts_with("error TS7") || msg.ends_with("type 'never'.") {
+                return None;
+            }
             Some(error(format!("type error at code line {}: {msg}", line.saturating_sub(1).max(1))))
         })
         .collect();
-    if !out.status.success() && problems.is_empty() {
+    if !out.status.success() && problems.is_empty() && !text.contains("): error TS") {
         let first = String::from_utf8_lossy(&out.stderr).lines().chain(text.lines()).next().unwrap_or("").to_string();
         problems.push(warning(format!("typecheck did not run cleanly: {first}")));
     }
