@@ -2737,6 +2737,13 @@ mod wire {
         .await;
         assert_eq!(pairs["result"], json!(["a1", "b2"]), "{pairs}");
 
+        let filled = execute(
+            &quiet,
+            r#"async () => { let r = null; const o = { rows: [] }, m = {}; const f = (q) => q; try { r = f({ id: 1 }); } catch (e) {} o.rows.push(r); m[r.id] = o.rows[0].id; return m }"#,
+        )
+        .await;
+        assert_eq!(filled["result"], json!({"1": 1}), "{filled}");
+
         // Every refusal is logged with who hit it, and no literal of the snippet.
         execute(&quiet, r#"async () => { const n = /** @type {number} */ (1); return notes.add_note({ text: n, secret: "hunter2" }) }"#).await;
         let stats = search("{ stats(days: 1) }").await;
