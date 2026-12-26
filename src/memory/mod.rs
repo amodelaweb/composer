@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const MAX_VALUE_BYTES: usize = 64 * 1024;
+pub const MAX_VALUE_BYTES: usize = 256 * 1024;
 pub const MAX_LIST: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -110,7 +110,10 @@ pub fn call(store: &dyn MemoryStore, workspace: &str, verb: &str, args: &Value, 
             let value = args.get("value").cloned().ok_or("memory.put: missing value")?;
             let size = value.to_string().len();
             if size > MAX_VALUE_BYTES {
-                return Err(format!("memory.put: value is {size} bytes, over {MAX_VALUE_BYTES}"));
+                return Err(format!(
+                    "memory.put: value is {size} bytes, over {MAX_VALUE_BYTES}. Keep ids or a summary, split it \
+                     across keys, or store it with files.put({{ name, text }})"
+                ));
             }
             store.put(&Item { ns, key: key.into(), value, by: by.into(), updated_at: now_ms() })?;
             Ok(json!({"saved": true}))
@@ -182,7 +185,7 @@ impl MemoryStore for InMemory {
 pub(crate) mod tests {
     use serde_json::json;
 
-    use super::{MemoryStore, call, open};
+    use super::{MAX_VALUE_BYTES, MemoryStore, call, open};
 
     /// The same behaviour from every backend.
     pub fn contract(store: &dyn MemoryStore) {
@@ -246,7 +249,7 @@ pub(crate) mod tests {
         assert!(call(store, "default", "put", &json!({"ns": "Bad NS", "key": "k", "value": 1}), "x").is_err());
         assert!(call(store, "default", "put", &json!({"ns": "n", "key": "a/b", "value": 1}), "x").is_err());
         assert!(
-            call(store, "default", "put", &json!({"ns": "n", "key": "big", "value": "x".repeat(70_000)}), "x")
+            call(store, "default", "put", &json!({"ns": "n", "key": "big", "value": "x".repeat(MAX_VALUE_BYTES)}), "x")
                 .unwrap_err()
                 .contains("over")
         );

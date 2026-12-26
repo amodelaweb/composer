@@ -15,7 +15,7 @@ const MAX_DEPTH: usize = 6;
 pub const PRELUDE: &str = r#"declare const console: { log(...a: unknown[]): void; info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void };
 type View = { $view: Record<string, unknown> };
 type MemoryItem = { ns: string; key: string; value: any; updatedAt: number };
-/** The Composer's own store. Namespaces: a-z 0-9 _ . : - ; values up to 64 KB of JSON. */
+/** The Composer's own store. Namespaces: a-z 0-9 _ . : - ; values up to 256 KB of JSON (larger: files.put, or split across keys). */
 declare const memory: {
   get(args: { ns: string; key: string }): Promise<any>;
   put(args: { ns: string; key: string; value: unknown }): Promise<{ saved: true }>;
