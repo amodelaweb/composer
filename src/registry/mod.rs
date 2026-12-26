@@ -704,7 +704,7 @@ impl Entry {
             session: None,
         };
         let _turn = self.asker.enter(ask).await;
-        let session = self.session(owner).await.map_err(|e| format!("{}: {e}", self.name))?;
+        let mut session = self.session(owner).await.map_err(|e| format!("{}: {e}", self.name))?;
         let def = self
             .snapshot()?
             .into_iter()
@@ -728,7 +728,21 @@ impl Entry {
             None if args::has_file(&def.input_schema, &args) => return Err(no_store()),
             None => vec![],
         };
-        let result = session.invoke(tool, args).await;
+        let mut result = session.invoke(tool, args.clone()).await;
+        // An HTTP 429 refused the request before the tool ran, so writes are safe to resend.
+        for wait in Self::RATE_LIMIT_WAITS {
+            if !matches!(&result, Err(driver::Failure::Transport(e)) if e.contains("HTTP 429")) {
+                break;
+            }
+            self.forget(owner, &session).await;
+            tokio::time::sleep(wait).await;
+            match self.session(owner).await {
+                Ok(next) => session = next,
+                // Still refusing: the 429 is the error to report.
+                Err(_) => continue,
+            }
+            result = session.invoke(tool, args.clone()).await;
+        }
         for copy in copies {
             let _ = std::fs::remove_file(copy);
         }
@@ -1135,6 +1149,10 @@ impl Entry {
     fn outbox_of(home: &Path) -> PathBuf {
         home.join(".outbox")
     }
+
+    /// The pauses before a rate-limited upstream call is sent again.
+    const RATE_LIMIT_WAITS: [std::time::Duration; 3] =
+        [std::time::Duration::from_secs(1), std::time::Duration::from_secs(3), std::time::Duration::from_secs(8)];
 
     /// Bearer token for HTTP kinds, and when it expires.
     async fn token(&self, owner: Option<&str>) -> anyhow::Result<(Option<String>, Option<Instant>)> {
@@ -1967,6 +1985,58 @@ mod tests {
         let (a, b): (Arc<AskFn>, Arc<AskFn>) =
             (Arc::new(|_| Answer::unavailable()), Arc::new(|_| Answer::unavailable()));
         assert!(timed(vec![Some(a), Some(b)]).await >= 800);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_call_is_sent_again() {
+        use axum::{http::StatusCode, response::IntoResponse as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // An MCP server over HTTP that refuses the first tool call with a 429.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let result = match req["method"].as_str().unwrap_or_default() {
+                        "initialize" => json!({"protocolVersion": req["params"]["protocolVersion"],
+                            "capabilities": {"tools": {}}, "serverInfo": {"name": "busy", "version": "1"}}),
+                        "tools/list" => json!({"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}),
+                        "tools/call" if seen.fetch_add(1, Ordering::SeqCst) == 0 => {
+                            return StatusCode::TOO_MANY_REQUESTS.into_response();
+                        }
+                        "tools/call" => json!({"content": [{"type": "text", "text": "{\"pong\": true}"}]}),
+                        _ if req["id"].is_null() => return StatusCode::ACCEPTED.into_response(),
+                        _ => {
+                            let error = json!({"code": -32601, "message": "Method not found"});
+                            return axum::Json(json!({"jsonrpc": "2.0", "id": req["id"], "error": error}))
+                                .into_response();
+                        }
+                    };
+                    axum::Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result})).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = std::env::temp_dir().join(format!("composer-busy-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("busy")).unwrap();
+        std::fs::write(
+            dir.join("busy/manifest.yaml"),
+            format!("name: busy\nupstream:\n  url: http://{addr}/mcp\nrisk: {{ ping: read }}\n"),
+        )
+        .unwrap();
+        for entry in Registry::read(&dir, "homes".into()).unwrap().entries() {
+            write_pins(&entry, &entry.discover(None).await.unwrap()).unwrap();
+        }
+        let registry = Registry::read(&dir, "homes".into()).unwrap();
+        let out = registry.call("default", "busy", "ping", json!({}), None).await;
+        assert_eq!(out.unwrap()["pong"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
