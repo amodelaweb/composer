@@ -586,6 +586,8 @@ fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str)
         .args([
             "--noEmit",
             "--strict",
+            // `on_some_shape` reads the whole union.
+            "--noErrorTruncation",
             // `catch (e) { e.message }` is how JavaScript reads errors.
             "--useUnknownInCatchVariables",
             "false",
@@ -612,10 +614,10 @@ fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str)
             let (code, msg) = msg.split_once(": ").unwrap_or(("", msg));
             // Valid JavaScript: an untyped helper parameter or key (TS7xxx), and filling the
             // `[]` of `{ rows: [] }`, which is typed `never[]`.
-            if code.starts_with("error TS7") || msg.ends_with("type 'never'.") {
+            if code.starts_with("error TS7") || msg.ends_with("type 'never'.") || on_some_shape(msg) {
                 return None;
             }
-            Some(error(format!("type error at code line {}: {msg}", line.saturating_sub(1).max(1))))
+            Some(error(format!("type error at code line {}: {}", line.saturating_sub(1).max(1), shorten(msg))))
         })
         .collect();
     if !out.status.success() && problems.is_empty() && !text.contains("): error TS") {
@@ -625,9 +627,28 @@ fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str)
     problems
 }
 
+/// Reading a field that only some shapes of a result have (a task or a project) is valid
+/// JavaScript: refused only when no shape has it.
+/// shortcut: a field of that name nested inside a shape counts too; parse the type if typos slip by.
+fn on_some_shape(msg: &str) -> bool {
+    let Some((name, ty)) = msg.strip_prefix("Property '").and_then(|m| m.split_once("' does not exist on type '"))
+    else {
+        return false;
+    };
+    ty.contains("} | {") && [format!(" {name}: "), format!(" {name}?: ")].iter().any(|k| ty.contains(k.as_str()))
+}
+
+/// A whole result type can run to kilobytes; the start names it well enough.
+fn shorten(msg: &str) -> String {
+    match msg.char_indices().nth(400) {
+        Some((at, _)) => format!("{}…", &msg[..at]),
+        None => msg.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{calls, check, mentions};
+    use super::{calls, check, mentions, typecheck_code};
     use crate::{registry::Registry, scripts::Script};
 
     #[test]
@@ -676,6 +697,17 @@ mod tests {
             .filter(|m| m.contains("without a version"))
             .collect();
         assert_eq!(versions, ["uses notes without a version; it may change under the script"]);
+    }
+
+    #[test]
+    fn a_field_of_one_shape_in_a_union_may_be_read() {
+        let s: Script = serde_norway::from_str(
+            "name: get\ndescription: d\noutput: { anyOf: [{ type: object, properties: { content: { type: string } }, required: [content] }, { type: object, properties: { name: { type: string } }, required: [name] }] }\ncode: |\n  async () => ({ name: \"x\" })\n",
+        )
+        .unwrap();
+        let problems = |code: &str| typecheck_code(&Registry::default(), "default", std::slice::from_ref(&s), code).0;
+        assert!(problems("async () => (await scripts.get({})).content").is_empty());
+        assert_eq!(problems("async () => (await scripts.get({})).title").len(), 1);
     }
 
     #[test]
