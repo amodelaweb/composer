@@ -1066,7 +1066,7 @@ const MEMORY_VERBS: [&str; 5] = ["get", "put", "delete", "list", "search"];
 /// Most array items returned to the model; the rest are counted, not sent.
 const MAX_ITEMS: usize = 50;
 /// Largest result returned to the model.
-const MAX_RESULT_BYTES: usize = 256 * 1024;
+const MAX_RESULT_BYTES: usize = 1024 * 1024;
 /// Largest result shown in a view. Claude never renders a result over about 150,000 characters,
 /// and the result travels twice (as `structuredContent` and as its text in `content`).
 const MAX_VIEW_BYTES: usize = 64 * 1024;
@@ -2049,8 +2049,8 @@ mod tests {
             (json!(120), json!(true), 50)
         );
         assert_eq!(shape(json!([1, 2, 3]), false).unwrap(), json!([1, 2, 3]));
-        let huge = json!({"body": "x".repeat(300 * 1024)});
-        assert!(shape(huge, false).unwrap_err().contains("over the 256 KB limit"));
+        let huge = json!({"body": "x".repeat(1100 * 1024)});
+        assert!(shape(huge, false).unwrap_err().contains("over the 1024 KB limit"));
         // A view must stay small enough for the host to render it.
         let view = json!({"$view": {"type": "table", "rows": vec![json!({"body": "x".repeat(1024)}); 100]}});
         assert!(shape(view.clone(), true).unwrap_err().contains("over the 64 KB limit"));
