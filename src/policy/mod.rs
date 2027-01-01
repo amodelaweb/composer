@@ -84,7 +84,7 @@ impl Rule {
         };
         Rule::Full { mode, auto_when, max_per_hour: Some(n) }
     }
-    fn max_per_hour(&self) -> Option<usize> {
+    pub fn max_per_hour(&self) -> Option<usize> {
         match self {
             Rule::Full { max_per_hour: Some(n), .. } => Some(*n),
             _ => None,
@@ -144,7 +144,7 @@ pub fn decide(
 
 fn over_limit(name: &str, cap: usize) -> String {
     format!(
-        "{name} hit its limit of {cap} automatic calls per hour (a server's admin can change it, or turn it off with 0, on its card in the admin page)"
+        "{name} hit its limit of {cap} automatic calls per hour (a server's admin can change it, or turn it off with 0, in the admin page: Servers, for all of them or on one server's card)"
     )
 }
 
