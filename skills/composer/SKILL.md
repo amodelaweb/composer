@@ -97,6 +97,22 @@ and `lease`. It returns `{ result, error, logs }`. `console.log` lands in `logs`
 13. **Never ask for keys in chat.** Keys and sign-ins happen on the admin page. Call
     `connect` and hand the human the link.
 
+## Before you send code
+
+These stop a run most often. Check each one against the TypeScript from `search`.
+
+| Mistake | Write instead |
+|---|---|
+| Guessing the list key (`r.items`, `r.results`) | The key the result type names: `r.notes` |
+| Guessing a tool or argument name (`notes.listAll`, `after:`) | The exact name and parameters `search` shows |
+| Leaving out a required parameter | Every field without `?`, parent ids included |
+| `run(...)` or `search(...)` inside `code` | `await notes.listNotes({})`, `await scripts.followups({})`. `search` and `execute` are your tools, not functions |
+| `scripts.run({ name })` | `await scripts.<name>(args)` |
+| Passing a value that may be missing (`string \| undefined`) | `if (!n.due) continue;` or `n.due ?? ""`, then pass it |
+| `.find(...)` or `.match(...)` used as if it always hits | `const hit = rows.find(...); if (!hit) return { found: false };` |
+| `date - Date.now()` | `date.getTime() - Date.now()` |
+| `if (notes.listNotes)` | Call it: `await notes.listNotes({})` |
+
 ## Helpers at a glance
 
 ```js

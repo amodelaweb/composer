@@ -113,6 +113,38 @@ The type lists every field the tool returns. Do not invent one. If you need data
 lacks, it is in another tool: search for it. If the tool declares no output type, run it once
 and return the whole result, then search again for the learned shape.
 
+### A value that may be missing, passed to a tool
+
+```
+Argument of type 'string | undefined' is not assignable to parameter of type 'string'.
+```
+
+```js
+for (const n of r.notes) {
+  if (!n.due) continue;          // from here on, n.due is a string
+  // pass n.due
+}
+```
+
+Do the same with `null`. To leave an optional argument out, pass `undefined`, not `null`.
+
+### Several shapes
+
+A result can be one of several shapes, and `.catch((e) => ({ error: e.message }))` adds one
+more. Reading a field that any shape has is allowed and gives `undefined` on the others, so
+check which you got:
+
+```js
+const r = await notes.listNotes({}).catch((e) => ({ error: e.message }));
+if ("error" in r) return { failed: r.error };
+return r.notes.length;
+```
+
+### Cannot find name: `run`, `search`, `execute`
+
+These are tools you call, not functions inside `code`. In code, call `<namespace>.<tool>(...)`
+or `scripts.<name>(...)`.
+
 ### Cannot find name: `fetch`, `require`, `import`, `Intl`, `process`
 
 ```

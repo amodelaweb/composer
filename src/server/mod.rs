@@ -1186,7 +1186,7 @@ fn supports_views(ctx: &RequestContext<RoleServer>) -> bool {
 /// What to do about the type errors agents hit most, so the fix comes with the error and the
 /// check is not switched off. Each hint once, in the order the errors came.
 fn type_error_hints(messages: &[String]) -> Vec<&'static str> {
-    const HINTS: [(&str, &str); 9] = [
+    const HINTS: [(&str, &str); 11] = [
         (
             "only be used in TypeScript files",
             "`code` runs as plain JavaScript: remove type annotations (`: T`, `as T`, `<T>`, interfaces)",
@@ -1206,6 +1206,14 @@ fn type_error_hints(messages: &[String]) -> Vec<&'static str> {
         (
             "is not assignable",
             "search shows each parameter's type: convert the value to it (`String(x)`, `Number(x)`, an array)",
+        ),
+        (
+            "Cannot find name 'run'",
+            "`search` and `execute` are this server's own tools, not functions in `code`: call `<namespace>.<tool>(...)` or `scripts.<name>(...)`",
+        ),
+        (
+            "Cannot find name 'search'",
+            "`search` and `execute` are this server's own tools, not functions in `code`: call `<namespace>.<tool>(...)` or `scripts.<name>(...)`",
         ),
         (
             "Cannot find name",
@@ -2763,6 +2771,7 @@ mod wire {
         assert!(
             one("Argument of type 'string' is not assignable to parameter of type 'number'.")[0].contains("convert")
         );
+        assert!(one("Cannot find name 'run'.")[0].contains("scripts.<name>"));
         // Each hint once, however many errors say the same thing; an error nobody listed still
         // points at the signature.
         let twice = super::type_error_hints(&["a arithmetic operation".into(), "b arithmetic operation".into()]);
