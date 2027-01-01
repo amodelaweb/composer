@@ -492,6 +492,8 @@ const RETAGS: &str = "_retags";
 const NOTES: &str = "_notes";
 /// Where admin-page hourly limits are kept, by server name: `{ tool: calls }`.
 const LIMITS: &str = "_limits";
+/// Where the admin page's limit for every server is kept.
+const DEFAULT_LIMIT: &str = "_default_limit";
 /// The highest cap the admin page can give a tool; 0 turns its cap off.
 const LIMIT_MAX: usize = 200;
 /// A note rides along with every search hit of its server, so it stays short.
@@ -1206,6 +1208,9 @@ pub struct Registry {
     /// Changes at runtime when the admin page adds or removes a server; readers take a snapshot.
     entries: RwLock<Vec<Arc<Entry>>>,
     pub approvals: Approvals,
+    /// Automatic writes per tool per hour set in the admin page for every server; 0 for none.
+    /// A tool's own limit, in the admin page or its manifest, wins.
+    default_limit: RwLock<Option<usize>>,
     pub grants: Grants,
     /// Which servers' data may reach which other servers' writes.
     pub flows: crate::policy::flows::Flows,
@@ -1236,6 +1241,7 @@ impl Registry {
         Self {
             entries: RwLock::new(entries.into_iter().map(Arc::new).collect()),
             approvals: Approvals::default(),
+            default_limit: RwLock::default(),
             grants: Grants::default(),
             flows: Default::default(),
             leases: Default::default(),
@@ -1265,6 +1271,8 @@ impl Registry {
             }
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let stored = store.get(DEFAULT_LIMIT, "all").map_err(anyhow::Error::msg)?;
+        *self.default_limit.write().expect("limit lock") = stored.and_then(|i| serde_json::from_value(i.value).ok());
         for e in &entries {
             *e.retag.write().expect("retag lock") = retag_in(store.as_ref(), &e.name);
             *e.renote.write().expect("note lock") = note_in(store.as_ref(), &e.name);
@@ -1346,6 +1354,27 @@ impl Registry {
         Ok(())
     }
 
+    /// The limit for every server, when one is set.
+    pub fn default_limit(&self) -> Option<usize> {
+        *self.default_limit.read().expect("limit lock")
+    }
+
+    pub fn set_default_limit(&self, n: usize) -> anyhow::Result<()> {
+        if n > LIMIT_MAX {
+            bail!("a limit is 1 to {LIMIT_MAX} calls an hour, or 0 for none, not {n}");
+        }
+        let item = crate::memory::Item {
+            ns: DEFAULT_LIMIT.into(),
+            key: "all".into(),
+            value: n.into(),
+            by: "admin".into(),
+            updated_at: crate::memory::now_ms(),
+        };
+        self.store()?.put(&item).map_err(anyhow::Error::msg)?;
+        *self.default_limit.write().expect("limit lock") = Some(n);
+        Ok(())
+    }
+
     pub fn store(&self) -> anyhow::Result<&Arc<dyn crate::memory::MemoryStore>> {
         self.store.as_ref().context("this registry keeps no plugins of its own")
     }
@@ -1414,9 +1443,11 @@ impl Registry {
     /// then the manifest's rule for the tool, then its `defaults` for the class.
     pub fn rule_for(&self, workspace: &str, entry: &Entry, tool: &str, risk: &str) -> Option<Rule> {
         let rule = self.base_rule(workspace, entry, tool, risk);
-        match entry.limits.read().expect("limits lock").get(tool) {
+        let own = entry.limits.read().expect("limits lock").get(tool).copied();
+        let manifest_cap = rule.as_ref().and_then(Rule::max_per_hour);
+        match own.or_else(|| self.default_limit().filter(|_| manifest_cap.is_none())) {
             Some(0) => Some(Rule::capped(rule, usize::MAX)),
-            Some(n) => Some(Rule::capped(rule, *n)),
+            Some(n) => Some(Rule::capped(rule, n)),
             None => rule,
         }
     }

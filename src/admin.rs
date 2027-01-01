@@ -274,6 +274,7 @@ pub fn api(admin: Arc<Admin>) -> Router {
         .route("/admin/api/servers/{name}/tags", put(server_tags).delete(reset_server_tags))
         .route("/admin/api/servers/{name}/note", put(server_note))
         .route("/admin/api/servers/{name}/limits", put(server_limits))
+        .route("/admin/api/limits", get(default_limit).put(set_default_limit))
         .route("/admin/api/scripts", get(list_scripts))
         .route("/admin/api/scripts/{name}/tags", put(script_tags))
         .route("/admin/api/scripts/{name}/description", put(script_description))
@@ -2017,6 +2018,29 @@ async fn server_limits(
     managed(&a, &name, &p)?;
     a.registry.set_limits(&name, l.limits).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(with_network(&a, &*entry(&a, &name)?, &p)))
+}
+
+#[derive(Deserialize)]
+struct DefaultLimit {
+    #[serde(rename = "perHour")]
+    per_hour: usize,
+}
+
+/// The write limit of every server: only a full manager's, as it reaches every workspace.
+async fn default_limit(State(a): Adm, Extension(p): Who) -> Reply {
+    if !a.manages(&p) {
+        return Err(fail(StatusCode::FORBIDDEN, "only an admin changes the limit of every server"));
+    }
+    let n = a.registry.default_limit().unwrap_or(crate::policy::DEFAULT_MAX_PER_HOUR);
+    Ok(Json(json!({"perHour": n})))
+}
+
+async fn set_default_limit(State(a): Adm, Extension(p): Who, Json(l): Json<DefaultLimit>) -> Reply {
+    if !a.manages(&p) {
+        return Err(fail(StatusCode::FORBIDDEN, "only an admin changes the limit of every server"));
+    }
+    a.registry.set_default_limit(l.per_hour).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!({"perHour": l.per_hour})))
 }
 
 /// The workspace's saved scripts: what they take and return, their tags, where they live.
@@ -4012,6 +4036,23 @@ mod tests {
         let (_, server) =
             call(Method::PUT, format!("{base}/admin/api/servers/notes/limits"), Some(json!({"limits": {}}))).await;
         assert_eq!(server["limits"], json!({}));
+
+        // One limit for every server; a tool's own still wins.
+        let url = format!("{base}/admin/api/limits");
+        let (_, before) = call(Method::GET, url.clone(), None).await;
+        assert_eq!(before, json!({"perHour": 100}));
+        let (status, _) = call(Method::PUT, url.clone(), Some(json!({"perHour": 0}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let cap = |tool: &str| {
+            let e = admin.registry.entries().into_iter().find(|e| e.name == "notes").unwrap();
+            admin.registry.rule_for("default", &e, tool, "write-hard").and_then(|r| r.max_per_hour())
+        };
+        assert_eq!(cap("deleteNote"), Some(usize::MAX));
+        admin.registry.set_limits("notes", [("deleteNote".to_string(), 5)].into()).unwrap();
+        assert_eq!(cap("deleteNote"), Some(5));
+        admin.registry.set_limits("notes", Default::default()).unwrap();
+        let (status, _) = call(Method::PUT, url, Some(json!({"perHour": 201}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // Tags: the server's own, kept with its manifest, and custom ones per workspace.
         let (status, server) =

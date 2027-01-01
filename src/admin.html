@@ -208,6 +208,12 @@
         <input id="sv-q" type="search" placeholder="Search" aria-label="Search servers">
         <button class="primary" id="sv-add">Add server</button></div>
 
+      <form class="row" id="sv-limit" hidden>
+        <label for="sv-limit-n">Writes per hour and tool, every server (0 = no limit)</label>
+        <input id="sv-limit-n" type="number" min="0" max="200" required style="width:72px">
+        <button>Save</button><span class="err" id="sv-limit-err"></span>
+      </form>
+
       <section class="panel" id="add-panel" hidden>
         <h2>Add a server</h2>
         <p class="muted">A URL (MCP over HTTP or SSE, or an API with an OpenAPI document) or a command such as <code>npx -y @scope/server</code>.</p>
@@ -600,8 +606,14 @@ function leaseRows(leases, errEl, reload) {
 // ---- servers --------------------------------------------------------------------------
 $("sv-add").onclick = () => { $("add-panel").hidden = !$("add-panel").hidden; if (!$("add-panel").hidden) $("input").focus(); };
 $("sv-q").oninput = () => renderServers();
+$("sv-limit").onsubmit = (e) => {
+  e.preventDefault();
+  busy($("sv-limit").querySelector("button"), $("sv-limit-err"), () => api("PUT", "/limits", { perHour: Number($("sv-limit-n").value) }));
+};
 async function loadServers() {
   state.servers = await fetchServers();
+  // Only an admin may read it: for anyone else the row stays hidden.
+  api("GET", "/limits").then((l) => { $("sv-limit-n").value = l.perHour; $("sv-limit").hidden = false; }, () => {});
   $("count-servers").textContent = state.servers.length;
   renderServers();
   if (state.openServer) await openServer(state.openServer, true);
@@ -723,7 +735,7 @@ function serverDetail(s) {
           h("td", { style: `color:${t.pin === "ok" ? "var(--pino)" : "var(--ciruela)"}` }, t.pin),
           h("td", {}, h("input", { "data-tool-tags": t.name, value: ((s.toolTags || {})[t.name] || []).join(", "), placeholder: "add tags", "aria-label": "Own tags of " + t.name, style: "width:100%;min-width:140px" })),
           h("td", {}, chips(t.tags, "gray")),
-          h("td", {}, t.risk === "read" ? "" : h("input", { "data-limit": t.name, type: "number", min: 0, max: 200, value: (s.limits || {})[t.name] ?? "", placeholder: "100", "aria-label": "Writes per hour of " + t.name, style: "width:72px" })));
+          h("td", {}, t.risk === "read" ? "" : h("input", { "data-limit": t.name, type: "number", min: 0, max: 200, value: (s.limits || {})[t.name] ?? "", placeholder: "default", "aria-label": "Writes per hour of " + t.name, style: "width:72px" })));
       })));
   }
   const card = h("div", { class: "card" }, table);
