@@ -573,7 +573,7 @@ fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str)
         Err(e) => return vec![warning(format!("typecheck skipped: {e}"))],
     };
     let decls = format!("{}{}", dts::PRELUDE, dts::declarations(registry, ws, all, None));
-    if std::fs::write(dir.join("composer.d.ts"), decls)
+    if std::fs::write(dir.join("composer.d.ts"), &decls)
         .and_then(|_| std::fs::write(dir.join("check.js"), source))
         .is_err()
     {
@@ -613,11 +613,13 @@ fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str)
             let (line, col) = pos.split_once(',')?;
             let (line, col): (usize, usize) = (line.parse().ok()?, col.parse().ok()?);
             let (code, msg) = msg.split_once(": ").unwrap_or(("", msg));
-            // Valid JavaScript: an untyped helper parameter or key (TS7xxx), and filling the
-            // `[]` of `{ rows: [] }`, which is typed `never[]`.
+            // Valid JavaScript: an untyped helper parameter or key (TS7xxx), filling the `[]`
+            // of `{ rows: [] }` or the null of `{ url: null }`, and `delete obj.key` (TS2790).
             if code.starts_with("error TS7")
                 || msg.ends_with("type 'never'.")
-                || on_some_shape(msg)
+                || (code == "error TS2322" && msg.ends_with("type 'null'."))
+                || code == "error TS2790"
+                || on_some_shape(msg, &decls)
                 || (code == "error TS2339" && added_by_code(source, line, col))
             {
                 return None;
@@ -632,15 +634,43 @@ fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str)
     problems
 }
 
-/// Reading a field that only some shapes of a result have (a task or a project) is valid
-/// JavaScript: refused only when no shape has it.
+/// Reading a field that only some shapes of a value have (a task or a project, a result or the
+/// `{ error }` of a `.catch`) is valid JavaScript: refused only when no shape has it.
 /// shortcut: a field of that name nested inside a shape counts too; parse the type if typos slip by.
-fn on_some_shape(msg: &str) -> bool {
+fn on_some_shape(msg: &str, decls: &str) -> bool {
     let Some((name, ty)) = msg.strip_prefix("Property '").and_then(|m| m.split_once("' does not exist on type '"))
     else {
         return false;
     };
-    ty.contains("} | {") && [format!(" {name}: "), format!(" {name}?: ")].iter().any(|k| ty.contains(k.as_str()))
+    let ty = ty.split("'.").next().unwrap_or(ty);
+    // The members of the union: `|` outside any bracket.
+    let (mut depth, mut from, mut shapes) = (0i32, 0, vec![]);
+    for (i, c) in ty.char_indices() {
+        match c {
+            '{' | '(' | '<' | '[' => depth += 1,
+            '}' | ')' | ']' => depth -= 1,
+            '>' if !ty[..i].ends_with('=') => depth -= 1,
+            '|' if depth == 0 => {
+                shapes.push(ty[from..i].trim());
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    shapes.push(ty[from..].trim());
+    let keys = [format!("{name}:"), format!("{name}?:")];
+    shapes.len() > 1
+        && shapes.iter().any(|shape| {
+            if shape.starts_with('{') {
+                return keys.iter().any(|k| shape.contains(&format!(" {k} ")));
+            }
+            // A named result type: its fields are in the declarations.
+            decls.split_once(&format!("interface {shape} {{")).is_some_and(|(_, body)| {
+                body.lines()
+                    .take_while(|l| !l.trim_start().starts_with("interface "))
+                    .any(|l| keys.iter().any(|k| l.trim_start().starts_with(k.as_str())))
+            })
+        })
 }
 
 /// `const upd = { id }; upd.title = "x"` is valid JavaScript: a field the code itself adds may
@@ -682,7 +712,7 @@ fn shorten(msg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{calls, check, mentions, typecheck_code};
+    use super::{calls, check, mentions, on_some_shape, typecheck_code};
     use crate::{registry::Registry, scripts::Script};
 
     #[test]
@@ -742,6 +772,23 @@ mod tests {
         let problems = |code: &str| typecheck_code(&Registry::default(), "default", std::slice::from_ref(&s), code).0;
         assert!(problems("async () => (await scripts.get({})).content").is_empty());
         assert_eq!(problems("async () => (await scripts.get({})).title").len(), 1);
+    }
+
+    #[test]
+    fn a_named_result_beside_a_catch_may_be_read() {
+        let decls = "namespace mail {\n  interface searchOutput {\n    /** total: in a comment */\n    emails?: string[];\n  }\n  interface otherOutput {\n    count: number;\n  }\n}";
+        let msg = |name: &str| format!("Property '{name}' does not exist on type 'searchOutput | {{ error: any; }}'.");
+        assert!(on_some_shape(&msg("emails"), decls));
+        assert!(!on_some_shape(&msg("count"), decls));
+        assert!(!on_some_shape(&msg("total"), decls));
+        assert!(!on_some_shape("Property 'emails' does not exist on type 'searchOutput'.", decls));
+    }
+
+    #[test]
+    fn delete_and_filling_a_null_are_javascript() {
+        let problems = |code: &str| typecheck_code(&Registry::default(), "default", &[], code).0.len();
+        assert_eq!(problems("async () => { const a = { id: 1 }; delete a.id; return a; }"), 0);
+        assert_eq!(problems("async () => { const a = { url: null }; a.url = \"x\"; return a; }"), 0);
     }
 
     #[test]
