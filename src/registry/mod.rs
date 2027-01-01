@@ -492,7 +492,7 @@ const RETAGS: &str = "_retags";
 const NOTES: &str = "_notes";
 /// Where admin-page hourly limits are kept, by server name: `{ tool: calls }`.
 const LIMITS: &str = "_limits";
-/// The most automatic calls an hour the admin page can give a tool.
+/// The highest cap the admin page can give a tool; 0 turns its cap off.
 const LIMIT_MAX: usize = 200;
 /// A note rides along with every search hit of its server, so it stays short.
 const NOTE_MAX: usize = 500;
@@ -1331,8 +1331,8 @@ impl Registry {
     pub fn set_limits(&self, name: &str, limits: BTreeMap<String, usize>) -> anyhow::Result<()> {
         let entry = self.entries().into_iter().find(|e| e.name == name).with_context(|| format!("no server {name}"))?;
         let store = self.store()?;
-        if let Some((tool, n)) = limits.iter().find(|(_, n)| !(1..=LIMIT_MAX).contains(*n)) {
-            bail!("{tool}: a limit is 1 to {LIMIT_MAX} calls an hour, not {n}");
+        if let Some((tool, n)) = limits.iter().find(|(_, n)| **n > LIMIT_MAX) {
+            bail!("{tool}: a limit is 1 to {LIMIT_MAX} calls an hour, or 0 for none, not {n}");
         }
         let item = crate::memory::Item {
             ns: LIMITS.into(),
@@ -1415,6 +1415,7 @@ impl Registry {
     pub fn rule_for(&self, workspace: &str, entry: &Entry, tool: &str, risk: &str) -> Option<Rule> {
         let rule = self.base_rule(workspace, entry, tool, risk);
         match entry.limits.read().expect("limits lock").get(tool) {
+            Some(0) => Some(Rule::capped(rule, usize::MAX)),
             Some(n) => Some(Rule::capped(rule, *n)),
             None => rule,
         }

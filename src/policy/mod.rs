@@ -133,15 +133,19 @@ pub fn decide(
     match mode {
         Mode::Deny => Decision::Deny(format!("denied: {name} is disabled for {plugin}")),
         Mode::Auto if under_cap => Decision::Allow,
-        Mode::Auto => Decision::Approve(format!("{name} hit its limit of {cap} automatic calls per hour")),
+        Mode::Auto => Decision::Approve(over_limit(name, cap)),
         Mode::Approve => match rule.and_then(Rule::conditions) {
             Some(cond) if matches(cond, args) && under_cap => Decision::Allow,
-            Some(cond) if matches(cond, args) => {
-                Decision::Approve(format!("{name} hit its limit of {cap} automatic calls per hour"))
-            }
+            Some(cond) if matches(cond, args) => Decision::Approve(over_limit(name, cap)),
             _ => Decision::Approve(format!("{plugin} is set to ask before {name} runs ({risk})")),
         },
     }
+}
+
+fn over_limit(name: &str, cap: usize) -> String {
+    format!(
+        "{name} hit its limit of {cap} automatic calls per hour (a server's admin can change it, or turn it off with 0, on its card in the admin page)"
+    )
 }
 
 /// Every condition key must be present, non-empty, and contain only allowlisted values (case-insensitive).

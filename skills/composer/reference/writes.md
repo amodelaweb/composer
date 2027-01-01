@@ -16,6 +16,9 @@ Every tool has a class. Read it with `{ tools(match: "note") { name risk } }`.
 | `write-hard` | Hard to undo, or visible to other people | Runs, capped at 100 an hour per tool |
 | `unclassified` | Nobody has classified it | **Denied** |
 
+Past the cap every further write waits for approval. Before a bulk job of more than the cap,
+say so: the human can raise it, or turn it off with 0, on the server's card in the admin page.
+
 A server's manifest can ask first (per tool, or per class), allow only for certain argument
 values, or `deny` a tool outright. Past its hourly cap a write waits for approval. A tool that is
 unpinned, or whose definition changed since it was pinned, is denied until a human reviews it:
