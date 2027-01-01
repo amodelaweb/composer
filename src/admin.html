@@ -713,7 +713,7 @@ function serverDetail(s) {
     h("span", { class: "grow" }), signIn, h("button", { class: "danger", onclick: () => removeServer(s.name) }, "Remove"));
   let table = h("p", { class: "muted", style: "padding:12px;white-space:pre-wrap" }, s.connected ? "No tools." : s.error || "Not connected.");
   if (s.connected && (s.toolList || []).length) {
-    table = h("table", { class: "sub" }, h("thead", {}, h("tr", {}, h("th", {}, "Tool"), h("th", {}, "Risk"), h("th", {}, "Pin"), h("th", {}, "Own tags"), h("th", {}, "Found by"), h("th", {}, "Writes per hour"))),
+    table = h("table", { class: "sub" }, h("thead", {}, h("tr", {}, h("th", {}, "Tool"), h("th", {}, "Risk"), h("th", {}, "Pin"), h("th", {}, "Own tags"), h("th", {}, "Found by"), h("th", {}, "Writes per hour (0 = no limit)"))),
       h("tbody", {}, s.toolList.map((t) => {
         const sel = h("select", { "data-tool": t.name, "aria-label": "Risk of " + t.name, disabled: s.inGit }, ["read", "write-soft", "write-hard"].map((c) => h("option", { value: c }, c)));
         sel.value = t.risk === "unclassified" ? t.suggested : t.risk;
@@ -723,7 +723,7 @@ function serverDetail(s) {
           h("td", { style: `color:${t.pin === "ok" ? "var(--pino)" : "var(--ciruela)"}` }, t.pin),
           h("td", {}, h("input", { "data-tool-tags": t.name, value: ((s.toolTags || {})[t.name] || []).join(", "), placeholder: "add tags", "aria-label": "Own tags of " + t.name, style: "width:100%;min-width:140px" })),
           h("td", {}, chips(t.tags, "gray")),
-          h("td", {}, t.risk === "read" ? "" : h("input", { "data-limit": t.name, type: "number", min: 1, max: 200, value: (s.limits || {})[t.name] || "", placeholder: "100", "aria-label": "Writes per hour of " + t.name, style: "width:72px" })));
+          h("td", {}, t.risk === "read" ? "" : h("input", { "data-limit": t.name, type: "number", min: 0, max: 200, value: (s.limits || {})[t.name] ?? "", placeholder: "100", "aria-label": "Writes per hour of " + t.name, style: "width:72px" })));
       })));
   }
   const card = h("div", { class: "card" }, table);

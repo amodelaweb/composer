@@ -3992,7 +3992,13 @@ mod tests {
             call(Method::PUT, format!("{base}/admin/api/servers/notes/note"), Some(json!({"note": " "}))).await;
         assert_eq!(server["note"], "");
 
-        // Hourly limits: kept beside the manifest, 1 to 200.
+        // Hourly limits: kept beside the manifest, 1 to 200, or 0 for none.
+        let off = json!({"limits": {"deleteNote": 0}});
+        let (status, _) = call(Method::PUT, format!("{base}/admin/api/servers/notes/limits"), Some(off)).await;
+        assert_eq!(status, StatusCode::OK);
+        let e = admin.registry.entries().into_iter().find(|e| e.name == "notes").unwrap();
+        let rule = admin.registry.rule_for("default", &e, "deleteNote", "write-hard");
+        assert!(matches!(rule, Some(crate::policy::Rule::Full { max_per_hour: Some(usize::MAX), .. })));
         let limits = json!({"limits": {"deleteNote": 200}});
         let (status, server) = call(Method::PUT, format!("{base}/admin/api/servers/notes/limits"), Some(limits)).await;
         assert_eq!((status, server["limits"].clone()), (StatusCode::OK, json!({"deleteNote": 200})), "{server}");
