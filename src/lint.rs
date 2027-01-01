@@ -610,11 +610,16 @@ fn tsc(label: &str, registry: &Registry, ws: &str, all: &[Script], source: &str)
         .filter_map(|l| {
             let rest = l.strip_prefix("check.js(")?;
             let (pos, msg) = rest.split_once("): ")?;
-            let line: usize = pos.split(',').next()?.parse().ok()?;
+            let (line, col) = pos.split_once(',')?;
+            let (line, col): (usize, usize) = (line.parse().ok()?, col.parse().ok()?);
             let (code, msg) = msg.split_once(": ").unwrap_or(("", msg));
             // Valid JavaScript: an untyped helper parameter or key (TS7xxx), and filling the
             // `[]` of `{ rows: [] }`, which is typed `never[]`.
-            if code.starts_with("error TS7") || msg.ends_with("type 'never'.") || on_some_shape(msg) {
+            if code.starts_with("error TS7")
+                || msg.ends_with("type 'never'.")
+                || on_some_shape(msg)
+                || (code == "error TS2339" && added_by_code(source, line, col))
+            {
                 return None;
             }
             Some(error(format!("type error at code line {}: {}", line.saturating_sub(1).max(1), shorten(msg))))
@@ -636,6 +641,35 @@ fn on_some_shape(msg: &str) -> bool {
         return false;
     };
     ty.contains("} | {") && [format!(" {name}: "), format!(" {name}?: ")].iter().any(|k| ty.contains(k.as_str()))
+}
+
+/// `const upd = { id }; upd.title = "x"` is valid JavaScript: a field the code itself adds may
+/// be written and read. A field only read is still refused.
+/// shortcut: matched by text, so the same `name.field =` elsewhere in the code counts too.
+fn added_by_code(source: &str, line: usize, col: usize) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let Some(text) = line.checked_sub(1).and_then(|n| source.lines().nth(n)) else { return false };
+    // tsc counts columns in UTF-16 units.
+    let mut units = 0;
+    let Some((at, _)) = text.char_indices().find(|(_, c)| {
+        let here = units + 1 == col;
+        units += c.len_utf16();
+        here
+    }) else {
+        return false;
+    };
+    let end = at + text[at..].find(|c| !ident(c)).unwrap_or(text.len() - at);
+    let Some(before) = text[..at].strip_suffix('.') else { return false };
+    let start = before.trim_end_matches(ident).len();
+    // `upd.title`, or `.title` after anything that is not a plain name.
+    let target = &text[start..end];
+    source.match_indices(target).any(|(i, _)| {
+        let rest = source[i + target.len()..].trim_start();
+        !source[..i].ends_with(|c| ident(c) && !target.starts_with('.'))
+            && rest.starts_with('=')
+            && !rest.starts_with("==")
+            && !rest.starts_with("=>")
+    })
 }
 
 /// A whole result type can run to kilobytes; the start names it well enough.
@@ -708,6 +742,25 @@ mod tests {
         let problems = |code: &str| typecheck_code(&Registry::default(), "default", std::slice::from_ref(&s), code).0;
         assert!(problems("async () => (await scripts.get({})).content").is_empty());
         assert_eq!(problems("async () => (await scripts.get({})).title").len(), 1);
+    }
+
+    #[test]
+    fn a_field_the_code_adds_may_be_written_and_read() {
+        let problems = |code: &str| typecheck_code(&Registry::default(), "default", &[], code).0;
+        for ok in [
+            "async () => { const upd = { id: 1 }; upd.title = \"x\"; return upd; }",
+            "async () => { const upd = { id: 1 }; if (upd.id) upd.title = \"ñ\"; return upd.title; }",
+            "async () => { const a = [{ id: 1 }]; a[0].title = \"x\"; return a; }",
+        ] {
+            assert!(problems(ok).is_empty(), "{ok}: {:?}", problems(ok).iter().map(|p| &p.message).collect::<Vec<_>>());
+        }
+        for bad in [
+            "async () => { const upd = { id: 1 }; return upd.title; }",
+            "async () => { const upd = { id: 1 }; return upd.title === 1; }",
+            "async () => { const upd = { id: 1 }; const other = { id: 2 }; other.title = 1; return upd.title; }",
+        ] {
+            assert_eq!(problems(bad).len(), 1, "{bad}");
+        }
     }
 
     #[test]
